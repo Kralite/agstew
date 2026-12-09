@@ -444,7 +444,7 @@ Environment: AGSTEW_UPDATE_API (latest-release JSON URL) and AGSTEW_UPDATE_DOWNL
     },
 
     /// List registered Agent Adapters (built-in `claude`, `agy`, `codex`, `opencode` + `~/.agstew/agents/*.json`)
-    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands} to add new CLI agents without recompiling.")]
+    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id).")]
     Agents {
         /// Output machine-readable JSON
         #[arg(long)]

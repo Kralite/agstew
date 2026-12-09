@@ -16,6 +16,7 @@ pub fn tests() -> Vec<Test> {
         submit_key_env_and_json_overrides,
         agy_prompt_is_bare_once_session_hook_is_installed,
         first_launch_auto_registers_the_agy_hook,
+        card_labels_are_friendly_names_with_custom_id_fallback,
     ]
 }
 
@@ -23,6 +24,18 @@ fn all_agents() -> Vec<&'static str> {
     let mut v = BUILTIN_AGENTS.to_vec();
     v.push(CUSTOM_AGENT);
     v
+}
+
+/// Human-friendly card label every adapter reports (`TaskInfo::agent_label`).
+fn card_label(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        "opencode" => "OpenCode",
+        CUSTOM_AGENT => "Custom Bot CLI", // its JSON `display_name`
+        other => panic!("no card label for {other}"),
+    }
 }
 
 fn args_of(inv: &Value) -> Vec<String> {
@@ -104,6 +117,7 @@ pub fn direct_launch_injects_context_exactly_once_per_agent() {
             &["-t", agent, "--agent", agent, "--prompt", &format!("@print HELLO_FROM_{up}")],
         );
         assert_eq!(t.agent_id.as_deref(), Some(agent));
+        assert_eq!(t.agent_label.as_deref(), Some(card_label(agent)));
         assert_eq!(t.parent_id.as_deref(), Some(s.as_str()));
         e.wait_log(&t.id, &format!("\nHELLO_FROM_{up}"));
         let inv = e.invocation_for(agent, &t.id);
@@ -147,8 +161,14 @@ pub fn in_pane_shim_injects_registers_agent_and_adapts_submit_key() {
     let (g, s) = e.group_new("shim", None, &["/bin/sh"]);
     for agent in all_agents() {
         let up = agent.to_ascii_uppercase();
-        let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", &format!("{agent} shell"), "--", "/bin/sh"]);
-        assert_eq!(w.agent_id, None);
+        let w = e.spawn(
+            Some(as_task(&g, &s, None)),
+            &["-t", &format!("{agent} shell"), "--", "/bin/sh"],
+        );
+        assert_eq!(
+            (w.agent_id.as_deref(), w.agent_label.as_deref()),
+            (None, None)
+        );
         // The user types the agent's real command name in a plain shell pane.
         e.send(&w.id, &format!("{agent} '@print SHIM_OK_{up}'"));
         e.wait_log(&w.id, &format!("\nSHIM_OK_{up}"));
@@ -157,7 +177,14 @@ pub fn in_pane_shim_injects_registers_agent_and_adapts_submit_key() {
         assert_injected(&e, agent, &inv, &w.id, &worker_marker(agent));
 
         // The shim registers the foreground agent so `send` switches to that agent's submit key.
-        e.wait_task(&w.id, "shim registers agent id", |t| t.agent_id.as_deref() == Some(agent));
+        let reg = e.wait_task(&w.id, "shim registers agent id", |t| {
+            t.agent_id.as_deref() == Some(agent)
+        });
+        assert_eq!(
+            reg.agent_label.as_deref(),
+            Some(card_label(agent)),
+            "card label follows the shim registration"
+        );
         e.send(&w.id, &format!("@print FOLLOWUP_{up}"));
         e.wait_log(&w.id, &format!("[fake:{agent}] SUBMIT: @print FOLLOWUP_{up}"));
         e.wait_log(&w.id, &format!("\nFOLLOWUP_{up}"));
@@ -165,7 +192,13 @@ pub fn in_pane_shim_injects_registers_agent_and_adapts_submit_key() {
         e.wait_log(&w.id, &format!("[fake:{agent}] EXIT code=0"));
 
         // Back at the shell prompt the registration has expired, so `send` uses plain Enter again.
-        e.wait_task(&w.id, "agent registration expires on exit", |t| t.agent_id.is_none());
+        let back = e.wait_task(&w.id, "agent registration expires on exit", |t| {
+            t.agent_id.is_none()
+        });
+        assert_eq!(
+            back.agent_label, None,
+            "card falls back to Shell once the agent exits"
+        );
         e.send(&w.id, &format!("echo BACK_IN_SHELL_{up}"));
         e.wait_log(&w.id, &format!("\nBACK_IN_SHELL_{up}"));
     }
@@ -307,4 +340,70 @@ pub fn first_launch_auto_registers_the_agy_hook() {
     assert!(off.home.join(".gemini").is_dir());
     off.ok(&["start", "--no-tui"]);
     assert!(!off.home.join(".gemini/config/hooks.json").exists(), "AGSTEW_NO_AUTO_SETUP=1 must skip auto setup");
+}
+
+/// Card labels: built-ins show their short name, a custom adapter its `display_name`, a custom
+/// adapter without one (or a blank one) its id, an unknown id itself; clearing removes it.
+pub fn card_labels_are_friendly_names_with_custom_id_fallback() {
+    let e = E2e::new("card-labels");
+    let agents_dir = e.home.join(".agstew/agents");
+    std::fs::write(
+        agents_dir.join("nolabel.json"),
+        r#"{"id":"nolabel","binary":"nolabel"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("blank.json"),
+        r#"{"id":"blank","display_name":"  ","binary":"blank"}"#,
+    )
+    .unwrap();
+    let (g, s) = e.group_new("labels", Some("claude"), &[]);
+    let steward = e.task(&s);
+    assert_eq!(steward.agent_label.as_deref(), Some("Claude Code"));
+    let w = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &["-t", "plain", "--", "/bin/sh"],
+    );
+    assert_eq!(w.agent_label, None);
+
+    let register = |agent_id: &str| -> agstew_proto::TaskInfo {
+        let req = agstew_proto::RpcRequest::UpdateTask(agstew_proto::UpdateTaskParams {
+            task_id: w.id.clone(),
+            title: None,
+            status: None,
+            summary: None,
+            agent_id: Some(agent_id.to_string()),
+            agent_pid: None,
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut c = agstew_server::UdsClient::connect(&e.sock).await.unwrap();
+            match c.request(&req).await.unwrap() {
+                agstew_proto::RpcResponse::TaskUpdated { task } => task,
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    for (id, label) in [
+        ("codex", Some("Codex")),
+        ("mb", Some("Custom Bot CLI")), // alias resolves to the adapter id
+        ("nolabel", Some("nolabel")),
+        ("blank", Some("blank")),
+        ("ghost", Some("ghost")),
+        ("", None),
+    ] {
+        let t = register(id);
+        assert_eq!(t.agent_label.as_deref(), label, "label for {id:?}");
+        assert_eq!(
+            e.task(&w.id).agent_label.as_deref(),
+            label,
+            "snapshot label for {id:?}"
+        );
+    }
+    assert_eq!(e.task(&w.id).agent_id, None);
+    let t = register("mb");
+    assert_eq!(t.agent_id.as_deref(), Some(CUSTOM_AGENT));
 }

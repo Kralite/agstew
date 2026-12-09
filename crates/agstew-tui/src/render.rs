@@ -1161,7 +1161,6 @@ fn render_single_card(
         };
     }
 
-    let formatted_dir = format_directory_for_card(&task.cwd, inner.width as usize);
     let unread_mark = if task.unread_count > 0 {
         format!(" ✉{}", task.unread_count)
     } else {
@@ -1176,24 +1175,28 @@ fn render_single_card(
     };
 
     if body_rect.height >= 2 {
-        // Row 2 inside box: Task directory path (+ optional worktree tag)
-        let dir_line = if let Some(ref wt) = task.worktree_name {
+        // Row 2 inside box: Agent label + task directory path (+ optional worktree tag)
+        let agent_badge = card_agent_badge(task, inner.width as usize);
+        let mut spans = Vec::new();
+        let mut used = 0usize;
+        if let Some(badge) = agent_badge {
+            used += display_width(&badge);
+            spans.push(Span::styled(badge, Style::default().fg(th().accent)));
+        }
+        if let Some(ref wt) = task.worktree_name {
             let wt_badge = format!("⎇ {wt} ");
-            let badge_w = display_width(&wt_badge);
-            let dir_budget = (inner.width as usize).saturating_sub(badge_w);
-            Line::from(vec![
-                Span::styled(wt_badge, Style::default().fg(th().preview_dim)),
-                Span::styled(
-                    format_directory_for_card(&task.cwd, dir_budget),
-                    Style::default().fg(th().muted),
-                ),
-            ])
-        } else {
-            Line::from(Span::styled(
-                formatted_dir,
-                Style::default().fg(th().muted),
-            ))
-        };
+            used += display_width(&wt_badge);
+            spans.push(Span::styled(
+                wt_badge,
+                Style::default().fg(th().preview_dim),
+            ));
+        }
+        let dir_budget = (inner.width as usize).saturating_sub(used);
+        spans.push(Span::styled(
+            format_directory_for_card(&task.cwd, dir_budget),
+            Style::default().fg(th().muted),
+        ));
+        let dir_line = Line::from(spans);
 
         // Row 3 inside box: Status + Unread + Execution summary
         let prefix_w = display_width(status_tag) + display_width(&unread_mark) + 3;
@@ -2762,6 +2765,28 @@ fn render_modal(
     );
 }
 
+/// Narrowest card inner width that still shows the agent label on the directory row.
+pub const CARD_AGENT_MIN_WIDTH: usize = 16;
+
+/// Agent label shown at the start of a card's directory row (`"Claude Code · "`): the daemon's
+/// human-friendly `agent_label`, else the raw `agent_id`, else `Shell` for a plain shell task.
+/// Capped at half the card width (truncated with `…`) and hidden on very narrow cards, so the
+/// directory keeps its share and the title/summary rows are never affected.
+fn card_agent_badge(task: &TaskInfo, inner_width: usize) -> Option<String> {
+    if inner_width < CARD_AGENT_MIN_WIDTH {
+        return None;
+    }
+    let label = task
+        .agent_label
+        .as_deref()
+        .or(task.agent_id.as_deref())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("Shell");
+    let max_label = inner_width / 2;
+    Some(format!("{} · ", truncate_str(label, max_label)))
+}
+
 fn map_term_color(c: TermColor) -> Color {
     match c {
         TermColor::Default => Color::Reset,
@@ -3081,6 +3106,7 @@ mod tests {
                     status: TaskStatus::Idle,
                     summary: "Watching events".into(),
                     agent_id: None,
+                    agent_label: None,
                     command: vec!["zsh".into()],
                     cwd: "/tmp".into(),
                     worktree_name: None,
@@ -3101,6 +3127,7 @@ mod tests {
                     status: TaskStatus::Running,
                     summary: "Building endpoints".into(),
                     agent_id: Some("claude".into()),
+                    agent_label: Some("Claude Code".into()),
                     command: vec!["zsh".into()],
                     cwd: "/tmp".into(),
                     worktree_name: Some("feat-api".into()),
@@ -3121,6 +3148,7 @@ mod tests {
                     status: TaskStatus::Running,
                     summary: "Running cargo test".into(),
                     agent_id: None,
+                    agent_label: None,
                     command: vec!["zsh".into()],
                     cwd: "/tmp".into(),
                     worktree_name: None,
@@ -3199,6 +3227,7 @@ mod tests {
             status: TaskStatus::Idle,
             summary: "Ready".into(),
             agent_id: None,
+            agent_label: None,
             command: vec!["zsh".into()],
             cwd: "/tmp".into(),
             worktree_name: None,
@@ -3592,4 +3621,81 @@ mod tests {
         assert!(distribute(&[], 50, 12).is_empty());
     }
 
+    fn card_text(task: &TaskInfo, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let groups: Vec<WorkGroupInfo> = Vec::new();
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        terminal
+            .draw(|f| {
+                let view = RenderView {
+                    groups: &groups,
+                    active_group_idx: 0,
+                    selected_task_id: None,
+                    focused_pane_task_id: None,
+                    mode: InputMode::Normal,
+                    card_scroll_col: 0,
+                    session_page: 0,
+                    screens: &screens,
+                    selection: None,
+                    prefs: &prefs,
+                    drag_source: None,
+                    drop_preview: None,
+                    modal: None,
+                    context_menu: None,
+                    status_notice: None,
+                };
+                render_single_card(f, f.area(), task, false, &view);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cards_show_the_agent_label_without_crowding_title_or_summary() {
+        let mut task = sample_group().tasks[1].clone();
+        task.cwd = "/srv/projects/agstew".into();
+        task.worktree_name = None;
+        task.summary = "Building endpoints".into();
+
+        // Wide card: friendly label, then the directory; title and summary rows untouched.
+        let rows = card_text(&task, 60, 5);
+        assert!(rows[1].contains("t2 · API Worker"), "{rows:#?}");
+        assert!(
+            rows[2].contains("Claude Code · /srv/projects/agstew"),
+            "{rows:#?}"
+        );
+        assert!(rows[3].contains("Building endpoints"), "{rows:#?}");
+
+        // Narrow (minimum-width) card: the label is capped at half the row and the directory
+        // keeps the rest (leaf name first); title and summary still render.
+        task.agent_label = Some("A Very Long Custom Agent Name".into());
+        let rows = card_text(&task, CARD_MIN_WIDTH, 5);
+        let inner = CARD_MIN_WIDTH as usize - 2;
+        assert!(rows[1].contains("API"), "{rows:#?}");
+        assert!(rows[2].contains("A Very Long … · "), "{rows:#?}");
+        assert!(rows[2].contains("agstew"), "{rows:#?}");
+        assert!(rows[3].contains("Buil"), "{rows:#?}");
+        let badge = card_agent_badge(&task, inner).unwrap();
+        assert!(display_width(&badge) <= inner / 2 + 3, "{badge:?}");
+
+        // Very narrow card: no label at all, so nothing else is squeezed out.
+        assert_eq!(card_agent_badge(&task, CARD_AGENT_MIN_WIDTH - 1), None);
+        let rows = card_text(&task, CARD_AGENT_MIN_WIDTH as u16 + 1, 5);
+        assert!(!rows[2].contains('·'), "{rows:#?}");
+
+        // No agent: a plain shell task; unknown label falls back to the raw agent id.
+        task.agent_label = None;
+        task.agent_id = None;
+        assert_eq!(card_agent_badge(&task, 40).as_deref(), Some("Shell · "));
+        task.agent_id = Some("mybot".into());
+        assert_eq!(card_agent_badge(&task, 40).as_deref(), Some("mybot · "));
+    }
 }
