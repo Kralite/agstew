@@ -499,6 +499,14 @@ impl PtySession {
         guard.parser.screen().scrollback()
     }
 
+    /// Current `(rows, cols)` of the PTY.
+    pub fn size(&self) -> (u16, u16) {
+        self.state
+            .lock()
+            .map(|s| (s.rows, s.cols))
+            .unwrap_or((0, 0))
+    }
+
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
         let rows = rows.max(2);
         let cols = cols.max(8);

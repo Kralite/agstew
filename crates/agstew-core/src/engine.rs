@@ -35,6 +35,8 @@ pub const DONE_SETTLE_MAX_MS: u64 = 60_000;
 pub const STATUS_POLL_MS: u64 = 500;
 const IDLE_EVENT_MIN_BUSY_MS: u64 = 2_000;
 const IDLE_EVENT_QUIET_MS: u64 = 5_000;
+/// A `running` phase starting this soon after a PTY resize is the program redrawing.
+const RESIZE_REDRAW_MS: u64 = 1_500;
 
 const DEFAULT_LOG_CAPACITY: usize = 500;
 const DEFAULT_PTY_ROWS: u16 = 24;
@@ -72,6 +74,11 @@ struct TaskRecord {
     busy_ms: u64,
     /// Status seen by the last status poll, to detect a task leaving `running`.
     observed_status: Option<TaskStatus>,
+    /// When a client last changed this PTY's size (the program redraws in response).
+    resized_at_ms: u64,
+    /// The current `running` phase began right after a resize: a redraw, not work. Its end is
+    /// not an update for the user and it does not count towards the idle fallback event.
+    running_is_redraw: bool,
 }
 
 impl TaskRecord {
@@ -750,6 +757,8 @@ impl StewardEngine {
                 agent_pid: None,
                 busy_ms: 0,
                 observed_status: None,
+                resized_at_ms: 0,
+                running_is_redraw: false,
             },
         );
         guard.group_order.push(group_id.clone());
@@ -955,6 +964,8 @@ impl StewardEngine {
                 agent_pid: None,
                 busy_ms: 0,
                 observed_status: None,
+                resized_at_ms: 0,
+                running_is_redraw: false,
             },
         );
         append_log(
@@ -1055,8 +1066,15 @@ impl StewardEngine {
             let mut settled = Vec::new();
             for rec in guard.tasks.values_mut() {
                 let now = Self::snapshot_task_record(rec, false, threshold).status;
-                if rec.observed_status.replace(now) == Some(TaskStatus::Running)
+                let prev = rec.observed_status.replace(now);
+                if now == TaskStatus::Running && prev != Some(TaskStatus::Running) {
+                    // First viewing a group resizes its PTYs; the redraw that follows is no update.
+                    rec.running_is_redraw =
+                        now_ms().saturating_sub(rec.resized_at_ms) <= RESIZE_REDRAW_MS;
+                }
+                if prev == Some(TaskStatus::Running)
                     && now != TaskStatus::Running
+                    && !rec.running_is_redraw
                 {
                     settled.push(rec.info.group_id.clone());
                 }
@@ -1088,7 +1106,9 @@ impl StewardEngine {
                 let rec = guard.tasks.get_mut(&tid).expect("checked above");
                 match status {
                     TaskStatus::Running => {
-                        rec.busy_ms += STATUS_POLL_MS;
+                        if !rec.running_is_redraw {
+                            rec.busy_ms += STATUS_POLL_MS;
+                        }
                         continue;
                     }
                     TaskStatus::Idle => {}
@@ -1647,16 +1667,19 @@ impl StewardEngine {
     }
 
     pub fn resize_pty(&self, task_id: &str, rows: u16, cols: u16) -> Result<()> {
-        let pty = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let rec = guard
-                .tasks
-                .get(task_id)
-                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
-            rec.pty
-                .clone()
-                .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?
-        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = guard
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+        let pty = rec
+            .pty
+            .clone()
+            .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?;
+        if pty.size() != (rows.max(2), cols.max(8)) {
+            rec.resized_at_ms = now_ms();
+        }
+        drop(guard);
         pty.resize(rows, cols)
     }
 
@@ -2018,6 +2041,8 @@ impl StewardEngine {
                     agent_pid: t.agent_pid,
                     busy_ms: 0,
                     observed_status: None,
+                    resized_at_ms: 0,
+                    running_is_redraw: false,
                 },
             );
         }

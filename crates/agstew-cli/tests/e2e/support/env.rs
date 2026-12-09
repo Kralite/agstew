@@ -368,19 +368,23 @@ impl E2e {
             .unwrap_or_else(|| panic!("group {gid} not found"))
     }
 
-    /// What a TUI sends while the user views `gid` (`MarkGroupSeen`). Call from sync code only.
-    pub fn mark_group_seen(&self, gid: &str, seq: u64) {
-        let req = agstew_proto::RpcRequest::MarkGroupSeen {
-            group_id: gid.to_string(),
-            seq,
-        };
+    /// One raw RPC to the daemon (what a TUI sends). Call from sync code only.
+    pub fn rpc(&self, req: agstew_proto::RpcRequest) -> agstew_proto::RpcResponse {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let resp = rt.block_on(async {
+        rt.block_on(async {
             let mut c = agstew_server::UdsClient::connect(&self.sock).await.unwrap();
             c.request(&req).await.unwrap()
+        })
+    }
+
+    /// What a TUI sends while the user views `gid` (`MarkGroupSeen`).
+    pub fn mark_group_seen(&self, gid: &str, seq: u64) {
+        let resp = self.rpc(agstew_proto::RpcRequest::MarkGroupSeen {
+            group_id: gid.to_string(),
+            seq,
         });
         assert!(matches!(resp, agstew_proto::RpcResponse::Ok), "{resp:?}");
     }
