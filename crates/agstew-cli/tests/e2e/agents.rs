@@ -15,6 +15,7 @@ pub fn tests() -> Vec<Test> {
         submit_keys_are_discovered_from_each_agent_config,
         submit_key_env_and_json_overrides,
         agy_prompt_is_bare_once_session_hook_is_installed,
+        first_launch_auto_registers_the_agy_hook,
     ]
 }
 
@@ -267,4 +268,43 @@ pub fn agy_prompt_is_bare_once_session_hook_is_installed() {
     e.send(&t.id, "agstew hook session-start");
     let logs = e.wait_log(&t.id, "injectSteps");
     assert!(logs.contains(&format!("[agstew worker · agy] group={g} task={} parent={s}", t.id)), "{logs}");
+}
+
+/// First launch (daemon auto-start) registers the agy SessionStart hook when `~/.gemini` exists,
+/// keeps existing user hooks, is idempotent, and is skipped without `~/.gemini` or with
+/// `AGSTEW_NO_AUTO_SETUP=1`.
+pub fn first_launch_auto_registers_the_agy_hook() {
+    let e = E2e::builder("auto-setup").env("AGSTEW_NO_AUTO_SETUP", "0").build();
+    let hooks = e.home.join(".gemini/config/hooks.json");
+    std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    std::fs::write(&hooks, r#"{"user-hook":{"SessionStart":[{"type":"command","command":"echo hi"}]}}"#).unwrap();
+
+    let (g, s) = e.group_new("agy", None, &["/bin/sh"]);
+    let raw = std::fs::read_to_string(&hooks).unwrap();
+    let merged: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(merged["user-hook"]["SessionStart"][0]["command"], "echo hi", "user hook kept: {raw}");
+    let cmd = merged["agstew-session-context"]["SessionStart"][0]["command"].as_str().unwrap_or_default();
+    assert!(cmd.ends_with("\" hook session-start"), "agstew hook registered: {raw}");
+
+    // With the hook in place, agy launches get a bare prompt (the guide comes from the hook).
+    let t = e.spawn(Some(as_task(&g, &s, None)), &["-t", "agy", "--agent", "agy", "--prompt", "@print AUTO_BARE"]);
+    e.wait_log(&t.id, "\nAUTO_BARE");
+    let inv = e.invocation_for("agy", &t.id);
+    assert_eq!(value_after(&args_of(&inv), "--prompt-interactive"), Some("@print AUTO_BARE"));
+
+    // A second first-launch leaves the file byte-for-byte unchanged.
+    e.ok(&["stop"]);
+    e.ok(&["start", "--no-tui"]);
+    assert_eq!(std::fs::read_to_string(&hooks).unwrap(), raw, "auto setup must be idempotent");
+
+    // No ~/.gemini (no agy config written) -> nothing is created.
+    let bare = E2e::builder("auto-setup-none").default_keys().env("AGSTEW_NO_AUTO_SETUP", "0").build();
+    bare.ok(&["start", "--no-tui"]);
+    assert!(!bare.home.join(".gemini").exists(), "auto setup must not create ~/.gemini");
+
+    // Opt-out: ~/.gemini exists (agy keybindings profile) but the hook is not registered.
+    let off = E2e::new("auto-setup-off");
+    assert!(off.home.join(".gemini").is_dir());
+    off.ok(&["start", "--no-tui"]);
+    assert!(!off.home.join(".gemini/config/hooks.json").exists(), "AGSTEW_NO_AUTO_SETUP=1 must skip auto setup");
 }

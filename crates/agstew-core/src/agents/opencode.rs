@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -98,6 +98,7 @@ impl AgentAdapter for OpenCodeAdapter {
             TaskRole::Steward => format!(
                 "# agstew Steward Coordination Protocol (OpenCode)\n\
                  - Context: `group={}` `task={}` `role=steward`\n\
+                 - {delegation}\n\
                  - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
                  - Receive events: run `agstew wait --any --timeout 300` when waiting on subtasks, or `agstew inbox` between user turns.\n\
                  - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`.\n\
@@ -106,16 +107,16 @@ impl AgentAdapter for OpenCodeAdapter {
                    * `alive=true` & `waiting_mailbox=false` (follow-up task / steer / queue to live interactive agent): `agstew send <id> \"...\"`.\n\
                    * `alive=false`: `agstew spawn`.\n\
                  - {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE
+                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
                 format!(
                     "# agstew Worker Coordination Protocol (OpenCode)\n\
                      - Context: `group={}` `task={}` `parent={parent}` `role=worker`\n\
-                     - Update card progress: `agstew update --status working --summary \"...\"`\n\
-                     - If blocked needing a decision from {parent}: `agstew report --status blocked \"<question>\"` then `agstew wait`\n\
-                     - {}",
+                     - {}\n\
+                     - Update card progress: `agstew card --status working --summary \"...\"`\n\
+                     - If blocked needing a decision from {parent}: `agstew report --status blocked \"<question>\"` then `agstew wait`",
                     ctx.group_id, ctx.task_id, WORKER_DONE_RULE
                 )
             }

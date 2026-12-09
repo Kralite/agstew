@@ -405,6 +405,15 @@ impl PtySession {
         now_ms().saturating_sub(last) <= threshold_ms
     }
 
+    /// Milliseconds since the PTY last produced output (or was typed into).
+    pub fn quiet_ms(&self) -> u64 {
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return u64::MAX;
+        }
+        now_ms().saturating_sub(last)
+    }
+
     pub fn touch_activity(&self) {
         self.has_user_interaction.store(1, Ordering::Relaxed);
         self.last_activity_ms.store(now_ms(), Ordering::Relaxed);

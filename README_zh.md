@@ -66,9 +66,11 @@ claude            # 在 Main 窗格里运行你的 Agent，它会自动拿到协
 ### 升级 agstew
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
-agstew reload              # 热重载：Daemon 原地换成新二进制，所有会话保持运行
+agstew update              # 下载最新发布版，校验 SHA-256，替换二进制并热重载 Daemon
+agstew update --check      # 只显示“当前版本 → 最新版本”（或“已是最新”）
 ```
+
+`agstew update` 会保留全部会话（把运行中的 Daemon 热重载到新二进制）；下载、校验或自检任一步失败时，现有安装都不会被改动。手动重新运行安装脚本再执行 `agstew reload` 效果相同。
 
 `agstew start` / `stop` / `restart` 是常规的生命周期三件套；`stop` 与 `restart`（= stop + start）会关闭全部会话。早于热重载功能的旧 Daemon 需要先执行一次 `agstew restart`。
 
@@ -86,7 +88,9 @@ agstew reload              # 热重载：Daemon 原地换成新二进制，所�
 | `agstew group new --name <n> [--agent <id>]` | 新建工作组标签页；工作组跟随 Main 终端所在目录 |
 | `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <名称>] [--pin\|--no-pin] [-- <cmd>]` | 派生子任务（在任务内部派生时默认不 Pin） |
 | `agstew report [-s working\|blocked\|done] "<消息>"` | 向父任务信箱汇报 |
-| `agstew watch` / `agstew wait --any` | 流式事件（Claude `Monitor`）/ 阻塞到下一个事件（`agy` Background Task） |
+| `agstew card [--title …] [--status …] [--summary …]` | 修改任务卡片（原 `agstew update`，旧写法带卡片参数时仍会自动转发） |
+| `agstew update [--check]` | 自升级到最新发布版并热重载 Daemon |
+| `agstew watch` / `agstew wait --any` | 流式事件（Claude `Monitor`）/ 阻塞到下一个事件（`agy` Background Task）；`event=status status=idle` 表示子任务未汇报就安静下来了 |
 | `agstew status` / `inbox` / `logs <id> --tail 30` | 纯文本状态、未读消息、剥离 ANSI 的输出尾部 |
 | `agstew reply <id> "<消息>"` / `send <id> "<文本>"` | 答复阻塞中的子任务 / 向运行中的任务输入并提交 |
 | `agstew pin` / `unpin` / `layout …` / `kill <id>` | 会话区与布局控制、关闭子任务 |

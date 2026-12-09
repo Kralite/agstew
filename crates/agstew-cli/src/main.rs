@@ -4,7 +4,7 @@ use agstew_core::{
         install_panic_hook, log_file_path, open_daemon_stderr_file, read_log_tail, LogFileKind,
     },
     shims::{
-        agy_session_start_hook_json, build_shimmed_execution, dynamic_context_from_env,
+        build_shimmed_execution, session_start_hook_json, dynamic_context_from_env,
         ensure_shim_dir, ensure_zdotdir_proxy, resolve_real_binary,
     },
 };
@@ -174,8 +174,9 @@ enum Commands {
         command: Vec<String>,
     },
 
-    /// Proactively update a task card's title, status, or current execution summary
-    Update {
+    /// Update a task card's title, status, or current execution summary (formerly `agstew update`)
+    #[command(after_help = "Examples:\n  agstew card --status running --summary \"Refactoring the RPC layer\"\n  agstew card --task g1.t3 --title \"API refactor\"\n\n`agstew update --title/--status/--summary/--task …` still works (it is forwarded here with a note on stderr), but `agstew update` without those flags upgrades agstew itself.")]
+    Card {
         /// Target task ID (defaults to $AGSTEW_TASK_ID)
         #[arg(long)]
         task: Option<String>,
@@ -195,6 +196,25 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Upgrade agstew to the latest release and hot-reload the running daemon (sessions kept)
+    #[command(after_help = "Downloads the latest GitHub release for this platform, verifies its SHA-256 checksum and \
+`--version`, then atomically replaces this agstew binary (the current install is untouched if any \
+step fails) and hot-reloads a running daemon onto it, like `agstew reload`.\n\n\
+Examples:\n  agstew update            # upgrade if a newer release exists\n  agstew update --check    # only report current → latest\n\n\
+Task cards moved to `agstew card`; `agstew update --title/--status/--summary/--task …` is still forwarded there.\n\
+Homebrew installs are left to `brew upgrade`.\n\
+Environment: AGSTEW_UPDATE_API (latest-release JSON URL) and AGSTEW_UPDATE_DOWNLOAD (asset base URL, \
+`<base>/<tag>/<asset>`) override the GitHub endpoints.")]
+    Update {
+        /// Only check whether a newer release exists; change nothing
+        #[arg(long)]
+        check: bool,
+
+        /// Don't hot-reload the running daemon onto the new binary afterwards
+        #[arg(long)]
+        no_reload: bool,
     },
 
     /// Report subtask progress, completion, or a blocking question to the parent/steward mailbox
@@ -221,7 +241,7 @@ enum Commands {
     },
 
     /// Stream real-time single-line plain-text mailbox events (auto-exits 0 when watched subtasks close/exit so Claude `Monitor` terminates in lockstep)
-    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.")]
+    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.\n\nEvents:\n  One line per event: reports (`status=working|blocked|done`), replies, `event=exited`, and `event=status status=idle` when a subtask that was busy goes quiet WITHOUT reporting (once per busy period; check `agstew logs <id> --tail 80`).")]
     Watch {
         /// Filter by WorkGroup ID (defaults to $AGSTEW_GROUP_ID if set)
         #[arg(long, short = 'g')]
@@ -370,6 +390,12 @@ enum Commands {
         /// Override the auto-detected submit key or chord (e.g. `enter`, `cmd+enter`, `ctrl+enter`, `ctrl+x ctrl+s`)
         #[arg(long)]
         submit_key: Option<String>,
+
+        /// Don't append the "report when done" reminder. It is added by default when the target
+        /// is a worker running an agent, except for `/slash` commands, `!shell` input, text that
+        /// already mentions `agstew report`, or a daemon started with AGSTEW_NO_REPORT_REMINDER=1
+        #[arg(long)]
+        no_reminder: bool,
     },
 
     /// Pin a task session as a column on the lower session track
@@ -443,7 +469,11 @@ enum Commands {
 #[derive(Subcommand, Debug)]
 enum HookEvent {
     /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`)
-    SessionStart,
+    SessionStart {
+        /// Agent whose hook format to emit (`agy` default, `claude` for resumed Claude sessions)
+        #[arg(long, default_value = "agy")]
+        agent: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -566,7 +596,14 @@ fn main() -> Result<()> {
     if raw_args.get(1).map(String::as_str) == Some("hook")
         && raw_args.get(2).map(String::as_str) == Some("session-start")
     {
-        return run_session_start_hook();
+        // `--agent <id>` picks the hook payload format (default `agy` for older registrations).
+        let agent = raw_args
+            .iter()
+            .position(|a| a == "--agent")
+            .and_then(|i| raw_args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("agy");
+        return run_session_start_hook(agent);
     }
 
     tokio::runtime::Builder::new_multi_thread()
@@ -576,9 +613,9 @@ fn main() -> Result<()> {
         .block_on(async_main())
 }
 
-fn run_session_start_hook() -> Result<()> {
+fn run_session_start_hook(agent: &str) -> Result<()> {
     let registry = AgentRegistry::default();
-    println!("{}", agy_session_start_hook_json(&registry));
+    println!("{}", session_start_hook_json(&registry, agent));
     Ok(())
 }
 
@@ -655,7 +692,7 @@ fn exec_agent_shim(args: &[String]) -> Result<()> {
 }
 
 async fn async_main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(card_compat_args(std::env::args().collect()));
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     install_panic_hook("cli", socket_path.clone(), None);
 
@@ -913,7 +950,10 @@ async fn async_main() -> Result<()> {
                 }
             }
         }
-        Some(Commands::Update {
+        Some(Commands::Update { check, no_reload }) => {
+            run_self_update(&socket_path, check, no_reload).await?;
+        }
+        Some(Commands::Card {
             task,
             title,
             status,
@@ -1273,6 +1313,7 @@ async fn async_main() -> Result<()> {
             text,
             no_enter,
             submit_key,
+            no_reminder,
         }) => {
             ensure_daemon(&socket_path).await?;
             let mut client = UdsClient::connect(&socket_path).await?;
@@ -1282,6 +1323,7 @@ async fn async_main() -> Result<()> {
                     text,
                     press_enter: !no_enter,
                     submit_key_override: submit_key,
+                    no_report_reminder: no_reminder,
                 })
                 .await?;
             println!("ok");
@@ -1458,8 +1500,8 @@ async fn async_main() -> Result<()> {
             }
         }
         Some(Commands::Hook { event }) => match event {
-            HookEvent::SessionStart => {
-                run_session_start_hook()?;
+            HookEvent::SessionStart { agent } => {
+                run_session_start_hook(&agent)?;
             }
         },
     }
@@ -1608,6 +1650,227 @@ fn auto_host_setup() {
     let _ = agstew_core::agents::agy::AgyAdapter::merge_hooks_json(&hooks, &exe);
 }
 
+const UPDATE_API_DEFAULT: &str = "https://api.github.com/repos/Kralite/agstew/releases/latest";
+const UPDATE_DOWNLOAD_DEFAULT: &str = "https://github.com/Kralite/agstew/releases/download";
+
+/// `curl -fsSL <url>` to a string (or to `out`).
+fn curl(url: &str, out: Option<&Path>) -> Result<String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-fsSL", "--retry", "2", "-H", "User-Agent: agstew-update"]);
+    if let Some(o) = out {
+        cmd.arg("-o").arg(o);
+    }
+    let res = cmd.arg(url).output().context("failed to run curl")?;
+    if !res.status.success() {
+        bail!(
+            "download failed: {url} ({})",
+            String::from_utf8_lossy(&res.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&res.stdout).to_string())
+}
+
+/// `a > b` for dotted numeric versions (`0.1.10 > 0.1.9`); pre-release suffixes are ignored.
+fn version_newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
+    };
+    parse(a) > parse(b)
+}
+
+/// Release asset target triple for this build.
+fn release_target() -> Result<String> {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        "x86_64" => "x86_64",
+        other => bail!("no prebuilt agstew for architecture {other}"),
+    };
+    let os = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "linux" => "unknown-linux-gnu",
+        other => bail!("no prebuilt agstew for {other}"),
+    };
+    Ok(format!("{arch}-{os}"))
+}
+
+fn sha256_of(path: &Path) -> Result<String> {
+    for (prog, args) in [("shasum", &["-a", "256"][..]), ("sha256sum", &[][..])] {
+        if let Ok(out) = std::process::Command::new(prog).args(args).arg(path).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(h) = text.split_whitespace().next() {
+                    return Ok(h.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    bail!("no shasum/sha256sum available to verify the download")
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_file(&p, name) {
+                return Some(found);
+            }
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// `agstew update`: upgrade this binary to the latest release, then hot-reload the daemon.
+async fn run_self_update(socket_path: &Path, check: bool, no_reload: bool) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    let api = env_non_empty("AGSTEW_UPDATE_API").unwrap_or_else(|| UPDATE_API_DEFAULT.into());
+    let release: serde_json::Value = serde_json::from_str(&curl(&api, None)?)
+        .context("could not parse the latest-release response")?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| anyhow!("latest release has no tag_name"))?
+        .to_string();
+    let latest = tag.trim_start_matches('v').to_string();
+    if !version_newer(&latest, current) {
+        println!("agstew {current} is up to date (latest release: {tag})");
+        return Ok(());
+    }
+    println!("agstew {current} → {latest} available");
+    if check {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()
+        .context("cannot locate the running agstew binary")?
+        .canonicalize()
+        .context("cannot resolve the agstew binary path")?;
+    if exe.to_string_lossy().contains("/Cellar/") {
+        bail!("agstew was installed by Homebrew; upgrade it with `brew upgrade agstew`");
+    }
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow!("agstew binary has no parent directory"))?;
+
+    let target = release_target()?;
+    let asset = format!("agstew-cli-{target}.tar.xz");
+    let base = env_non_empty("AGSTEW_UPDATE_DOWNLOAD").unwrap_or_else(|| UPDATE_DOWNLOAD_DEFAULT.into());
+    let work = std::env::temp_dir().join(format!("agstew-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let result = (|| -> Result<PathBuf> {
+        let archive = work.join(&asset);
+        println!("downloading {asset} ({tag})…");
+        curl(&format!("{base}/{tag}/{asset}"), Some(&archive))?;
+        let expected = curl(&format!("{base}/{tag}/{asset}.sha256"), None)?;
+        let expected = expected
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let actual = sha256_of(&archive)?;
+        if expected.is_empty() || expected != actual {
+            bail!("checksum mismatch for {asset} (expected {expected}, got {actual})");
+        }
+        let unpacked = work.join("unpacked");
+        std::fs::create_dir_all(&unpacked)?;
+        let ok = std::process::Command::new("tar")
+            .arg("-xJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&unpacked)
+            .status()
+            .context("failed to run tar")?
+            .success();
+        if !ok {
+            bail!("could not unpack {asset}");
+        }
+        let new_bin = find_file(&unpacked, "agstew")
+            .ok_or_else(|| anyhow!("{asset} contains no agstew binary"))?;
+        let ver = std::process::Command::new(&new_bin).arg("--version").output()?;
+        let ver = String::from_utf8_lossy(&ver.stdout).to_string();
+        if !ver.contains(&latest) {
+            bail!("downloaded binary reports `{}`, expected {latest}", ver.trim());
+        }
+        // Same directory → atomic rename; nothing is touched if this fails.
+        let staged = dir.join(".agstew.update.tmp");
+        std::fs::copy(&new_bin, &staged)
+            .with_context(|| format!("cannot write into {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+        }
+        if let Err(err) = std::fs::rename(&staged, &exe) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err).with_context(|| format!("cannot replace {}", exe.display()));
+        }
+        Ok(exe.clone())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    let installed = result.context("upgrade failed; the current agstew install was not changed")?;
+    println!("installed agstew {current} → {latest} at {}", installed.display());
+
+    if no_reload {
+        println!("daemon not reloaded (--no-reload); run `agstew reload` to switch it to {latest}");
+        return Ok(());
+    }
+    let running = match UdsClient::connect(socket_path).await {
+        Ok(mut c) => c.request(&RpcRequest::Ping).await.is_ok(),
+        Err(_) => false,
+    };
+    if !running {
+        println!("no daemon running; {latest} will be used on the next start");
+        return Ok(());
+    }
+    match live_restart_daemon_onto(socket_path, Some(&installed)).await {
+        Ok(_) => println!("daemon reloaded onto {latest} (sessions kept)"),
+        Err(err) => println!("binary upgraded, but reloading the daemon failed: {err:#}\nrun `agstew reload` (keeps sessions) or `agstew restart`"),
+    }
+    Ok(())
+}
+
+/// Card flags of the old `agstew update` (renamed to `agstew card`).
+const CARD_FLAGS: &[&str] = &["--title", "--status", "--summary", "--task"];
+
+/// Agents started before the rename still run `agstew update --summary …`: when `update` comes
+/// with card flags, treat it as `agstew card` (with a note on stderr) instead of upgrading.
+fn card_compat_args(mut args: Vec<String>) -> Vec<String> {
+    // Find the subcommand, skipping global options (`--socket <path>`).
+    let mut idx = 1;
+    while let Some(a) = args.get(idx) {
+        if a == "--socket" {
+            idx += 2;
+        } else if a.starts_with('-') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if args.get(idx).map(String::as_str) != Some("update") {
+        return args;
+    }
+    let has_card_flag = args[idx + 1..].iter().any(|a| {
+        CARD_FLAGS
+            .iter()
+            .any(|f| a == f || a.starts_with(&format!("{f}=")))
+    });
+    if has_card_flag {
+        eprintln!(
+            "note: `agstew update` for task cards was renamed to `agstew card`; running `agstew card` \
+             (`agstew update` without card flags now upgrades agstew)"
+        );
+        args[idx] = "card".to_string();
+    }
+    args
+}
+
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
@@ -1628,6 +1891,11 @@ async fn reconnect_daemon(socket_path: &Path) -> Result<UdsClient> {
 /// Live-restart the running daemon onto this binary (sessions kept). Returns `false` when no
 /// daemon was running and a fresh one was started instead.
 async fn live_restart_daemon(socket_path: &Path) -> Result<bool> {
+    live_restart_daemon_onto(socket_path, None).await
+}
+
+/// Like [`live_restart_daemon`], re-exec'ing the daemon as `exe` (default: this binary).
+async fn live_restart_daemon_onto(socket_path: &Path, exe: Option<&Path>) -> Result<bool> {
     let Ok(mut client) = UdsClient::connect(socket_path).await else {
         ensure_daemon(socket_path).await?;
         return Ok(false);
@@ -1636,8 +1904,9 @@ async fn live_restart_daemon(socket_path: &Path) -> Result<bool> {
         ensure_daemon(socket_path).await?;
         return Ok(false);
     }
-    let exe = std::env::current_exe()
-        .ok()
+    let exe = exe
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok())
         .map(|p| agstew_core::shims::stable_agstew_exe(&p).to_string_lossy().to_string());
     match client.request_raw(&RpcRequest::LiveRestart { exe }).await {
         Ok(RpcResponse::Ok) => {}

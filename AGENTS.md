@@ -9,6 +9,7 @@
 3. **Plain-text event mailbox (never pollute PTY input)**: subtask reports and exit events are written only to mailboxes and the event stream; never inject text into the steward PTY's `stdin`. The steward wakes via `agstew watch` (Claude `Monitor`) or `agstew wait --any` (`agy` Background Task, `WaitMsBeforeAsync: 500`). Only `agstew send` may explicitly write keystrokes to a target PTY.
 4. **Lightweight plain-text progress checks**: prefer structured state and mailboxes (`agstew status` / `agstew inbox`); fall back to `agstew logs <id> --tail N` from the ANSI-stripped in-memory ring buffer. No screenshots or full-screen escape-sequence snapshots.
 5. **Single-binary dynamic context injection, on-demand worktrees**: agent coordination prompts are compiled into the single binary and injected dynamically via the per-pane `PATH` shim and a conditional `SessionStart` hook (no external static skill files). Git worktrees are off by default and created only when entered in the UI or passed via `--worktree`.
+   - **Keep the injected guides accurate.** The steward/worker guides agstew injects into agents (`render_guide` in `agstew-core/src/agents/*.rs`, `generic_coordination_guide`) are what agents act on verbatim. Whenever code or behavior changes, update them in the same change so every instruction stays correct and can be followed as written, including exact commands and tool calls.
 6. **Keep CLI `--help` in sync**: any change to a subcommand, flag, environment-variable fallback (`$AGSTEW_*`) or default behavior must update the `--help` text and examples in `crates/agstew-cli`, so humans and agents can use `agstew [subcommand] --help` alone to call it correctly.
 7. **Bilingual docs**: every user-facing doc exists in English (`<name>.md`) and Chinese (`<name>_zh.md`) with a language switcher under the H1 and same-language cross-links; update both together. `AGENTS.md` is English-only.
 
@@ -26,6 +27,8 @@ cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+**Every code change maintains the end-to-end tests too** (bug fix or feature alike): add e2e tests that cover the new behavior or reproduce the fixed bug, and adjust existing tests the change affects. Do not change code without its tests. How to write them: [docs/testing.md §6](./docs/testing.md#6-writing-a-new-e2e-test).
 
 ## 3. Detailed docs (read as needed)
 

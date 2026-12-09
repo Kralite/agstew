@@ -25,6 +25,8 @@ pub fn tests() -> Vec<Test> {
         window_resize_scrollback_and_alternate_screen_apps,
         pages_pane_buttons_theme_and_worktree_checkbox,
         close_dialog_offers_worktree_removal_based_on_its_state,
+        text_fields_edit_at_the_cursor,
+        main_window_border_has_its_own_accent,
     ]
 }
 
@@ -445,10 +447,17 @@ pub fn drag_reorders_cards_splits_panes_and_resizes_columns() {
 
     block_on(async {
         let mut t = attach(&e).await;
-        // Drag card b onto the steward card → b moves ahead of a.
-        let cb = t.hit_map().cards.iter().find(|c| c.task_id == b).unwrap().rect;
+        // Only a card's title is a drag handle: dragging from its body does not reorder.
+        let card_b = t.hit_map().cards.iter().find(|c| c.task_id == b).cloned().unwrap();
         let cs = t.hit_map().cards.iter().find(|c| c.task_id == s).unwrap().rect;
-        t.drag((cb.x + cb.width / 2, cb.y + 1), (cs.x + 1, cs.y + 1)).await.unwrap();
+        let cb = card_b.rect;
+        let before = e.group(&g).card_grid.rows.concat();
+        t.drag((cb.x + cb.width / 2, cb.y + 3), (cs.x + 1, cs.y + 1)).await.unwrap();
+        t.tick().await.unwrap();
+        assert_eq!(e.group(&g).card_grid.rows.concat(), before, "body drag must not reorder");
+        // Drag card b by its title onto the steward card → b moves ahead of a.
+        let title = card_b.title_rect.expect("card title handle");
+        t.drag((title.x + 1, title.y), (cs.x + 1, cs.y + 1)).await.unwrap();
         until(&mut t, "card order changed", |_| {
             let o = e.group(&g).card_grid.rows.concat();
             o.iter().position(|x| x == &b) < o.iter().position(|x| x == &a)
@@ -462,9 +471,17 @@ pub fn drag_reorders_cards_splits_panes_and_resizes_columns() {
         t.drag((pb.header_rect.x + 4, pb.header_rect.y), target).await.unwrap();
         until(&mut t, "b stacked under a", |_| columns(&e, &g).iter().any(|c| c == &vec![a.clone(), b.clone()])).await;
 
-        // Drag the border between the two remaining columns → column weights change.
-        let h = t.hit_map().resize_handles.first().cloned().expect("column resize handle");
-        let (hx, hy) = (h.rect.x + h.rect.width / 2, h.rect.y + h.rect.height / 2);
+        // Drag the junction between the two remaining columns *on the title row* → it only
+        // resizes (no pane move), column weights change.
+        let h = t
+            .hit_map()
+            .resize_handles
+            .iter()
+            .find(|h| matches!(h.kind, agstew_tui::render::ResizeKind::Columns { .. }))
+            .cloned()
+            .expect("column resize handle");
+        let layout_before = columns(&e, &g);
+        let (hx, hy) = (h.rect.x + h.rect.width / 2, h.rect.y);
         t.drag((hx, hy), (hx + 20, hy)).await.unwrap();
         until(&mut t, "column weights changed", |_| {
             let cols = e.group(&g).session_columns;
@@ -473,6 +490,7 @@ pub fn drag_reorders_cards_splits_panes_and_resizes_columns() {
         .await;
         let cols = e.group(&g).session_columns;
         assert!(cols[0].weight > cols[1].weight, "dragging right widens the left column");
+        assert_eq!(columns(&e, &g), layout_before, "a junction drag must not move panes");
     });
 }
 
@@ -704,5 +722,86 @@ pub fn close_dialog_offers_worktree_removal_based_on_its_state() {
         t.key(KeyCode::Char('y')).await.unwrap();
         until(&mut t, "dirty task closed", |_| e.group(&g).tasks.iter().all(|x| x.id != dirty.id)).await;
         assert!(dirty_dir.join("unsaved.txt").exists(), "work must be kept");
+    });
+}
+
+/// Rename / new-task text fields have a real cursor: ←/→, Home/End, Backspace/Delete and typing
+/// all act at the cursor position (bug 44).
+pub fn text_fields_edit_at_the_cursor() {
+    let e = E2e::new("tui-textfield");
+    let (_g, s) = e.group_new("txt", None, &["/bin/sh"]);
+    block_on(async {
+        let mut t = attach(&e).await;
+        let title = t
+            .hit_map()
+            .cards
+            .iter()
+            .find(|c| c.task_id == s)
+            .and_then(|c| c.title_rect)
+            .unwrap();
+        t.click(title.x + 1, title.y).await.unwrap();
+        // Ctrl-b r → rename "Main".
+        t.key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL).await.unwrap();
+        t.key(KeyCode::Char('r')).await.unwrap();
+        assert!(matches!(t.modal(), Some(PromptModal::RenameTask { .. })), "{}", t.text());
+        t.key(KeyCode::Left).await.unwrap();
+        t.key(KeyCode::Left).await.unwrap();
+        t.type_text("X").await.unwrap(); // Ma|in → MaX|in
+        t.key(KeyCode::Home).await.unwrap();
+        t.key(KeyCode::Delete).await.unwrap(); // |MaXin → |aXin
+        t.key(KeyCode::End).await.unwrap();
+        t.type_text("!").await.unwrap(); // aXin!
+        match t.modal() {
+            Some(PromptModal::RenameTask { buffer, .. }) => assert_eq!(buffer.as_str(), "aXin!"),
+            other => panic!("rename modal expected, got {other:?}"),
+        }
+        t.key(KeyCode::Enter).await.unwrap();
+        e.wait_task(&s, "renamed with cursor edits", |task| task.title == "aXin!");
+
+        // Ctrl-b c → new task panel: the title field edits at the cursor too.
+        t.key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL).await.unwrap();
+        t.key(KeyCode::Char('c')).await.unwrap();
+        for _ in 0..3 {
+            t.key(KeyCode::Left).await.unwrap();
+        }
+        t.type_text("_").await.unwrap(); // wor_|ker
+        let title_of = |t: &HeadlessTui| match t.modal() {
+            Some(PromptModal::SpawnTask { title, .. }) => title.as_str().to_string(),
+            other => panic!("spawn modal expected, got {other:?}"),
+        };
+        assert_eq!(title_of(&t), "wor_ker");
+        t.key(KeyCode::Backspace).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        t.type_text("-").await.unwrap(); // work-|er
+        assert_eq!(title_of(&t), "work-er");
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(t.modal().is_none());
+    });
+}
+
+/// The Main (steward) pane and card borders use their own accent (the theme accent's complement),
+/// distinct from worker panes (bug 52).
+pub fn main_window_border_has_its_own_accent() {
+    let e = E2e::new("tui-steward-accent");
+    let (g, s) = e.group_new("accent", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "w", "--pin", "--", "/bin/sh"]).id;
+    block_on(async {
+        let mut t = attach(&e).await;
+        until(&mut t, "both panes", |t| t.hit_map().panes.len() >= 2).await;
+        // Select the worker so the Main card shows its own (unselected) border.
+        let wt = t.hit_map().cards.iter().find(|c| c.task_id == w).and_then(|c| c.title_rect).unwrap();
+        t.click(wt.x + 1, wt.y).await.unwrap();
+        let border_fg = |t: &HeadlessTui, tid: &str| {
+            let p = t.hit_map().panes.iter().find(|p| p.task_id == tid).unwrap().outer_rect;
+            t.fg_at(p.x, p.y + 2)
+        };
+        let card_fg = |t: &HeadlessTui, tid: &str| {
+            let c = t.hit_map().cards.iter().find(|c| c.task_id == tid).unwrap().rect;
+            t.fg_at(c.x, c.y + 1)
+        };
+        let (main_pane, worker_pane) = (border_fg(&t, &s), border_fg(&t, &w));
+        assert_eq!(main_pane, card_fg(&t, &s), "Main pane and card share the steward accent");
+        assert_ne!(main_pane, worker_pane, "Main border must differ from worker borders");
+        assert_ne!(main_pane, card_fg(&t, &w));
     });
 }

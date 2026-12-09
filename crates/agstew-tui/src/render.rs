@@ -1,4 +1,5 @@
 use crate::clipboard::{char_display_width, PaneSelection};
+use crate::text_input::TextInput;
 use agstew_proto::{
     short_task_id,
     CardMoveTarget, ScreenSnapshot, SessionMoveTarget, TaskId, TaskInfo, TaskRole, TaskStatus,
@@ -127,6 +128,157 @@ pub const THEMES: [Theme; 6] = [
 
 static THEME_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// RGB of a terminal color (xterm defaults for named / 256-color indexes).
+pub fn color_rgb(c: Color) -> (u8, u8, u8) {
+    const BASE: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 0, 0),
+        (0, 205, 0),
+        (205, 205, 0),
+        (0, 0, 238),
+        (205, 0, 205),
+        (0, 205, 205),
+        (229, 229, 229),
+        (127, 127, 127),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (92, 92, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    let idx = |i: u8| -> (u8, u8, u8) {
+        match i {
+            0..=15 => BASE[i as usize],
+            16..=231 => {
+                let n = i - 16;
+                let lv = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                (lv(n / 36), lv((n / 6) % 6), lv(n % 6))
+            }
+            _ => {
+                let g = 8 + (i - 232) * 10;
+                (g, g, g)
+            }
+        }
+    };
+    match c {
+        Color::Black => idx(0),
+        Color::Red => idx(1),
+        Color::Green => idx(2),
+        Color::Yellow => idx(3),
+        Color::Blue => idx(4),
+        Color::Magenta => idx(5),
+        Color::Cyan => idx(6),
+        Color::Gray => idx(7),
+        Color::DarkGray => idx(8),
+        Color::LightRed => idx(9),
+        Color::LightGreen => idx(10),
+        Color::LightYellow => idx(11),
+        Color::LightBlue => idx(12),
+        Color::LightMagenta => idx(13),
+        Color::LightCyan => idx(14),
+        Color::White => idx(15),
+        Color::Indexed(i) => idx(i),
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Reset => (200, 200, 200),
+    }
+}
+
+/// (hue°, saturation, lightness) of an RGB color.
+pub fn rgb_to_hsl((r, g, b): (u8, u8, u8)) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = (h.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let to = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (to(r1), to(g1), to(b1))
+}
+
+/// Nearest xterm-256 color (cube 16..=231 or gray ramp) to an RGB value.
+fn nearest_indexed((r, g, b): (u8, u8, u8)) -> Color {
+    let dist = |(a, b2, c): (u8, u8, u8)| -> i32 {
+        let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2);
+        d(a, r) + d(b2, g) + d(c, b)
+    };
+    (16u8..=255)
+        .min_by_key(|&i| dist(color_rgb(Color::Indexed(i))))
+        .map(Color::Indexed)
+        .unwrap_or(Color::Reset)
+}
+
+/// Accent for the Main (steward) window: the theme accent's complement (hue + 180°), kept at a
+/// moderate saturation / lightness so it reads on dark and light backgrounds without glare, and
+/// quantized to the 256-color palette like every theme color. Greyscale themes get a muted amber.
+pub fn steward_accent() -> Color {
+    let (h, s, _) = rgb_to_hsl(color_rgb(th().accent));
+    if s < 0.15 {
+        return Color::Indexed(179);
+    }
+    // Bright hues (yellow / green) need a lower lightness to stay legible on light backgrounds:
+    // take the lightest candidate that has enough contrast on both a dark and a white background.
+    let mut fallback = None;
+    for l in [0.62, 0.58, 0.54, 0.5, 0.46, 0.42] {
+        for sat in [s.clamp(0.45, 0.7), 0.5, 0.4] {
+            let c = nearest_indexed(hsl_to_rgb(h + 180.0, sat, l));
+            let (_, qs, _) = rgb_to_hsl(color_rgb(c));
+            fallback.get_or_insert(c);
+            if qs <= 0.8
+                && contrast_ratio(c, Color::Rgb(0x1e, 0x20, 0x30)) >= 3.0
+                && contrast_ratio(c, Color::Rgb(255, 255, 255)) >= 2.0
+            {
+                return c;
+            }
+        }
+    }
+    fallback.unwrap_or(Color::Indexed(179))
+}
+
+/// WCAG contrast ratio between two colors.
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| {
+        let (r, g, b) = color_rgb(c);
+        let lin = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
 /// The active theme.
 pub fn th() -> &'static Theme {
     &THEMES[THEME_IDX.load(std::sync::atomic::Ordering::Relaxed) % THEMES.len()]
@@ -140,6 +292,55 @@ pub fn set_theme(id: &str) {
 
 pub const CARD_MIN_WIDTH: u16 = 28;
 pub const SESSION_MIN_COL_WIDTH: u16 = 44;
+/// Smallest session column / pane a layout ever produces (also the resize-drag limits).
+pub const SESSION_MIN_BOX_WIDTH: u16 = 12;
+pub const SESSION_MIN_BOX_HEIGHT: u16 = 4;
+
+/// Split `total` cells by `weights` (ratios), but never hand a box less than `min` cells while
+/// there is room for all of them: undersized boxes are raised to `min` and the difference is taken
+/// from the others in proportion to their weights. If even `min` each does not fit, split evenly.
+pub fn distribute(weights: &[u32], total: u16, min: u16) -> Vec<u16> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total = total as u32;
+    let min = min as u32;
+    let even = |total: u32| -> Vec<u16> {
+        (0..n as u32)
+            .map(|i| (total / n as u32 + u32::from(i < total % n as u32)) as u16)
+            .collect()
+    };
+    if total < min * n as u32 {
+        return even(total);
+    }
+    let mut fixed = vec![false; n];
+    loop {
+        let free_total = total - min * fixed.iter().filter(|f| **f).count() as u32;
+        let wsum: u64 = (0..n).filter(|&i| !fixed[i]).map(|i| weights[i].max(1) as u64).sum();
+        // Largest-remainder rounding of the free space over the unfixed boxes.
+        let mut sizes = vec![min; n];
+        let mut rems = Vec::new();
+        let mut used = 0u32;
+        for i in (0..n).filter(|&i| !fixed[i]) {
+            let exact = free_total as u64 * weights[i].max(1) as u64;
+            sizes[i] = (exact / wsum) as u32;
+            used += sizes[i];
+            rems.push((exact % wsum, i));
+        }
+        rems.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, i) in rems.iter().take((free_total - used) as usize) {
+            sizes[*i] += 1;
+        }
+        let under: Vec<usize> = (0..n).filter(|&i| !fixed[i] && sizes[i] < min).collect();
+        if under.is_empty() {
+            return sizes.into_iter().map(|v| v as u16).collect();
+        }
+        for i in under {
+            fixed[i] = true;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -211,25 +412,25 @@ pub enum PromptModal {
     },
     RenameTask {
         task_id: TaskId,
-        buffer: String,
+        buffer: TextInput,
     },
     RenameGroup {
         group_id: String,
-        buffer: String,
+        buffer: TextInput,
     },
     /// New WorkGroup: only a name. Its Main starts in the current group's Main directory (or the
     /// TUI's launch directory) and the group then follows Main wherever it `cd`s.
     NewGroup {
-        name: String,
+        name: TextInput,
     },
     SpawnTask {
-        title: String,
+        title: TextInput,
         agent_idx: usize,
-        command: String,
+        command: TextInput,
         /// Create an isolated Git worktree for the task (field 3, a checkbox).
         use_worktree: bool,
         /// Worktree name (field 4, only reachable when `use_worktree` is checked).
-        worktree: String,
+        worktree: TextInput,
         pin: bool,
         placement: Option<SessionMoveTarget>,
         /// 0 title, 1 agent, 2 command/prompt, 3 use-worktree, 4 worktree name, 5 pin.
@@ -395,6 +596,8 @@ pub struct CardHitBox {
     pub rect: Rect,
     pub pin_btn_rect: Option<Rect>,
     pub close_btn_rect: Option<Rect>,
+    /// Title text of the card: dragging from here reorders it (elsewhere a press only selects).
+    pub title_rect: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -738,15 +941,15 @@ fn render_upper_cards(
                 continue;
             };
             let is_preview = group.preview_task_id.as_deref() == Some(tid.as_str());
-            let (pin_btn_rect, close_btn_rect) =
-                render_single_card(frame, *card_rect, task, is_preview, view);
+            let btns = render_single_card(frame, *card_rect, task, is_preview, view);
             hit.cards.push(CardHitBox {
                 task_id: tid.clone(),
                 row: abs_row,
                 index: flat,
                 rect: *card_rect,
-                pin_btn_rect,
-                close_btn_rect,
+                pin_btn_rect: btns.pin,
+                close_btn_rect: btns.close,
+                title_rect: btns.title,
             });
         }
     }
@@ -809,15 +1012,24 @@ fn render_plus_card(frame: &mut Frame, rect: Rect) {
     );
 }
 
+/// Clickable regions inside a task card.
+#[derive(Debug, Default, Clone, Copy)]
+struct CardButtons {
+    pin: Option<Rect>,
+    close: Option<Rect>,
+    /// Title text: the only place a drag starts reordering the card.
+    title: Option<Rect>,
+}
+
 fn render_single_card(
     frame: &mut Frame,
     rect: Rect,
     task: &TaskInfo,
     is_preview: bool,
     view: &RenderView<'_>,
-) -> (Option<Rect>, Option<Rect>) {
+) -> CardButtons {
     if rect.height == 0 || rect.width < 6 {
-        return (None, None);
+        return CardButtons::default();
     }
     let is_selected = view.selected_task_id == Some(task.id.as_str());
     let is_dragging = matches!(
@@ -838,7 +1050,7 @@ fn render_single_card(
     } else if is_selected {
         th().accent_soft
     } else if task.role == TaskRole::Steward {
-        th().tab_bg
+        steward_accent()
     } else {
         th().muted
     };
@@ -857,7 +1069,7 @@ fn render_single_card(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
-        return (None, None);
+        return CardButtons::default();
     }
 
     let role_prefix = if task.role == TaskRole::Steward {
@@ -914,7 +1126,8 @@ fn render_single_card(
         close_btn_rect = Some(c_rect);
     }
 
-    // Row 1 inside box: Title
+    // Row 1 inside box: Title (its text is also the only drag handle for reordering).
+    let mut title_drag_rect = None;
     let title_w = inner.width.saturating_sub(right_btns_w) as usize;
     if title_w > 0 {
         let raw_title = format!("{role_prefix}{} · {}", short_task_id(&task.id), task.title);
@@ -924,9 +1137,14 @@ fn render_single_card(
             width: title_w as u16,
             height: 1,
         };
+        let shown = truncate_str(&raw_title, title_w);
+        title_drag_rect = Some(Rect {
+            width: (display_width(&shown) as u16).clamp(1, title_rect.width),
+            ..title_rect
+        });
         frame.render_widget(
             Paragraph::new(Span::styled(
-                truncate_str(&raw_title, title_w),
+                shown,
                 Style::default()
                     .fg(if is_selected { Color::White } else { Color::Reset })
                     .add_modifier(Modifier::BOLD),
@@ -936,7 +1154,11 @@ fn render_single_card(
     }
 
     if inner.height == 1 {
-        return (pin_btn_rect, close_btn_rect);
+        return CardButtons {
+            pin: pin_btn_rect,
+            close: close_btn_rect,
+            title: title_drag_rect,
+        };
     }
 
     let formatted_dir = format_directory_for_card(&task.cwd, inner.width as usize);
@@ -1014,7 +1236,11 @@ fn render_single_card(
         frame.render_widget(Paragraph::new(vec![compact_line]), body_rect);
     }
 
-    (pin_btn_rect, close_btn_rect)
+    CardButtons {
+        pin: pin_btn_rect,
+        close: close_btn_rect,
+        title: title_drag_rect,
+    }
 }
 
 fn render_lower_sessions(
@@ -1117,20 +1343,17 @@ fn render_lower_sessions(
     let task_map: HashMap<&str, &TaskInfo> =
         group.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
 
-    let vis_weight_sum: u32 = visible
-        .iter()
-        .map(|&c| display_cols[c].weight.max(1) as u32)
-        .sum();
-    let col_constraints: Vec<Constraint> = visible
-        .iter()
-        .map(|&c| Constraint::Ratio(display_cols[c].weight.max(1) as u32, vis_weight_sum.max(1)))
+    let col_weights: Vec<u32> = visible.iter().map(|&c| display_cols[c].weight.max(1) as u32).collect();
+    let col_constraints: Vec<Constraint> = distribute(&col_weights, inner.width, SESSION_MIN_BOX_WIDTH)
+        .into_iter()
+        .map(Constraint::Length)
         .collect();
     let col_rects = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(col_constraints)
         .split(inner);
 
-    // Draggable borders between adjacent pinned columns (header row excluded: it moves panes).
+    // Draggable borders between adjacent columns, full height (titles, not borders, move panes).
     for (vis_idx, pair) in col_rects.windows(2).enumerate() {
         let (left, right) = (visible[vis_idx], visible[vis_idx + 1]);
         let (a, b) = (pair[0], pair[1]);
@@ -1139,9 +1362,9 @@ fn render_lower_sessions(
                 kind: ResizeKind::Columns { left, right },
                 rect: Rect {
                     x: a.x + a.width.saturating_sub(1),
-                    y: a.y + 1,
+                    y: a.y,
                     width: 2,
-                    height: a.height - 1,
+                    height: a.height,
                 },
                 first: a,
                 second: b,
@@ -1159,12 +1382,12 @@ fn render_lower_sessions(
             continue;
         }
 
-        let total_weight: u32 = col.panes.iter().map(|p| p.weight.max(1) as u32).sum();
-        let pane_constraints: Vec<Constraint> = col
-            .panes
-            .iter()
-            .map(|p| Constraint::Ratio(p.weight.max(1) as u32, total_weight.max(1)))
-            .collect();
+        let pane_weights: Vec<u32> = col.panes.iter().map(|p| p.weight.max(1) as u32).collect();
+        let pane_constraints: Vec<Constraint> =
+            distribute(&pane_weights, col_rect.height, SESSION_MIN_BOX_HEIGHT)
+                .into_iter()
+                .map(Constraint::Length)
+                .collect();
         let pane_rects = Layout::default()
             .direction(Direction::Vertical)
             .constraints(pane_constraints)
@@ -1244,6 +1467,15 @@ fn render_lower_sessions(
                 } else {
                     Style::default().fg(th().preview_dim)
                 }
+            } else if is_steward {
+                // Main gets its own accent (the theme accent's complement) so it stands apart
+                // from worker panes; bold when focused.
+                let st = Style::default().fg(steward_accent());
+                if is_focused_pane {
+                    st.add_modifier(Modifier::BOLD)
+                } else {
+                    st
+                }
             } else if is_focused_pane {
                 Style::default().fg(th().accent_soft)
             } else {
@@ -1262,13 +1494,12 @@ fn render_lower_sessions(
                 .width
                 .saturating_sub(2 + right_controls_w) as usize;
 
+            let shown_title = truncate_str(&title_str, title_max_w);
+            let title_cols = display_width(&shown_title) as u16;
             let pane_block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(border_style)
-                .title(Span::styled(
-                    truncate_str(&title_str, title_max_w),
-                    border_style,
-                ));
+                .title(Span::styled(shown_title, border_style));
             let pane_inner = pane_block.inner(pane_rect);
             frame.render_widget(pane_block, pane_rect);
 
@@ -1304,10 +1535,12 @@ fn render_lower_sessions(
                 pane_index: p_idx,
                 is_preview: col.is_preview,
                 outer_rect: pane_rect,
+                // Only the title (icon + id + name) moves the pane; the border row around it
+                // and the column junctions are left to resizing.
                 header_rect: Rect {
-                    x: pane_rect.x,
+                    x: pane_rect.x + 1,
                     y: pane_rect.y,
-                    width: pane_rect.width,
+                    width: title_cols.min(pane_rect.width.saturating_sub(2)),
                     height: 1,
                 },
                 inner_rect: pane_inner,
@@ -2163,6 +2396,13 @@ pub fn compute_layout_drop(
     None
 }
 
+/// `label` followed by a text field, with a reverse-video cursor when `focused`.
+fn labeled_input(label: &str, input: &TextInput, focused: bool) -> Line<'static> {
+    let mut spans = vec![Span::raw(label.to_string())];
+    spans.extend(input.spans(focused));
+    Line::from(spans)
+}
+
 fn render_modal(
     frame: &mut Frame,
     area: Rect,
@@ -2414,7 +2654,7 @@ fn render_modal(
         PromptModal::RenameTask { task_id, buffer } => (
             format!(" Rename Task ({}) ", short_task_id(task_id)),
             vec![
-                Line::from(format!("Title: {buffer}█")),
+                labeled_input("Title: ", buffer, true),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Enter: Save  |  Esc: Cancel",
@@ -2425,7 +2665,7 @@ fn render_modal(
         PromptModal::RenameGroup { group_id, buffer } => (
             format!(" Rename WorkGroup ({group_id}) "),
             vec![
-                Line::from(format!("Name: {buffer}█")),
+                labeled_input("Name: ", buffer, true),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Enter: Save  |  Esc: Cancel",
@@ -2436,7 +2676,7 @@ fn render_modal(
         PromptModal::NewGroup { name } => (
             " New WorkGroup ".to_string(),
             vec![
-                Line::from(format!("Name: {name}█")),
+                labeled_input("Name: ", name, true),
                 Line::from(""),
                 Line::from(Span::styled(
                     "The group follows its Main terminal's directory (cd there anytime).",
@@ -2459,17 +2699,21 @@ fn render_modal(
             active_field,
             ..
         } => {
-            let c0 = if *active_field == 0 { "█" } else { "" };
             let agent_name = AGENT_CHOICES.get(*agent_idx).copied().unwrap_or("shell");
             let a_mark = if *active_field == 1 { "  (←/→)" } else { "" };
-            let c2 = if *active_field == 2 { "█" } else { "" };
             let wt_box = if *use_worktree { "[x]" } else { "[ ]" };
             let w_mark = if *active_field == 3 { " ◀" } else { "" };
-            let c4 = if *active_field == 4 { "█" } else { "" };
             let pin_box = if *pin { "[x]" } else { "[ ]" };
             let p_mark = if *active_field == 5 { " ◀" } else { "" };
             let wt_line = if *use_worktree {
-                Line::from(format!("  Name:       {worktree}{c4}   → branch agstew/<name>"))
+                {
+                    let mut line = labeled_input("  Name:       ", worktree, *active_field == 4);
+                    line.spans.push(Span::styled(
+                        "   → branch agstew/<name>",
+                        Style::default().fg(th().muted),
+                    ));
+                    line
+                }
             } else {
                 Line::from(Span::styled(
                     "  (off: the task shares the group directory)",
@@ -2484,9 +2728,9 @@ fn render_modal(
             (
                 " New Subtask ".to_string(),
                 vec![
-                    Line::from(format!("Title:        {title}{c0}")),
+                    labeled_input("Title:        ", title, *active_field == 0),
                     Line::from(format!("Agent:        < {agent_name} >{a_mark}")),
-                    Line::from(format!("{cmd_label:<13} {command}{c2}")),
+                    labeled_input(&format!("{cmd_label:<13} "), command, *active_field == 2),
                     Line::from(format!("Git Worktree: {wt_box} isolated branch + directory{w_mark}")),
                     wt_line,
                     Line::from(format!("Pin Session:  {pin_box}{p_mark}")),
@@ -2811,6 +3055,9 @@ pub fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
         && y >= r.y
         && y < r.y.saturating_add(r.height)
 }
+
+#[cfg(test)]
+static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -3202,4 +3449,147 @@ mod tests {
             other => panic!("expected split drop, got {other:?}"),
         }
     }
+
+    #[test]
+    fn move_handles_are_titles_and_junctions_only_resize() {
+        let groups = vec![sample_group()];
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut hit = HitMap::default();
+        terminal
+            .draw(|f| {
+                let view = RenderView {
+                    groups: &groups,
+                    active_group_idx: 0,
+                    selected_task_id: None,
+                    focused_pane_task_id: None,
+                    mode: InputMode::Normal,
+                    card_scroll_col: 0,
+                    session_page: 0,
+                    screens: &screens,
+                    selection: None,
+                    prefs: &prefs,
+                    drag_source: None,
+                    drop_preview: None,
+                    modal: None,
+                    context_menu: None,
+                    status_notice: None,
+                };
+                hit = draw_workspace(f, &view);
+            })
+            .unwrap();
+        // Pane move handle = title text only, not the whole top border row.
+        let p = &hit.panes[0];
+        assert_eq!(p.header_rect.x, p.outer_rect.x + 1);
+        assert!(p.header_rect.width > 0 && p.header_rect.width < p.outer_rect.width - 2);
+        // The column junction is a resize handle on every row, including the title row.
+        let junction = hit
+            .resize_handles
+            .iter()
+            .find(|h| matches!(h.kind, ResizeKind::Columns { .. }))
+            .expect("junction handle");
+        assert_eq!(junction.rect.y, p.outer_rect.y);
+        assert!(!rect_contains(p.header_rect, junction.rect.x, junction.rect.y));
+        // Card drag handle = its title text, inside the card's first row.
+        let c = &hit.cards[0];
+        let t = c.title_rect.expect("card title rect");
+        assert_eq!(t.y, c.rect.y + 1);
+        assert!(t.width < c.rect.width);
+        assert!(!rect_contains(t, c.rect.x + 2, c.rect.y + 2));
+    }
+
+    fn luminance(c: Color) -> f32 {
+        let (r, g, b) = color_rgb(c);
+        let lin = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn steward_accent_is_the_readable_complement_of_each_theme() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for t in THEMES.iter() {
+            set_theme(t.id);
+            let sa = steward_accent();
+            assert_ne!(sa, t.accent, "{}", t.id);
+            assert_ne!(sa, t.accent_soft, "{}", t.id);
+            assert_ne!(sa, t.muted, "{}", t.id);
+            let (ah, asat, _) = rgb_to_hsl(color_rgb(t.accent));
+            let (sh, ssat, sl) = rgb_to_hsl(color_rgb(sa));
+            if asat >= 0.15 {
+                let diff = (sh - ah).rem_euclid(360.0);
+                assert!((150.0..=210.0).contains(&diff), "{}: hue {ah}→{sh} not complementary", t.id);
+            }
+            // Readable on a dark terminal and still visible on a light one, without glare.
+            assert!(contrast(sa, Color::Rgb(0x1e, 0x20, 0x30)) >= 3.0, "{}: too dark", t.id);
+            assert!(contrast(sa, Color::Rgb(255, 255, 255)) >= 1.8, "{}: too light", t.id);
+            assert!(ssat <= 0.85 && (0.4..=0.8).contains(&sl), "{}: s={ssat} l={sl}", t.id);
+        }
+        set_theme("slate");
+    }
+
+    #[test]
+    fn steward_pane_border_uses_the_steward_accent() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_theme("slate");
+        let groups = vec![sample_group()];
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut hit = HitMap::default();
+        terminal
+            .draw(|f| {
+                let view = RenderView {
+                    groups: &groups,
+                    active_group_idx: 0,
+                    selected_task_id: None,
+                    focused_pane_task_id: None,
+                    mode: InputMode::Normal,
+                    card_scroll_col: 0,
+                    session_page: 0,
+                    screens: &screens,
+                    selection: None,
+                    prefs: &prefs,
+                    drag_source: None,
+                    drop_preview: None,
+                    modal: None,
+                    context_menu: None,
+                    status_notice: None,
+                };
+                hit = draw_workspace(f, &view);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let corner_fg = |tid: &str| {
+            let p = hit.panes.iter().find(|p| p.task_id == tid).unwrap();
+            buf[(p.outer_rect.x, p.outer_rect.y + 1)].fg
+        };
+        assert_eq!(corner_fg("t1"), steward_accent(), "Main pane border");
+        assert_ne!(corner_fg("t2"), steward_accent(), "worker pane border");
+    }
+
+
+    #[test]
+    fn distribute_respects_ratios_and_minimum_sizes() {
+        // Plain ratios, exact total.
+        assert_eq!(distribute(&[1, 1, 1], 99, 12), vec![33, 33, 33]);
+        assert_eq!(distribute(&[6000, 3000, 1000], 100, 12), vec![59, 29, 12]);
+        // A tiny weight is raised to the minimum; the rest keep their 2:1 ratio.
+        let v = distribute(&[6000, 3000, 1], 120, 12);
+        assert_eq!(v[2], 12);
+        assert_eq!(v.iter().map(|&x| x as u32).sum::<u32>(), 120);
+        assert!((v[0] as f32 / v[1] as f32 - 2.0).abs() < 0.1, "{v:?}");
+        // Not enough room for the minimum: split evenly instead of starving one box.
+        assert_eq!(distribute(&[100, 1, 1], 20, 12), vec![7, 7, 6]);
+        assert!(distribute(&[], 50, 12).is_empty());
+    }
+
 }

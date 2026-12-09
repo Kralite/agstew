@@ -310,16 +310,21 @@ impl AgentRegistry {
     }
 }
 
+/// Steward-side guidance on when to delegate to a subtask vs. doing the work itself, shared by
+/// every adapter guide (placed right before the spawn instruction).
+pub const STEWARD_DELEGATION_RULE: &str = "When to spawn vs. do it yourself: spawn when the work is long-running (a long command via `-- <cmd>`, or agent work beyond a few minutes) and you need to stay free to talk to the user or handle other subtasks; when independent pieces can run in parallel; when it would flood your context with output you only need a conclusion from; when it needs another agent (`--agent ...`) or isolation (`--worktree <name>` whenever subtasks may edit the same files); or when the user would want to watch or step into it in its own pane. Do it yourself when it takes a few tool calls, when your next step needs its full details rather than a summary, or when you cannot write a clear brief. Split by independently checkable deliverables, not sequential steps. A subtask sees only its `--prompt`: state the goal, scope, what is ruled out, how to verify, and what its final `agstew report --status done` must contain. After spawning, keep working or talking to the user; do not redo delegated work, but spot-check results that matter.";
+
 /// Steward-side completion rule shared by every adapter guide (prevents premature summaries).
-pub const STEWARD_COMPLETION_RULE: &str = "Completion rule: a subtask is finished ONLY after you receive `event=report status=done` or `event=exited` for it. `running`/`idle` status, progress lines and card summaries are NOT results. Before writing any final summary, run `agstew status` and confirm every subtask you dispatched is `done` or `alive=false`; if any is still running, keep waiting instead of summarizing. Then read full results via `agstew inbox` (and `agstew logs <id> --tail 80` if a report is too terse). When the user closes a subtask no event is sent; if `agstew watch` / `Monitor` ends for that reason, do not comment on it.";
+pub const STEWARD_COMPLETION_RULE: &str = "Completion rule: a subtask is finished ONLY after you receive `event=report status=done` or `event=exited` for it. `running`/`idle` status, progress lines and card summaries are NOT results. `event=status status=idle` means a subtask went quiet WITHOUT reporting (a fallback wake-up): read `agstew logs <id> --tail 80`; if it really finished, `agstew send <id>` asking it to run `agstew report --status done \"<result>\"` (or use its output), otherwise keep waiting. Before writing any final summary, run `agstew status` and confirm every subtask you dispatched is `done` or `alive=false`; if any is still running, keep waiting instead of summarizing. Then read full results via `agstew inbox` (and `agstew logs <id> --tail 80` if a report is too terse). When the user closes a subtask no event is sent; if `agstew watch` / `Monitor` ends for that reason, do not comment on it.";
 
 /// Worker-side completion rule shared by every adapter guide.
-pub const WORKER_DONE_RULE: &str = "Finish by running `agstew report --status done \"<complete final result>\"` as your very LAST action, after all work and final output are complete. The message must contain your full final result (key findings, numbers, files changed, conclusions) because it is all the steward sees; do not print anything after it. Use `agstew update --summary \"...\"` for progress (it does not wake the steward); never use `agstew report` for intermediate progress.";
+pub const WORKER_DONE_RULE: &str = "IMPORTANT, this is the only way the steward learns you finished: end EVERY task, including follow-up instructions sent to you later, by running `agstew report --status done \"<complete final result>\"` as your very LAST action, after all work and final output are complete. The message must contain your full final result (key findings, numbers, files changed, conclusions) because it is all the steward sees; do not print anything after it. Use `agstew card --summary \"...\"` for progress (it does not wake the steward); never use `agstew report` for intermediate progress.";
 
 pub fn generic_coordination_guide(ctx: &TaskSessionEnv) -> String {
     match ctx.role {
         TaskRole::Steward => format!(
             "[agstew steward] group={} task={}\n\
+             - {STEWARD_DELEGATION_RULE}\n\
              - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
              - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
              - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`\n\
@@ -334,8 +339,8 @@ pub fn generic_coordination_guide(ctx: &TaskSessionEnv) -> String {
             let parent = ctx.parent_id.as_deref().unwrap_or("steward");
             format!(
                 "[agstew worker] group={} task={} parent={parent}\n\
-                 - Update card progress: `agstew update --status working --summary \"...\"`\n\
                  - {WORKER_DONE_RULE}\n\
+                 - Update card progress: `agstew card --status working --summary \"...\"`\n\
                  - Ask {parent} when blocked: `agstew report --status blocked \"...\"` then `agstew wait`",
                 ctx.group_id, ctx.task_id
             )
