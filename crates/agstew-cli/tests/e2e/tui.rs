@@ -28,6 +28,7 @@ pub fn tests() -> Vec<Test> {
         text_fields_edit_at_the_cursor,
         main_window_border_has_its_own_accent,
         group_tab_red_dot_marks_unseen_updates_until_viewed,
+        status_bar_path_keeps_clear_of_the_hint,
     ]
 }
 
@@ -912,5 +913,47 @@ pub fn group_tab_red_dot_marks_unseen_updates_until_viewed() {
         e.send(&w.id, "echo BETA_OUTPUT");
         e.wait_log(&w.id, "\nBETA_OUTPUT");
         until(&mut t, "dot after running → idle", |t| t.contains(&dot)).await;
+    });
+}
+
+/// The group directory in the status bar is cut with `…` (wide glyphs measured correctly) and
+/// never runs into the `Ctrl-b q Detach` hint; when even that is too tight the hint goes first.
+pub fn status_bar_path_keeps_clear_of_the_hint() {
+    let e = E2e::new("tui-statusbar");
+    let dir = e
+        .project
+        .join("项目-🚀火箭")
+        .join("a-rather-long-directory-name-for-the-bar");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_s = dir.display().to_string();
+    let out = e.ok(&[
+        "group", "new", "--name", "wide", "--dir", &dir_s, "--json", "--", "/bin/sh",
+    ]);
+    assert!(out.contains("\"id\""), "{out}");
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, "1:wide").await;
+        for (w, h) in [(200, 40), (120, 40), (100, 40), (80, 40), (64, 40)] {
+            t.resize(w, h).await.unwrap();
+            let bar = t.lines().last().cloned().unwrap_or_default();
+            assert!(bar.contains("NORMAL"), "{w}: {bar:?}");
+            if let Some(i) = bar.find("Ctrl-b q Detach") {
+                assert!(
+                    bar[..i].ends_with(' '),
+                    "{w}: path runs into the hint: {bar:?}"
+                );
+            }
+            if w >= 200 {
+                assert!(
+                    bar.contains(&dir_s) && bar.contains("Ctrl-b q Detach"),
+                    "{w}: {bar:?}"
+                );
+            } else {
+                assert!(
+                    bar.contains("…") && bar.contains("for-the-bar"),
+                    "{w}: leaf kept: {bar:?}"
+                );
+            }
+        }
     });
 }

@@ -1836,20 +1836,33 @@ fn render_status_bar(
     // Bottom-right clickable buttons (filled background so they read as buttons).
     let buttons = render_status_buttons(frame, area, view, hit);
     let right_w = display_width(right_hint) as u16;
+    let (detail, detail_style) = match (view.status_notice, active_group) {
+        (Some(notice), _) => (
+            StatusDetail::Notice(notice),
+            Style::default().fg(Color::Yellow),
+        ),
+        (None, Some(g)) => (
+            StatusDetail::Path(&g.root_dir),
+            Style::default().fg(th().muted),
+        ),
+        (None, None) => (StatusDetail::Notice(""), Style::default()),
+    };
+    let (detail_text, show_hint) = status_bar_left(
+        display_width(mode_badge),
+        detail,
+        right_w as usize,
+        buttons.saturating_sub(area.x) as usize,
+    );
     let hint_x = buttons.saturating_sub(right_w + 1).max(area.x);
-    let left_w = hint_x.saturating_sub(area.x);
+    let left_w = if show_hint {
+        hint_x.saturating_sub(area.x)
+    } else {
+        buttons.saturating_sub(area.x)
+    };
 
     let mut left_spans = vec![Span::styled(mode_badge, mode_style)];
-    if let Some(notice) = view.status_notice {
-        left_spans.push(Span::styled(
-            format!("  {notice}"),
-            Style::default().fg(Color::Yellow),
-        ));
-    } else if let Some(g) = active_group {
-        left_spans.push(Span::styled(
-            format!("  {}", g.root_dir),
-            Style::default().fg(th().muted),
-        ));
+    if !detail_text.is_empty() {
+        left_spans.push(Span::styled(format!("  {detail_text}"), detail_style));
     }
 
     if left_w > 0 {
@@ -1863,7 +1876,7 @@ fn render_status_bar(
             },
         );
     }
-    if buttons > area.x + right_w {
+    if show_hint {
         frame.render_widget(
             Paragraph::new(Span::styled(right_hint, Style::default().fg(th().muted))),
             Rect {
@@ -1873,6 +1886,63 @@ fn render_status_bar(
                 height: 1,
             },
         );
+    }
+}
+
+/// What follows the mode badge in the status bar.
+#[derive(Clone, Copy)]
+enum StatusDetail<'a> {
+    /// The group directory: abbreviated with `~` and cut from the left (`…/parent/dir`), so the
+    /// leaf directory stays visible.
+    Path(&'a str),
+    /// A status message: cut at the end.
+    Notice(&'a str),
+}
+
+/// Fewest columns the detail gets before the hint is dropped to make room for it.
+const STATUS_DETAIL_MIN: usize = 12;
+
+/// Lay out the status bar left of the buttons (`avail` columns): the badge, then two spaces and
+/// the detail, then at least one space and the right hint (`hint_w` columns, drawn one column
+/// left of the buttons). Priority when narrow: the badge, then the detail (truncated with `…`,
+/// keeping at least [`STATUS_DETAIL_MIN`] columns), then the hint. Returns the detail text to
+/// draw (possibly empty) and whether the hint is shown. Widths are display columns, so wide
+/// glyphs (CJK, emoji) never overlap the hint.
+fn status_bar_left(
+    badge_w: usize,
+    detail: StatusDetail<'_>,
+    hint_w: usize,
+    avail: usize,
+) -> (String, bool) {
+    let raw = match detail {
+        StatusDetail::Path(p) | StatusDetail::Notice(p) => p,
+    };
+    let fit = |cols: usize| match detail {
+        StatusDetail::Path(p) => format_directory_for_card(p, cols),
+        StatusDetail::Notice(n) => truncate_str(n, cols),
+    };
+    // Columns left for the detail text (after the badge and its two-space gap), given the hint
+    // takes `hint_cols` (its own width plus the gap before it and the column before the buttons).
+    let room = |hint_cols: usize| avail.saturating_sub(badge_w + 2 + hint_cols);
+    let with_hint = hint_w + 2;
+    let hint_fits = avail >= badge_w + with_hint;
+    if raw.is_empty() {
+        return (String::new(), hint_fits);
+    }
+    let full = fit(usize::MAX);
+    if hint_fits && display_width(&full) <= room(with_hint) {
+        return (full, true);
+    }
+    if hint_fits && room(with_hint) >= STATUS_DETAIL_MIN {
+        return (fit(room(with_hint)), true);
+    }
+    // Drop the hint (keeping one column before the buttons); keep the detail only if something
+    // readable fits.
+    let r = room(1);
+    if r >= 4 {
+        (fit(r), false)
+    } else {
+        (String::new(), false)
     }
 }
 
@@ -3393,6 +3463,105 @@ mod tests {
                 );
             }
             other => panic!("expected session split preview, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn status_bar_left_truncates_by_priority() {
+        let hint = display_width("Ctrl-b q Detach ");
+        let path = "/srv/项目/🚀火箭/agstew-工作区";
+        // Wide: everything as is.
+        let (t, h) = status_bar_left(8, StatusDetail::Path(path), hint, 120);
+        assert_eq!((t.as_str(), h), (path, true));
+        // Narrower: path cut from the left, keeping the leaf, still a gap before the hint.
+        let (t, h) = status_bar_left(8, StatusDetail::Path(path), hint, 50);
+        assert!(
+            h && t.starts_with('…') && t.ends_with("agstew-工作区"),
+            "{t}"
+        );
+        assert!(8 + 2 + display_width(&t) < 50 - hint - 1, "{t}");
+        // Too narrow for both: the hint goes first.
+        let (t, h) = status_bar_left(8, StatusDetail::Path(path), hint, 32);
+        assert!(
+            !h && t.starts_with('…') && display_width(&t) < 32 - 8 - 2,
+            "{t}"
+        );
+        // Nothing readable left for the detail.
+        assert_eq!(
+            status_bar_left(8, StatusDetail::Path(path), hint, 12),
+            (String::new(), false)
+        );
+        // A notice is cut at its end instead.
+        let (t, _) = status_bar_left(
+            8,
+            StatusDetail::Notice("Daemon stopped or unreachable"),
+            hint,
+            40,
+        );
+        assert!(t.starts_with("Daemon") && t.ends_with('…'), "{t}");
+    }
+
+    /// The real renderer at several widths, with a wide-glyph path: the path never touches the
+    /// `Ctrl-b q Detach` hint (at least one blank column between them).
+    #[test]
+    fn status_bar_path_never_runs_into_the_hint() {
+        let mut g = sample_group();
+        g.root_dir = "/srv/项目/🚀火箭/very-long-directory-name/agstew-工作区".into();
+        let groups = vec![g];
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        for width in [160u16, 120, 100, 90, 80, 70, 60, 50] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    let view = RenderView {
+                        groups: &groups,
+                        active_group_idx: 0,
+                        selected_task_id: None,
+                        focused_pane_task_id: None,
+                        mode: InputMode::Normal,
+                        card_scroll_col: 0,
+                        session_page: 0,
+                        screens: &screens,
+                        selection: None,
+                        prefs: &prefs,
+                        drag_source: None,
+                        drop_preview: None,
+                        modal: None,
+                        context_menu: None,
+                        status_notice: None,
+                    };
+                    draw_workspace(f, &view);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let y = buf.area.height - 1;
+            let mut line = String::new();
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                line.push_str(sym);
+                x += (display_width(sym) as u16).max(1);
+            }
+            assert!(line.contains("NORMAL"), "width {width}: {line}");
+            assert!(
+                line.contains("agstew-工作区") || line.contains('…'),
+                "width {width}: {line}"
+            );
+            if let Some(i) = line.find("Ctrl-b q Detach") {
+                assert!(
+                    line[..i].ends_with(' '),
+                    "width {width}: no gap before the hint: {line:?}"
+                );
+            }
+            let leaf_or_cut = line.contains("agstew-工作区");
+            assert!(
+                leaf_or_cut || width < 60,
+                "width {width}: leaf directory lost: {line:?}"
+            );
+            if width >= 100 {
+                assert!(line.contains("Ctrl-b q Detach"), "width {width}: {line:?}");
+            }
         }
     }
 
