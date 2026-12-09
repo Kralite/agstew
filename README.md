@@ -31,11 +31,7 @@ It is a persistent multiplexer like `tmux` (sessions live in a background daemon
 Prebuilt binaries for macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64):
 
 ```bash
-# Shell installer
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
-
-# or Homebrew
-brew install kralite/tap/agstew
 ```
 
 Then set up the pane shims and the `agy` hook, and check which agents were found:
@@ -45,7 +41,7 @@ agstew install
 agstew agents
 ```
 
-The shell installer puts `agstew` in `~/.local/bin`; make sure it is on your `PATH`. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
+The installer puts `agstew` in `~/.local/bin`; make sure it is on your `PATH`. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
 
 ## Quick start
 
@@ -77,7 +73,7 @@ The full reference is in [docs/tui-and-layout.md](./docs/tui-and-layout.md).
 ### Updating agstew
 
 ```bash
-brew upgrade agstew        # or re-run the shell installer
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 agstew reload              # hot reload: the daemon re-execs as the new binary, all sessions stay alive
 ```
 

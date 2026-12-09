@@ -31,11 +31,7 @@
 提供 macOS（Apple Silicon / Intel）与 Linux（x86_64 / ARM64）的预编译二进制：
 
 ```bash
-# 安装脚本
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
-
-# 或者 Homebrew
-brew install kralite/tap/agstew
 ```
 
 然后初始化窗格 Shim 与 `agy` 钩子，并查看检测到了哪些 Agent：
@@ -77,7 +73,7 @@ claude            # 在 Main 窗格里运行你的 Agent，它会自动拿到协
 ### 升级 agstew
 
 ```bash
-brew upgrade agstew        # 或重新运行安装脚本
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 agstew reload              # 热重载：Daemon 原地换成新二进制，所有会话保持运行
 ```
 
