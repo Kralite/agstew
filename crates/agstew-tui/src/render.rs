@@ -742,6 +742,36 @@ pub fn draw_workspace(frame: &mut Frame, view: &RenderView<'_>) -> HitMap {
     hit
 }
 
+/// Top-left brand: `" agstew v<version> "` (this TUI binary's build version), or plain
+/// `" agstew "` when the longer label would leave too little room for the group tabs and `[+]`
+/// (`tabs_w`, gaps included) within `avail` columns.
+pub fn brand_label(avail: u16, tabs_w: u16) -> String {
+    let long = format!(" agstew v{} ", env!("CARGO_PKG_VERSION"));
+    if display_width(&long) as u16 + 1 + tabs_w <= avail {
+        long
+    } else {
+        " agstew ".to_string()
+    }
+}
+
+/// A group tab's label: `" <n>:<name>[ !blocked][ ✉unread] "`.
+fn group_tab_label(idx: usize, g: &WorkGroupInfo) -> String {
+    let unread_total: usize = g.tasks.iter().map(|t| t.unread_count).sum();
+    let blocked_total = g
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Blocked)
+        .count();
+    let mut badge = String::new();
+    if blocked_total > 0 {
+        badge.push_str(&format!(" !{blocked_total}"));
+    }
+    if unread_total > 0 {
+        badge.push_str(&format!(" ✉{unread_total}"));
+    }
+    format!(" {}:{}{} ", idx + 1, g.name, badge)
+}
+
 fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mut HitMap) {
     // Icon-only Detach button pinned to the top-right corner (text glyph, filled background).
     let detach_label = " ⎋ ";
@@ -772,34 +802,29 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
     let mut spans = Vec::new();
     let mut x_cursor = area.x;
 
+    // Brand with the version only while every group tab and `[+]` still fit beside it.
+    let plus_label = " [+] ";
+    let tabs_w: u16 = view
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| display_width(&group_tab_label(idx, g)) as u16 + 1)
+        .sum::<u16>()
+        + display_width(plus_label) as u16;
+    let brand = brand_label(left_limit.saturating_sub(area.x), tabs_w);
     spans.push(Span::styled(
-        " agstew ",
+        brand.clone(),
         Style::default()
             .fg(Color::Black)
             .bg(th().accent)
             .add_modifier(Modifier::BOLD),
     ));
-    x_cursor += 8;
+    x_cursor += display_width(&brand) as u16;
     spans.push(Span::raw(" "));
     x_cursor += 1;
 
     for (idx, g) in view.groups.iter().enumerate() {
-        let unread_total: usize = g.tasks.iter().map(|t| t.unread_count).sum();
-        let blocked_total = g
-            .tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Blocked)
-            .count();
-
-        let mut badge = String::new();
-        if blocked_total > 0 {
-            badge.push_str(&format!(" !{blocked_total}"));
-        }
-        if unread_total > 0 {
-            badge.push_str(&format!(" ✉{unread_total}"));
-        }
-
-        let label = format!(" {}:{}{} ", idx + 1, g.name, badge);
+        let label = group_tab_label(idx, g);
         let width = display_width(&label) as u16;
         if x_cursor + width > left_limit {
             break;
@@ -827,7 +852,6 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
         x_cursor += 1;
     }
 
-    let plus_label = " [+] ";
     let plus_w = plus_label.chars().count() as u16;
     if x_cursor + plus_w <= left_limit {
         hit.new_tab_rect = Some(Rect {
@@ -3697,5 +3721,71 @@ mod tests {
         assert_eq!(card_agent_badge(&task, 40).as_deref(), Some("Shell · "));
         task.agent_id = Some("mybot".into());
         assert_eq!(card_agent_badge(&task, 40).as_deref(), Some("mybot · "));
+    }
+
+    fn tab_row(groups: &[WorkGroupInfo], width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        terminal
+            .draw(|f| {
+                let view = RenderView {
+                    groups,
+                    active_group_idx: 0,
+                    selected_task_id: None,
+                    focused_pane_task_id: None,
+                    mode: InputMode::Normal,
+                    card_scroll_col: 0,
+                    session_page: 0,
+                    screens: &screens,
+                    selection: None,
+                    prefs: &prefs,
+                    drag_source: None,
+                    drop_preview: None,
+                    modal: None,
+                    context_menu: None,
+                    status_notice: None,
+                };
+                draw_workspace(f, &view);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect()
+    }
+
+    #[test]
+    fn brand_shows_the_version_only_when_the_group_tabs_still_fit() {
+        let version = format!(" agstew v{} ", env!("CARGO_PKG_VERSION"));
+        let mut g2 = sample_group();
+        g2.id = "g2".into();
+        g2.name = "second-group".into();
+        let groups = vec![sample_group(), g2];
+
+        // Wide: version shown, every tab and `[+]` still visible.
+        let row = tab_row(&groups, 160);
+        assert!(row.starts_with(&version), "{row}");
+        assert!(
+            row.contains(" 1:agstew-dev") && row.contains(" 2:second-group") && row.contains("[+]"),
+            "{row}"
+        );
+
+        // Narrow: the brand falls back to plain `agstew` instead of pushing tabs off.
+        let tabs_w: u16 = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| display_width(&group_tab_label(i, g)) as u16 + 1)
+            .sum::<u16>()
+            + 5;
+        let avail_for_long = version.chars().count() as u16 + 1 + tabs_w;
+        // The tab area is the full width minus the Detach button (` ⎋ ` + gap = 4 columns).
+        let row = tab_row(&groups, avail_for_long + 4);
+        assert!(row.starts_with(&version) && row.contains("[+]"), "{row}");
+        let row = tab_row(&groups, avail_for_long + 3);
+        assert!(row.starts_with(" agstew   1:agstew-dev"), "{row}");
+        assert!(
+            row.contains(" 2:second-group") && row.contains("[+]"),
+            "{row}"
+        );
+        assert_eq!(brand_label(10, 200), " agstew ");
     }
 }
