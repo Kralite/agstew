@@ -380,6 +380,10 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 engine.close_group(&group_id)?;
                 Ok(RpcResponse::Ok)
             }
+            RpcRequest::MarkGroupSeen { group_id, seq } => {
+                engine.mark_group_seen(&group_id, seq)?;
+                Ok(RpcResponse::Ok)
+            }
             RpcRequest::SpawnTask(params) => Ok(RpcResponse::TaskSpawned {
                 task: engine.spawn_task(params)?,
             }),

@@ -19,6 +19,9 @@ pub fn tests() -> Vec<Test> {
         exit_codes_produce_exit_events_and_kill_is_silent,
         logs_are_ansi_stripped_plain_text,
         activity_detection_and_explicit_card_updates,
+        group_unseen_updates_count_main_mail_not_replies,
+        resize_redraws_are_not_updates,
+        idle_fallback_event_is_not_a_second_update,
     ]
 }
 
@@ -346,4 +349,148 @@ pub fn activity_detection_and_explicit_card_updates() {
     std::thread::sleep(Duration::from_millis(2300));
     assert_eq!(e.task(&w.id).status, TaskStatus::Done, "done stays sticky while quiet");
     assert!(e.fails(&["update", "--task", &w.id, "--status", "nope"]).contains("invalid status"));
+}
+
+/// The group's unseen-updates counter (the TUI tab's red dot): reports and exit events reaching
+/// Main count; replies and mail to other tasks do not; `MarkGroupSeen` never runs ahead of it.
+pub fn group_unseen_updates_count_main_mail_not_replies() {
+    let e = E2e::new("unseen");
+    let (g, s) = shell_group(&e);
+    let script = e.script(
+        "quiet-blocked.sh",
+        "agstew report --status blocked \"Which region?\"\nexec sleep 60",
+    );
+    let w = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &["-t", "quiet", "--", "/bin/sh", &script],
+    );
+    e.wait_until("blocked report reached Main", || !e.peek(&s).is_empty());
+    assert!(e.group(&g).has_unseen_updates());
+    // Let start-up settle (no task left `running`), then mark everything seen (clamped).
+    let settled = || {
+        let mut last = e.group(&g).activity_seq;
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_millis(2500) {
+            std::thread::sleep(Duration::from_millis(250));
+            let now = e.group(&g).activity_seq;
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
+        last
+    };
+    let base = settled();
+    e.mark_group_seen(&g, u64::MAX);
+    let gi = e.group(&g);
+    assert_eq!((gi.activity_seq, gi.seen_seq), (base, base));
+    assert!(!gi.has_unseen_updates());
+
+    // A reply into the worker's mailbox and mail to a non-Main task are not updates for the user.
+    e.ok_as(Some(as_task(&g, &s, None)), &["reply", &w.id, "eu-west-1"]);
+    e.ok_as(
+        Some(as_task(&g, &s, None)),
+        &["report", "--to", &w.id, "fyi"],
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        e.group(&g).activity_seq,
+        base,
+        "replies / mail to workers do not count"
+    );
+
+    // A report reaching Main does, immediately.
+    e.ok_as(Some(as_task(&g, &w.id, Some(&s))), &["report", "progress"]);
+    let after_report = e.group(&g).activity_seq;
+    assert!(after_report > base && e.group(&g).has_unseen_updates());
+
+    // So does an exit event.
+    let x = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &["-t", "exiter", "--", "/bin/sh", "-c", "sleep 0.3; exit 3"],
+    );
+    e.wait_task(&x.id, "exit", |t| t.exit_code == Some(3));
+    e.wait_until("exit event counted", || {
+        e.group(&g).activity_seq > after_report
+    });
+}
+
+/// Viewing a group for the first time resizes its PTYs and the shells redraw. That output must
+/// not count as an update (no red dot once the user leaves), nor feed the "went idle without
+/// reporting" fallback event to Main.
+pub fn resize_redraws_are_not_updates() {
+    let e = E2e::new("resize-redraw");
+    let (g, s) = shell_group(&e);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "sh", "--", "/bin/sh"]);
+    for t in [&s, &w.id] {
+        e.wait_task(t, "settled", |t| t.status == TaskStatus::Idle);
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    e.mark_group_seen(&g, u64::MAX);
+    let base = e.group(&g).activity_seq;
+    let mail_before = e.peek(&s).len();
+
+    let mut saw_redraw = false;
+    for (i, t) in [&s, &w.id].into_iter().enumerate() {
+        let resp = e.rpc(agstew_proto::RpcRequest::ResizePty {
+            task_id: t.to_string(),
+            rows: 33 + i as u16,
+            cols: 101,
+        });
+        assert!(matches!(resp, agstew_proto::RpcResponse::Ok), "{resp:?}");
+    }
+    // Longer than the idle threshold plus the idle-event quiet period.
+    let until = Instant::now() + Duration::from_millis(8000);
+    while Instant::now() < until {
+        saw_redraw |= e.task(&w.id).status == TaskStatus::Running;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let gi = e.group(&g);
+    assert_eq!(
+        gi.activity_seq, base,
+        "a resize redraw is not an update (saw_redraw={saw_redraw})"
+    );
+    assert!(!gi.has_unseen_updates());
+    assert_eq!(
+        e.peek(&s).len(),
+        mail_before,
+        "no idle fallback event for a redraw: {:?}",
+        e.peek(&s)
+    );
+
+    // Real work after that still counts.
+    e.send(&w.id, "echo REAL_WORK");
+    e.wait_log(&w.id, "\nREAL_WORK");
+    e.wait_until("work → idle counted", || e.group(&g).activity_seq > base);
+}
+
+/// A worker that works, then goes quiet without reporting, is one update (leaving `running`);
+/// the daemon's later "went idle without reporting" event to Main does not add another.
+pub fn idle_fallback_event_is_not_a_second_update() {
+    let e = E2e::new("idle-fallback");
+    let (g, s) = shell_group(&e);
+    e.wait_task(&s, "Main settled", |t| t.status == TaskStatus::Idle);
+    std::thread::sleep(Duration::from_millis(2500));
+    let base = e.group(&g).activity_seq;
+    let w = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &[
+            "-t",
+            "busy",
+            "--",
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 8 ]; do echo tick$i; sleep 0.4; i=$((i+1)); done; exec sleep 60",
+        ],
+    );
+    e.wait_until("idle fallback event reached Main", || {
+        e.peek(&s)
+            .iter()
+            .any(|m| m.kind == MailboxKind::Status && m.from_task_id == w.id)
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        e.group(&g).activity_seq,
+        base + 1,
+        "one update: the worker leaving `running`"
+    );
 }

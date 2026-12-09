@@ -27,6 +27,7 @@ pub fn tests() -> Vec<Test> {
         close_dialog_offers_worktree_removal_based_on_its_state,
         text_fields_edit_at_the_cursor,
         main_window_border_has_its_own_accent,
+        group_tab_red_dot_marks_unseen_updates_until_viewed,
     ]
 }
 
@@ -118,8 +119,8 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
 
     block_on(async {
         let mut t = attach(&e).await;
-        // Tab bar: name, task count, blocked + unread badges; buttons.
-        see(&mut t, "1:alpha !1 ✉1").await;
+        // Tab bar: name and blocked badge (no agent-mailbox ✉N count); buttons.
+        see(&mut t, " 1:alpha !1 ").await;
         assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
         // Brand carries this build's version (the TUI binary's own).
         assert!(
@@ -127,7 +128,7 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
             "{}",
             t.text()
         );
-        // Cards: steward star, titles, agent labels, worktree badge, status tags, unread badge, summary, + card.
+        // Cards: steward star, titles, agent labels, worktree badge, status tags, summary, + card.
         for needle in [
             format!("🏠 {} · Main", sid(&s)),
             format!("{} · codex worker", sid(&codex.id)),
@@ -141,7 +142,6 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
             "OpenCode · ⎇ feat-x".to_string(),
             "▲ BLOCK".to_string(),
             "need creds".to_string(),
-            "✉1".to_string(),
             "New Task".to_string(),
         ] {
             assert!(t.contains(&needle), "missing {needle:?}:\n{}", t.text());
@@ -164,8 +164,15 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         // Live state changes appear without any user input.
         e.ok_as(Some(as_task(&g, &codex.id, Some(&s))), &["update", "--status", "done", "--summary", "all green"]);
         e.ok(&["inbox", "--task", &s]);
-        until(&mut t, "done + cleared unread", |t| t.contains("✓ DONE") && t.contains("all green") && t.contains("1:alpha !1")).await;
-        assert!(!t.contains("✉1"), "{}", t.text());
+        until(&mut t, "done", |t| {
+            t.contains("✓ DONE") && t.contains("all green") && t.contains("1:alpha !1")
+        })
+        .await;
+        assert!(
+            !t.contains("✉"),
+            "agent mailbox counts are not shown to the user:\n{}",
+            t.text()
+        );
         e.send(&codex.id, "@print LIVE_PANE_UPDATE");
         see(&mut t, "LIVE_PANE_UPDATE").await;
     });
@@ -814,5 +821,82 @@ pub fn main_window_border_has_its_own_accent() {
         assert_eq!(main_pane, card_fg(&t, &s), "Main pane and card share the steward accent");
         assert_ne!(main_pane, worker_pane, "Main border must differ from worker borders");
         assert_ne!(main_pane, card_fg(&t, &w));
+    });
+}
+
+/// The red dot on a group tab: set by updates the user has not seen (a report reaching Main, a
+/// task leaving `running`), never on the group being viewed, cleared — for every TUI, in the
+/// daemon — by switching to it. Agent mailbox counts (`✉N`) are not shown.
+pub fn group_tab_red_dot_marks_unseen_updates_until_viewed() {
+    let e = E2e::new("tui-unseen-dot");
+    let (_ga, _sa) = e.group_new("alpha", None, &["/bin/sh"]);
+    let (gb, sb) = e.group_new("beta", None, &["/bin/sh"]);
+    let w = e.spawn(
+        Some(as_task(&gb, &sb, None)),
+        &["-t", "bw", "--", "/bin/sh"],
+    );
+    let dot = format!(" 2:beta{}", agstew_tui::render::TAB_UNSEEN_DOT);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Look at beta once (its start-up is seen), then go back to alpha.
+        t.key(KeyCode::Char('2')).await.unwrap();
+        until(&mut t, "beta active and seen", |t| {
+            t.active_group_idx() == 1 && !t.contains(&dot)
+        })
+        .await;
+        until(&mut t, "daemon recorded beta as seen", |_| {
+            !e.group(&gb).has_unseen_updates()
+        })
+        .await;
+        t.key(KeyCode::Char('1')).await.unwrap();
+        until(&mut t, "alpha active", |t| t.active_group_idx() == 0).await;
+        assert!(!t.contains(&dot), "{}", t.text());
+
+        // A worker's report reaching beta's Main is an update: red dot, no count, name intact.
+        e.ok_as(
+            Some(as_task(&gb, &w.id, Some(&sb))),
+            &["report", "--status", "done", "beta finished"],
+        );
+        until(&mut t, "red dot on beta", |t| {
+            t.contains(&format!("{dot} "))
+        })
+        .await;
+        let (x, y) = t.find(&dot).unwrap();
+        assert_eq!(
+            format!("{:?}", t.fg_at(x + 8, y)),
+            "LightRed",
+            "dot is red: {}",
+            t.text()
+        );
+        assert!(!t.contains("1:alpha ●") && !t.contains("✉"), "{}", t.text());
+
+        // Viewing beta clears it, in the daemon too (shared with other TUIs, kept across reload).
+        t.key(KeyCode::Char('2')).await.unwrap();
+        until(&mut t, "dot cleared", |t| {
+            t.active_group_idx() == 1 && !t.contains(&dot)
+        })
+        .await;
+        until(&mut t, "daemon seen", |_| {
+            !e.group(&gb).has_unseen_updates()
+        })
+        .await;
+        // While beta is being viewed, new updates never put a dot on it.
+        e.ok_as(Some(as_task(&gb, &w.id, Some(&sb))), &["report", "again"]);
+        for _ in 0..10 {
+            t.tick().await.unwrap();
+            assert!(!t.contains(&dot), "{}", t.text());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        // Back on alpha: a beta task that ran and went quiet (running → idle) is an update.
+        t.key(KeyCode::Char('1')).await.unwrap();
+        until(&mut t, "alpha active, beta seen", |t| {
+            t.active_group_idx() == 0 && !e.group(&gb).has_unseen_updates()
+        })
+        .await;
+        e.send(&w.id, "echo BETA_OUTPUT");
+        e.wait_log(&w.id, "\nBETA_OUTPUT");
+        until(&mut t, "dot after running → idle", |t| t.contains(&dot)).await;
     });
 }
