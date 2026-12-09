@@ -21,6 +21,7 @@ pub fn tests() -> Vec<Test> {
         activity_detection_and_explicit_card_updates,
         group_unseen_updates_count_main_mail_not_replies,
         resize_redraws_are_not_updates,
+        idle_fallback_event_is_not_a_second_update,
     ]
 }
 
@@ -460,4 +461,36 @@ pub fn resize_redraws_are_not_updates() {
     e.send(&w.id, "echo REAL_WORK");
     e.wait_log(&w.id, "\nREAL_WORK");
     e.wait_until("work → idle counted", || e.group(&g).activity_seq > base);
+}
+
+/// A worker that works, then goes quiet without reporting, is one update (leaving `running`);
+/// the daemon's later "went idle without reporting" event to Main does not add another.
+pub fn idle_fallback_event_is_not_a_second_update() {
+    let e = E2e::new("idle-fallback");
+    let (g, s) = shell_group(&e);
+    e.wait_task(&s, "Main settled", |t| t.status == TaskStatus::Idle);
+    std::thread::sleep(Duration::from_millis(2500));
+    let base = e.group(&g).activity_seq;
+    let w = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &[
+            "-t",
+            "busy",
+            "--",
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 8 ]; do echo tick$i; sleep 0.4; i=$((i+1)); done; exec sleep 60",
+        ],
+    );
+    e.wait_until("idle fallback event reached Main", || {
+        e.peek(&s)
+            .iter()
+            .any(|m| m.kind == MailboxKind::Status && m.from_task_id == w.id)
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        e.group(&g).activity_seq,
+        base + 1,
+        "one update: the worker leaving `running`"
+    );
 }

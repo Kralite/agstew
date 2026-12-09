@@ -612,13 +612,16 @@ impl StewardEngine {
         }
     }
 
-    /// A report / exit / status event landing in the group's Main (steward) mailbox is an update.
+    /// A report or exit event landing in the group's Main (steward) mailbox is an update. The
+    /// daemon's own "went idle without reporting" status events are not: the task leaving
+    /// `running` already counted, and the event arrives seconds later (after the user may have
+    /// looked and left).
     fn note_steward_mail(inner: &mut EngineInner, msg: &MailboxMessage) {
         let to_steward = inner
             .groups
             .get(&msg.group_id)
             .is_some_and(|g| g.steward_id == msg.to_task_id);
-        if to_steward && msg.kind != MailboxKind::Reply {
+        if to_steward && matches!(msg.kind, MailboxKind::Report | MailboxKind::Exited) {
             Self::note_group_activity(inner, &msg.group_id);
         }
     }
@@ -1147,7 +1150,6 @@ impl StewardEngine {
                     target.mailbox.push(msg.clone());
                     target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
                 }
-                Self::note_steward_mail(&mut guard, &msg);
                 out.push(msg);
             }
         }
