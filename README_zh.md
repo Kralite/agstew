@@ -72,6 +72,8 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 
 `agstew update` 会保留全部会话（把运行中的 Daemon 热重载到新二进制）；下载、校验或自检任一步失败时，现有安装都不会被改动。手动重新运行安装脚本再执行 `agstew reload` 效果相同。
 
+查询最新版本时先请求 GitHub API，失败后再从 `https://github.com/Kralite/agstew/releases/latest` 的重定向中读取 tag。匿名 API 每个出口 IP 每小时只有 60 次额度（共享 NAT、公司网络很容易耗尽）；设置 `GH_TOKEN` 或 `GITHUB_TOKEN`（任意 GitHub token 即可）就会改用你自己的额度。token 只发送给 `api.github.com`，也不会出现在任何输出中。两种方式都失败时，报错会说明是被 GitHub 限流（以及额度何时重置）还是网络不可达，并给出处理办法（token、用 `HTTPS_PROXY` 走代理）。端点覆盖变量见 `agstew update --help`。
+
 `agstew start` / `stop` / `restart` 是常规的生命周期三件套；`stop` 与 `restart`（= stop + start）会关闭全部会话。早于热重载功能的旧 Daemon 需要先执行一次 `agstew restart`。
 
 ---

@@ -205,8 +205,17 @@ step fails) and hot-reloads a running daemon onto it, like `agstew reload`.\n\n\
 Examples:\n  agstew update            # upgrade if a newer release exists\n  agstew update --check    # only report current → latest\n\n\
 Task cards moved to `agstew card`; `agstew update --title/--status/--summary/--task …` is still forwarded there.\n\
 Homebrew installs are left to `brew upgrade`.\n\
-Environment: AGSTEW_UPDATE_API (latest-release JSON URL) and AGSTEW_UPDATE_DOWNLOAD (asset base URL, \
-`<base>/<tag>/<asset>`) override the GitHub endpoints.")]
+\nFinding the latest release: the GitHub REST API first; if that fails (rate limit, network, …) the \
+https://github.com/Kralite/agstew/releases/latest page, whose redirect to `/releases/tag/<tag>` \
+names the tag. The anonymous API allows 60 requests/hour per IP; set GH_TOKEN or GITHUB_TOKEN to \
+use your own quota (sent only to api.github.com, never shown). If both fail, the error says whether \
+it was a rate limit (with its reset time) or a network problem; a proxy (HTTPS_PROXY) also helps.\n\n\
+Environment:\n  GH_TOKEN / GITHUB_TOKEN   GitHub token for the API request (GH_TOKEN wins)\n  \
+AGSTEW_UPDATE_API         latest-release JSON URL (an override disables the release-page fallback \
+unless AGSTEW_UPDATE_LATEST_URL is set)\n  \
+AGSTEW_UPDATE_LATEST_URL  release page redirecting to `…/releases/tag/<tag>` (fallback)\n  \
+AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
+    )]
     Update {
         /// Only check whether a newer release exists; change nothing
         #[arg(long)]
@@ -1652,6 +1661,373 @@ fn auto_host_setup() {
 
 const UPDATE_API_DEFAULT: &str = "https://api.github.com/repos/Kralite/agstew/releases/latest";
 const UPDATE_DOWNLOAD_DEFAULT: &str = "https://github.com/Kralite/agstew/releases/download";
+/// Fallback when the API lookup fails: this page redirects to `…/releases/tag/<tag>` and is not
+/// subject to the REST API's anonymous rate limit (60 requests per hour per IP).
+const UPDATE_LATEST_PAGE_DEFAULT: &str = "https://github.com/Kralite/agstew/releases/latest";
+/// The only origin a `GH_TOKEN` / `GITHUB_TOKEN` is ever sent to.
+const GITHUB_API_ORIGIN: &str = "https://api.github.com/";
+
+/// A completed HTTP exchange of a release-metadata request (curl without `-f`, so error
+/// responses keep their status, headers and body).
+struct HttpReply {
+    status: u16,
+    /// Headers of the final response, names lowercased.
+    headers: Vec<(String, String)>,
+    body: String,
+    redirect_url: String,
+    effective_url: String,
+}
+
+impl HttpReply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Why one release lookup failed. Never carries the auth token.
+#[derive(Debug, Clone, PartialEq)]
+enum LookupError {
+    Http {
+        status: u16,
+        rate_limited: bool,
+        /// `x-ratelimit-reset` (Unix seconds), when the server sent it.
+        reset_at: Option<u64>,
+        /// `retry-after` (seconds), when the server sent it.
+        retry_after: Option<u64>,
+        /// Server-provided message (GitHub JSON `message`), if any.
+        detail: String,
+    },
+    /// curl could not complete the request (DNS, connect, TLS, timeout, …).
+    Network { detail: String },
+    /// The request succeeded but its answer was unusable.
+    Invalid(String),
+}
+
+impl LookupError {
+    fn from_reply(r: &HttpReply) -> Self {
+        let detail = serde_json::from_str::<serde_json::Value>(&r.body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(|m| m.trim().to_string()))
+            .unwrap_or_default();
+        let rate_limited = r.status == 429
+            || (r.status == 403
+                && (r.header("x-ratelimit-remaining") == Some("0")
+                    || detail.to_ascii_lowercase().contains("rate limit")));
+        LookupError::Http {
+            status: r.status,
+            rate_limited,
+            reset_at: r.header("x-ratelimit-reset").and_then(|v| v.parse().ok()),
+            retry_after: r.header("retry-after").and_then(|v| v.parse().ok()),
+            detail,
+        }
+    }
+
+    fn describe(&self, now_secs: u64) -> String {
+        match self {
+            LookupError::Http {
+                status,
+                rate_limited,
+                reset_at,
+                retry_after,
+                detail,
+            } => {
+                let mut s = format!("HTTP {status}");
+                if *rate_limited {
+                    s.push_str(" rate limit exceeded");
+                    if let Some(reset) = reset_at {
+                        let mins = reset.saturating_sub(now_secs).div_ceil(60);
+                        s.push_str(&format!(
+                            ", resets at {} (in ~{mins} min)",
+                            format_utc_hm(*reset)
+                        ));
+                    } else if let Some(secs) = retry_after {
+                        s.push_str(&format!(", retry after {secs}s"));
+                    }
+                } else if !detail.is_empty() {
+                    s.push_str(&format!(": {detail}"));
+                }
+                s
+            }
+            LookupError::Network { detail } => format!("network error: {detail}"),
+            LookupError::Invalid(msg) => msg.clone(),
+        }
+    }
+}
+
+/// `HH:MM UTC` for a Unix timestamp (no date/time crate needed for a reset time within the hour).
+fn format_utc_hm(secs: u64) -> String {
+    let day_secs = secs % 86_400;
+    format!("{:02}:{:02} UTC", day_secs / 3600, (day_secs % 3600) / 60)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `GH_TOKEN` (else `GITHUB_TOKEN`), but only for requests to `https://api.github.com/`: a token
+/// is never sent to an `AGSTEW_UPDATE_API` override, the release page or download hosts.
+fn github_token_for(
+    url: &str,
+    gh_token: Option<String>,
+    github_token: Option<String>,
+) -> Option<String> {
+    let is_github_api = url.len() >= GITHUB_API_ORIGIN.len()
+        && url[..GITHUB_API_ORIGIN.len()].eq_ignore_ascii_case(GITHUB_API_ORIGIN);
+    if !is_github_api {
+        return None;
+    }
+    gh_token
+        .or(github_token)
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// GET `url` for release metadata. HTTP error statuses come back as `Ok` with their status so the
+/// caller can classify them; only transport failures are `Err`. `token` is fed to curl as a header
+/// on stdin (`-H @-`), so it never appears in the process list, and curl drops it on any redirect to
+/// another host.
+fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, LookupError> {
+    use std::process::Stdio;
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = std::env::temp_dir().join(format!("agstew-update-meta-{}-{n}", std::process::id()));
+    let (head_file, body_file) = (stem.with_extension("headers"), stem.with_extension("body"));
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--retry",
+        "2",
+        "--retry-max-time",
+        "15",
+        "--connect-timeout",
+        "15",
+        "-H",
+        "User-Agent: agstew-update",
+        "-w",
+        "%{http_code}\\n%{redirect_url}\\n%{url_effective}",
+    ]);
+    if follow {
+        cmd.arg("-L");
+    }
+    cmd.arg("-D").arg(&head_file).arg("-o").arg(&body_file);
+    if token.is_some() {
+        cmd.args(["-H", "@-"]);
+    }
+    cmd.arg(url)
+        .stdin(if token.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let result = (|| {
+        let mut child = cmd.spawn().map_err(|e| LookupError::Network {
+            detail: format!("failed to run curl: {e}"),
+        })?;
+        if let (Some(tok), Some(mut stdin)) = (token, child.stdin.take()) {
+            let _ = stdin.write_all(format!("Authorization: Bearer {tok}\n").as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| LookupError::Network {
+            detail: format!("curl failed: {e}"),
+        })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(LookupError::Network {
+                detail: if err.is_empty() {
+                    format!("curl exited with {}", out.status)
+                } else {
+                    err
+                },
+            });
+        }
+        let w = String::from_utf8_lossy(&out.stdout).to_string();
+        let mut lines = w.lines();
+        let status: u16 = lines
+            .next()
+            .and_then(|c| c.trim().parse().ok())
+            .unwrap_or(0);
+        let redirect_url = lines.next().unwrap_or("").trim().to_string();
+        let effective_url = lines.next().unwrap_or("").trim().to_string();
+        let raw_headers = std::fs::read_to_string(&head_file).unwrap_or_default();
+        // With `-L` the dump holds every response of the redirect chain: keep the last one.
+        let last_block = raw_headers
+            .split("\r\n\r\n")
+            .filter(|b| !b.trim().is_empty())
+            .last()
+            .unwrap_or("");
+        let headers = last_block
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        Ok(HttpReply {
+            // Non-HTTP URLs (`file://` in tests and mirrors) report 0 on success.
+            status: if status == 0 { 200 } else { status },
+            headers,
+            body: std::fs::read_to_string(&body_file).unwrap_or_default(),
+            redirect_url,
+            effective_url,
+        })
+    })();
+    let _ = std::fs::remove_file(&head_file);
+    let _ = std::fs::remove_file(&body_file);
+    result
+}
+
+/// Latest tag from the REST API's latest-release JSON.
+fn latest_tag_from_api(url: &str, token: Option<&str>) -> Result<String, LookupError> {
+    let reply = http_get(url, token, true)?;
+    if !(200..300).contains(&reply.status) {
+        return Err(LookupError::from_reply(&reply));
+    }
+    let json: serde_json::Value = serde_json::from_str(&reply.body)
+        .map_err(|_| LookupError::Invalid("could not parse the latest-release response".into()))?;
+    json["tag_name"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| LookupError::Invalid("latest release has no tag_name".into()))
+}
+
+/// `<tag>` from a `…/releases/tag/<tag>` URL.
+fn tag_from_release_url(url: &str) -> Option<String> {
+    let rest = url.split("/releases/tag/").nth(1)?;
+    let tag = rest.split(['?', '#', '/']).next()?;
+    let ok = !tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
+    ok.then(|| tag.to_string())
+}
+
+/// Latest tag from the release page's redirect to `…/releases/tag/<tag>` (never authenticated).
+fn latest_tag_from_page(url: &str) -> Result<String, LookupError> {
+    let reply = http_get(url, None, false)?;
+    let target = match reply.status {
+        300..=399 => &reply.redirect_url,
+        200..=299 => &reply.effective_url,
+        _ => return Err(LookupError::from_reply(&reply)),
+    };
+    tag_from_release_url(target).ok_or_else(|| {
+        LookupError::Invalid(format!(
+            "release page did not redirect to a /releases/tag/<tag> URL (got HTTP {}{})",
+            reply.status,
+            if target.is_empty() {
+                String::new()
+            } else {
+                format!(" → {target}")
+            }
+        ))
+    })
+}
+
+/// Actionable error once every lookup failed. Lists each attempt and a hint matching the cause.
+fn release_lookup_error(
+    attempts: &[(&str, String, LookupError)],
+    token_sent: bool,
+    fallback_disabled: bool,
+    now_secs: u64,
+) -> anyhow::Error {
+    let mut msg = String::from("could not determine the latest agstew release:");
+    for (what, url, err) in attempts {
+        msg.push_str(&format!("\n  {what} ({url}): {}", err.describe(now_secs)));
+    }
+    let any = |f: &dyn Fn(&LookupError) -> bool| attempts.iter().any(|(_, _, e)| f(e));
+    let all = |f: &dyn Fn(&LookupError) -> bool| attempts.iter().all(|(_, _, e)| f(e));
+    let hint = if any(&|e| {
+        matches!(
+            e,
+            LookupError::Http {
+                rate_limited: true,
+                ..
+            }
+        )
+    }) {
+        let reset = attempts.iter().find_map(|(_, _, e)| match e {
+            LookupError::Http {
+                reset_at: Some(r), ..
+            } => Some(*r),
+            _ => None,
+        });
+        let when = reset
+            .map(|r| format!(" (the limit resets at {})", format_utc_hm(r)))
+            .unwrap_or_default();
+        let token = if token_sent {
+            "the GH_TOKEN/GITHUB_TOKEN quota is used up too, so wait for the reset or try another token"
+        } else {
+            "set GH_TOKEN or GITHUB_TOKEN to any GitHub token (no scopes needed) to use your own 5,000 requests/hour"
+        };
+        format!(
+            "GitHub is rate-limiting requests from this network (anonymous API: 60 requests/hour per IP){when}. \
+             Retry after the reset, {token}, or run it through a proxy with a different exit IP \
+             (e.g. HTTPS_PROXY=http://host:port agstew update)."
+        )
+    } else if any(&|e| matches!(e, LookupError::Http { status: 401, .. })) && token_sent {
+        "GitHub rejected GH_TOKEN/GITHUB_TOKEN (HTTP 401): fix or unset it.".to_string()
+    } else if all(&|e| matches!(e, LookupError::Network { .. })) {
+        "GitHub could not be reached: check the network connection and DNS, or set a proxy \
+         (HTTPS_PROXY / ALL_PROXY, honoured by curl)."
+            .to_string()
+    } else {
+        "Retry later, or check the release endpoints.".to_string()
+    };
+    msg.push_str(&format!("\nhint: {hint}"));
+    if fallback_disabled {
+        msg.push_str(
+            "\nnote: AGSTEW_UPDATE_API is overridden, so the release-page fallback is off; \
+             set AGSTEW_UPDATE_LATEST_URL to enable it.",
+        );
+    }
+    anyhow!(msg)
+}
+
+/// Latest release tag: the REST API first (with `GH_TOKEN`/`GITHUB_TOKEN` when it is
+/// `api.github.com`), then — on any failure — the release page's redirect.
+fn latest_release_tag() -> Result<String> {
+    let api_override = env_non_empty("AGSTEW_UPDATE_API");
+    let api = api_override
+        .clone()
+        .unwrap_or_else(|| UPDATE_API_DEFAULT.into());
+    // An overridden API (mirror, test) never silently falls back to github.com.
+    let page = env_non_empty("AGSTEW_UPDATE_LATEST_URL").or_else(|| {
+        api_override
+            .is_none()
+            .then(|| UPDATE_LATEST_PAGE_DEFAULT.to_string())
+    });
+    let token = github_token_for(
+        &api,
+        env_non_empty("GH_TOKEN"),
+        env_non_empty("GITHUB_TOKEN"),
+    );
+    let api_err = match latest_tag_from_api(&api, token.as_deref()) {
+        Ok(tag) => return Ok(tag),
+        Err(e) => e,
+    };
+    let mut attempts = vec![("GitHub API", api, api_err)];
+    if let Some(page) = page {
+        eprintln!(
+            "note: latest-release API lookup failed ({}); trying {page}",
+            attempts[0].2.describe(now_unix_secs())
+        );
+        match latest_tag_from_page(&page) {
+            Ok(tag) => return Ok(tag),
+            Err(e) => attempts.push(("release page", page, e)),
+        }
+    }
+    let fallback_disabled = attempts.len() == 1;
+    Err(release_lookup_error(
+        &attempts,
+        token.is_some(),
+        fallback_disabled,
+        now_unix_secs(),
+    ))
+}
 
 /// `curl -fsSL <url>` to a string (or to `out`).
 fn curl(url: &str, out: Option<&Path>) -> Result<String> {
@@ -1730,13 +2106,7 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 /// `agstew update`: upgrade this binary to the latest release, then hot-reload the daemon.
 async fn run_self_update(socket_path: &Path, check: bool, no_reload: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let api = env_non_empty("AGSTEW_UPDATE_API").unwrap_or_else(|| UPDATE_API_DEFAULT.into());
-    let release: serde_json::Value = serde_json::from_str(&curl(&api, None)?)
-        .context("could not parse the latest-release response")?;
-    let tag = release["tag_name"]
-        .as_str()
-        .ok_or_else(|| anyhow!("latest release has no tag_name"))?
-        .to_string();
+    let tag = latest_release_tag()?;
     let latest = tag.trim_start_matches('v').to_string();
     if !version_newer(&latest, current) {
         println!("agstew {current} is up to date (latest release: {tag})");
@@ -1978,4 +2348,238 @@ async fn ensure_daemon(socket_path: &Path) -> Result<()> {
         "timed out waiting for agstew daemon to start at {}",
         socket_path.display()
     )
+}
+
+#[cfg(test)]
+mod update_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn token_is_only_sent_to_the_github_api_origin() {
+        let tok = || Some("secret".to_string());
+        assert_eq!(
+            github_token_for(UPDATE_API_DEFAULT, tok(), None).as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            github_token_for("HTTPS://API.GITHUB.COM/x", None, tok()).as_deref(),
+            Some("secret")
+        );
+        // GH_TOKEN wins over GITHUB_TOKEN; blank tokens count as unset.
+        assert_eq!(
+            github_token_for(UPDATE_API_DEFAULT, Some("gh".into()), Some("github".into()))
+                .as_deref(),
+            Some("gh")
+        );
+        assert_eq!(
+            github_token_for(UPDATE_API_DEFAULT, Some("  ".into()), None),
+            None
+        );
+        for url in [
+            "https://api.github.com.evil.example/repos/x",
+            "http://api.github.com/repos/x",
+            "https://github.com/Kralite/agstew/releases/latest",
+            "https://mirror.example/api.github.com/latest.json",
+            "file:///tmp/latest.json",
+        ] {
+            assert_eq!(github_token_for(url, tok(), tok()), None, "{url}");
+        }
+    }
+
+    /// The token reaches the server as an `Authorization` header via curl's stdin (not argv), and
+    /// the error/status path still works; a local listener stands in for api.github.com.
+    #[test]
+    fn http_get_sends_the_token_header_from_stdin() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/latest", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let body = r#"{"message":"Bad credentials"}"#;
+            let mut s = stream;
+            write!(
+                s,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            head
+        });
+        let reply = http_get(&url, Some("tok123"), true).unwrap();
+        let head = server.join().unwrap();
+        assert!(head.contains("Authorization: Bearer tok123\r\n"), "{head}");
+        assert_eq!(reply.status, 401);
+        assert_eq!(
+            LookupError::from_reply(&reply).describe(0),
+            "HTTP 401: Bad credentials"
+        );
+    }
+
+    #[test]
+    fn tag_is_parsed_from_the_release_redirect() {
+        let t = |u: &str| tag_from_release_url(u);
+        assert_eq!(
+            t("https://github.com/Kralite/agstew/releases/tag/v0.2.0").as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            t("https://github.com/o/r/releases/tag/v1.2.3-rc.1?x=1").as_deref(),
+            Some("v1.2.3-rc.1")
+        );
+        assert_eq!(
+            t("https://github.com/o/r/releases/tag/v1/"),
+            Some("v1".into())
+        );
+        assert_eq!(t("https://github.com/o/r/releases"), None);
+        assert_eq!(t("https://github.com/o/r/releases/tag/"), None);
+        assert_eq!(t("https://github.com/o/r/releases/tag/v1%20x"), None);
+    }
+
+    fn reply(status: u16, headers: &[(&str, &str)], body: &str) -> HttpReply {
+        HttpReply {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.into(),
+            redirect_url: String::new(),
+            effective_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn rate_limits_are_recognised_and_described_with_their_reset() {
+        let now = 1_000_000_000; // 01:46:40 UTC
+        let e = LookupError::from_reply(&reply(
+            403,
+            &[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset", "1000002400"),
+            ],
+            r#"{"message":"API rate limit exceeded for 1.2.3.4."}"#,
+        ));
+        assert!(matches!(
+            e,
+            LookupError::Http {
+                rate_limited: true,
+                reset_at: Some(1_000_002_400),
+                ..
+            }
+        ));
+        assert_eq!(
+            e.describe(now),
+            "HTTP 403 rate limit exceeded, resets at 02:26 UTC (in ~40 min)"
+        );
+        // Secondary limits: 403 with a "rate limit" message, or 429 with Retry-After.
+        let e = LookupError::from_reply(&reply(
+            403,
+            &[],
+            r#"{"message":"You have exceeded a secondary rate limit"}"#,
+        ));
+        assert!(matches!(
+            e,
+            LookupError::Http {
+                rate_limited: true,
+                ..
+            }
+        ));
+        let e = LookupError::from_reply(&reply(429, &[("retry-after", "30")], "<html>"));
+        assert_eq!(
+            e.describe(now),
+            "HTTP 429 rate limit exceeded, retry after 30s"
+        );
+        // A plain 403/404 is not a rate limit.
+        let e = LookupError::from_reply(&reply(404, &[], r#"{"message":"Not Found"}"#));
+        assert_eq!(e.describe(now), "HTTP 404: Not Found");
+        let e = LookupError::from_reply(&reply(403, &[("x-ratelimit-remaining", "12")], "{}"));
+        assert!(matches!(
+            e,
+            LookupError::Http {
+                rate_limited: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn final_error_hints_match_the_cause() {
+        let now = 1_000_000_000;
+        let limited = LookupError::Http {
+            status: 403,
+            rate_limited: true,
+            reset_at: Some(1_000_002_400),
+            retry_after: None,
+            detail: String::new(),
+        };
+        let net = LookupError::Network {
+            detail: "curl: (6) Could not resolve host: github.com".into(),
+        };
+        let msg = release_lookup_error(
+            &[
+                ("GitHub API", "https://api".into(), limited.clone()),
+                ("release page", "https://page".into(), net.clone()),
+            ],
+            false,
+            false,
+            now,
+        )
+        .to_string();
+        assert!(
+            msg.contains("GitHub API (https://api): HTTP 403 rate limit exceeded"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("release page (https://page): network error: curl: (6)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("resets at 02:26 UTC") && msg.contains("GH_TOKEN or GITHUB_TOKEN"),
+            "{msg}"
+        );
+        assert!(msg.contains("HTTPS_PROXY"), "{msg}");
+
+        let msg = release_lookup_error(&[("GitHub API", "a".into(), limited)], true, false, now)
+            .to_string();
+        assert!(msg.contains("quota is used up too"), "{msg}");
+
+        let msg = release_lookup_error(
+            &[
+                ("GitHub API", "a".into(), net.clone()),
+                ("release page", "b".into(), net.clone()),
+            ],
+            false,
+            false,
+            now,
+        )
+        .to_string();
+        assert!(
+            msg.contains("could not be reached") && !msg.contains("rate"),
+            "{msg}"
+        );
+
+        let msg =
+            release_lookup_error(&[("GitHub API", "a".into(), net)], false, true, now).to_string();
+        assert!(msg.contains("set AGSTEW_UPDATE_LATEST_URL"), "{msg}");
+
+        let bad = LookupError::Http {
+            status: 401,
+            rate_limited: false,
+            reset_at: None,
+            retry_after: None,
+            detail: "Bad credentials".into(),
+        };
+        let msg =
+            release_lookup_error(&[("GitHub API", "a".into(), bad)], true, true, now).to_string();
+        assert!(msg.contains("rejected GH_TOKEN/GITHUB_TOKEN"), "{msg}");
+    }
 }
