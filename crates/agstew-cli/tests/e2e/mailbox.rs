@@ -20,6 +20,7 @@ pub fn tests() -> Vec<Test> {
         logs_are_ansi_stripped_plain_text,
         activity_detection_and_explicit_card_updates,
         group_unseen_updates_count_main_mail_not_replies,
+        resize_redraws_are_not_updates,
     ]
 }
 
@@ -410,4 +411,53 @@ pub fn group_unseen_updates_count_main_mail_not_replies() {
     e.wait_until("exit event counted", || {
         e.group(&g).activity_seq > after_report
     });
+}
+
+/// Viewing a group for the first time resizes its PTYs and the shells redraw. That output must
+/// not count as an update (no red dot once the user leaves), nor feed the "went idle without
+/// reporting" fallback event to Main.
+pub fn resize_redraws_are_not_updates() {
+    let e = E2e::new("resize-redraw");
+    let (g, s) = shell_group(&e);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "sh", "--", "/bin/sh"]);
+    for t in [&s, &w.id] {
+        e.wait_task(t, "settled", |t| t.status == TaskStatus::Idle);
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    e.mark_group_seen(&g, u64::MAX);
+    let base = e.group(&g).activity_seq;
+    let mail_before = e.peek(&s).len();
+
+    let mut saw_redraw = false;
+    for (i, t) in [&s, &w.id].into_iter().enumerate() {
+        let resp = e.rpc(agstew_proto::RpcRequest::ResizePty {
+            task_id: t.to_string(),
+            rows: 33 + i as u16,
+            cols: 101,
+        });
+        assert!(matches!(resp, agstew_proto::RpcResponse::Ok), "{resp:?}");
+    }
+    // Longer than the idle threshold plus the idle-event quiet period.
+    let until = Instant::now() + Duration::from_millis(8000);
+    while Instant::now() < until {
+        saw_redraw |= e.task(&w.id).status == TaskStatus::Running;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let gi = e.group(&g);
+    assert_eq!(
+        gi.activity_seq, base,
+        "a resize redraw is not an update (saw_redraw={saw_redraw})"
+    );
+    assert!(!gi.has_unseen_updates());
+    assert_eq!(
+        e.peek(&s).len(),
+        mail_before,
+        "no idle fallback event for a redraw: {:?}",
+        e.peek(&s)
+    );
+
+    // Real work after that still counts.
+    e.send(&w.id, "echo REAL_WORK");
+    e.wait_log(&w.id, "\nREAL_WORK");
+    e.wait_until("work → idle counted", || e.group(&g).activity_seq > base);
 }
