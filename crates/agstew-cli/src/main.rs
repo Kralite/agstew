@@ -1927,10 +1927,21 @@ fn latest_tag_from_page(url: &str) -> Result<String, LookupError> {
     })
 }
 
+/// Whether a `GH_TOKEN` / `GITHUB_TOKEN` took part in the API lookup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TokenUse {
+    /// No token configured.
+    None,
+    /// A token was sent to api.github.com.
+    Sent,
+    /// A token is configured but the API URL is not api.github.com, so it was not sent.
+    Withheld,
+}
+
 /// Actionable error once every lookup failed. Lists each attempt and a hint matching the cause.
 fn release_lookup_error(
     attempts: &[(&str, String, LookupError)],
-    token_sent: bool,
+    token: TokenUse,
     fallback_disabled: bool,
     now_secs: u64,
 ) -> anyhow::Error {
@@ -1958,17 +1969,26 @@ fn release_lookup_error(
         let when = reset
             .map(|r| format!(" (the limit resets at {})", format_utc_hm(r)))
             .unwrap_or_default();
-        let token = if token_sent {
-            "the GH_TOKEN/GITHUB_TOKEN quota is used up too, so wait for the reset or try another token"
-        } else {
-            "set GH_TOKEN or GITHUB_TOKEN to any GitHub token (no scopes needed) to use your own 5,000 requests/hour"
+        let token = match token {
+            TokenUse::Sent => {
+                "the GH_TOKEN/GITHUB_TOKEN quota is used up too, so wait for the reset or try another token"
+            }
+            TokenUse::Withheld => {
+                "note GH_TOKEN/GITHUB_TOKEN is only sent to https://api.github.com/ (not to the \
+                 AGSTEW_UPDATE_API endpoint)"
+            }
+            TokenUse::None => {
+                "set GH_TOKEN or GITHUB_TOKEN to any GitHub token (no scopes needed) to use your own 5,000 requests/hour"
+            }
         };
         format!(
             "GitHub is rate-limiting requests from this network (anonymous API: 60 requests/hour per IP){when}. \
              Retry after the reset, {token}, or run it through a proxy with a different exit IP \
              (e.g. HTTPS_PROXY=http://host:port agstew update)."
         )
-    } else if any(&|e| matches!(e, LookupError::Http { status: 401, .. })) && token_sent {
+    } else if any(&|e| matches!(e, LookupError::Http { status: 401, .. }))
+        && token == TokenUse::Sent
+    {
         "GitHub rejected GH_TOKEN/GITHUB_TOKEN (HTTP 401): fix or unset it.".to_string()
     } else if all(&|e| matches!(e, LookupError::Network { .. })) {
         "GitHub could not be reached: check the network connection and DNS, or set a proxy \
@@ -2000,11 +2020,9 @@ fn latest_release_tag() -> Result<String> {
             .is_none()
             .then(|| UPDATE_LATEST_PAGE_DEFAULT.to_string())
     });
-    let token = github_token_for(
-        &api,
-        env_non_empty("GH_TOKEN"),
-        env_non_empty("GITHUB_TOKEN"),
-    );
+    let (gh, github) = (env_non_empty("GH_TOKEN"), env_non_empty("GITHUB_TOKEN"));
+    let configured = gh.is_some() || github.is_some();
+    let token = github_token_for(&api, gh, github);
     let api_err = match latest_tag_from_api(&api, token.as_deref()) {
         Ok(tag) => return Ok(tag),
         Err(e) => e,
@@ -2021,9 +2039,14 @@ fn latest_release_tag() -> Result<String> {
         }
     }
     let fallback_disabled = attempts.len() == 1;
+    let token_use = match (&token, configured) {
+        (Some(_), _) => TokenUse::Sent,
+        (None, true) => TokenUse::Withheld,
+        (None, false) => TokenUse::None,
+    };
     Err(release_lookup_error(
         &attempts,
-        token.is_some(),
+        token_use,
         fallback_disabled,
         now_unix_secs(),
     ))
@@ -2529,7 +2552,7 @@ mod update_lookup_tests {
                 ("GitHub API", "https://api".into(), limited.clone()),
                 ("release page", "https://page".into(), net.clone()),
             ],
-            false,
+            TokenUse::None,
             false,
             now,
         )
@@ -2548,16 +2571,26 @@ mod update_lookup_tests {
         );
         assert!(msg.contains("HTTPS_PROXY"), "{msg}");
 
-        let msg = release_lookup_error(&[("GitHub API", "a".into(), limited)], true, false, now)
-            .to_string();
+        let one = |e: &LookupError, token| {
+            release_lookup_error(&[("GitHub API", "a".into(), e.clone())], token, false, now)
+                .to_string()
+        };
+        let msg = one(&limited, TokenUse::Sent);
         assert!(msg.contains("quota is used up too"), "{msg}");
+        // A token configured for a non-GitHub API override was withheld: say so instead of
+        // telling the user to set one.
+        let msg = one(&limited, TokenUse::Withheld);
+        assert!(
+            msg.contains("only sent to https://api.github.com/") && !msg.contains("set GH_TOKEN"),
+            "{msg}"
+        );
 
         let msg = release_lookup_error(
             &[
                 ("GitHub API", "a".into(), net.clone()),
                 ("release page", "b".into(), net.clone()),
             ],
-            false,
+            TokenUse::None,
             false,
             now,
         )
@@ -2567,8 +2600,13 @@ mod update_lookup_tests {
             "{msg}"
         );
 
-        let msg =
-            release_lookup_error(&[("GitHub API", "a".into(), net)], false, true, now).to_string();
+        let msg = release_lookup_error(
+            &[("GitHub API", "a".into(), net)],
+            TokenUse::None,
+            true,
+            now,
+        )
+        .to_string();
         assert!(msg.contains("set AGSTEW_UPDATE_LATEST_URL"), "{msg}");
 
         let bad = LookupError::Http {
@@ -2578,8 +2616,13 @@ mod update_lookup_tests {
             retry_after: None,
             detail: "Bad credentials".into(),
         };
-        let msg =
-            release_lookup_error(&[("GitHub API", "a".into(), bad)], true, true, now).to_string();
+        let msg = release_lookup_error(
+            &[("GitHub API", "a".into(), bad)],
+            TokenUse::Sent,
+            true,
+            now,
+        )
+        .to_string();
         assert!(msg.contains("rejected GH_TOKEN/GITHUB_TOKEN"), "{msg}");
     }
 }
