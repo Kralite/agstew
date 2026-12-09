@@ -89,6 +89,11 @@ pub struct TaskInfo {
     pub summary: String,
     #[serde(default)]
     pub agent_id: Option<AgentId>,
+    /// Human-friendly name of `agent_id`'s adapter for task cards (e.g. "Claude Code", "Codex";
+    /// a custom adapter without `display_name` falls back to its id). `None` when no agent is
+    /// active (a plain shell task).
+    #[serde(default)]
+    pub agent_label: Option<String>,
     pub command: Vec<String>,
     pub cwd: String,
     pub worktree_name: Option<String>,

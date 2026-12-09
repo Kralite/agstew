@@ -72,6 +72,10 @@ impl AgentAdapter for AgyAdapter {
         "Antigravity CLI (agy)"
     }
 
+    fn card_label(&self) -> &str {
+        "Antigravity"
+    }
+
     fn binary_name(&self) -> &str {
         "agy"
     }

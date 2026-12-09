@@ -42,7 +42,10 @@ impl DeclarativeAgentAdapter {
     pub fn from_spec(spec: DeclarativeAgentSpec) -> Self {
         let display_name = spec
             .display_name
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| spec.id.clone());
         let injection_desc = match (&spec.system_prompt_flag, &spec.system_prompt_env) {
             (Some(flag), _) => format!("Custom PATH shim (`{flag}`)"),

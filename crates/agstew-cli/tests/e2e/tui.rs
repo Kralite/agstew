@@ -121,13 +121,18 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         // Tab bar: name, task count, blocked + unread badges; buttons.
         see(&mut t, "1:alpha !1 ✉1").await;
         assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
-        // Cards: steward star, titles, worktree badge, status tags, unread badge, summary, + card.
+        // Cards: steward star, titles, agent labels, worktree badge, status tags, unread badge, summary, + card.
         for needle in [
             format!("🏠 {} · Main", sid(&s)),
             format!("{} · codex worker", sid(&codex.id)),
             format!("{} · agy worker", sid(&agy.id)),
             format!("{} · oc worker", sid(&oc.id)),
             "⎇ feat-x".to_string(),
+            // Agent label at the start of each card's directory row (friendly adapter name).
+            "Claude Code · ".to_string(),
+            "Codex · ".to_string(),
+            "Antigravity · ".to_string(),
+            "OpenCode · ⎇ feat-x".to_string(),
             "▲ BLOCK".to_string(),
             "need creds".to_string(),
             "✉1".to_string(),

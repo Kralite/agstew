@@ -18,6 +18,10 @@ impl AgentAdapter for CodexAdapter {
         "OpenAI Codex CLI"
     }
 
+    fn card_label(&self) -> &str {
+        "Codex"
+    }
+
     fn binary_name(&self) -> &str {
         "codex"
     }

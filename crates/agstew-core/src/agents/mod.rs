@@ -88,6 +88,13 @@ pub trait AgentAdapter: Send + Sync {
     /// Human-readable display name.
     fn display_name(&self) -> &str;
 
+    /// Short, human-friendly name shown on TUI task cards (e.g. "Claude Code", "Codex").
+    /// Defaults to [`display_name`](Self::display_name); a custom adapter without a
+    /// `display_name` therefore shows its `id`.
+    fn card_label(&self) -> &str {
+        self.display_name()
+    }
+
     /// Underlying CLI binary name on `PATH`.
     fn binary_name(&self) -> &str;
 

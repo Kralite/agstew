@@ -62,6 +62,10 @@ impl AgentAdapter for OpenCodeAdapter {
         "OpenCode CLI"
     }
 
+    fn card_label(&self) -> &str {
+        "OpenCode"
+    }
+
     fn binary_name(&self) -> &str {
         "opencode"
     }

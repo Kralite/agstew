@@ -328,6 +328,26 @@ impl StewardEngine {
             .map(|a| a.id().to_string())
     }
 
+    /// Human-friendly card label for an agent id: the adapter's `card_label()` (a custom adapter
+    /// without `display_name` yields its id), or the raw id when no adapter is registered.
+    fn agent_label_for(registry: &AgentRegistry, agent_id: Option<&str>) -> Option<String> {
+        let id = agent_id?;
+        Some(
+            registry
+                .resolve(id)
+                .map(|a| a.card_label().to_string())
+                .unwrap_or_else(|| id.to_string()),
+        )
+    }
+
+    fn registry(&self) -> AgentRegistry {
+        let runtime_dir = self
+            .socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        AgentRegistry::with_runtime_dir(runtime_dir)
+    }
+
     /// Resolve the PTY submit byte sequence(s) for a task based on its active `AgentAdapter`
     /// (inspecting `~/.claude/keybindings.json`, `~/.codex/config.toml`, `~/.config/opencode/tui.json`,
     /// `~/.gemini/antigravity-cli/keybindings.json`, etc.) or an explicit override.
@@ -503,6 +523,9 @@ impl StewardEngine {
         info.unread_count = t.mailbox.iter().filter(|m| !m.read).count();
         info.alive = info.exit_code.is_none();
         info.agent_id = t.active_agent_id();
+        if info.agent_id.is_none() {
+            info.agent_label = None;
+        }
         // A live task that reported `blocked` is awaiting a reply: `agstew reply` will queue it in
         // its mailbox even before it reaches `agstew wait`, so report it as waiting on the mailbox.
         info.waiting_on_mailbox = t.mailbox_waiters > 0
@@ -642,6 +665,7 @@ impl StewardEngine {
             title: steward_title,
             status: TaskStatus::Idle,
             summary: "Ready".to_string(),
+            agent_label: Self::agent_label_for(&registry, steward_agent_id.as_deref()),
             agent_id: steward_agent_id,
             command: cmd,
             cwd: canonical_root.clone(),
@@ -849,6 +873,7 @@ impl StewardEngine {
             title: params.title,
             status: TaskStatus::Running,
             summary,
+            agent_label: Self::agent_label_for(&registry, worker_agent_id.as_deref()),
             agent_id: worker_agent_id,
             command: cmd,
             cwd: effective_cwd,
@@ -902,6 +927,21 @@ impl StewardEngine {
     }
 
     pub fn update_task(&self, params: UpdateTaskParams) -> Result<TaskInfo> {
+        // Resolve the new agent's card label before taking the lock (reads custom adapter specs).
+        let new_agent = params.agent_id.as_deref().map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                let registry = self.registry();
+                let id = registry
+                    .resolve(trimmed)
+                    .map(|a| a.id().to_string())
+                    .unwrap_or_else(|| trimmed.to_string());
+                let label = Self::agent_label_for(&registry, Some(&id));
+                (Some(id), label)
+            }
+        });
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let threshold = guard.settings.idle_threshold_ms;
         let rec = guard
@@ -925,13 +965,9 @@ impl StewardEngine {
         if let Some(summary) = params.summary {
             rec.info.summary = summary;
         }
-        if let Some(agent_id) = params.agent_id {
-            let trimmed = agent_id.trim();
-            rec.info.agent_id = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
+        if let Some((agent_id, agent_label)) = new_agent {
+            rec.info.agent_id = agent_id;
+            rec.info.agent_label = agent_label;
             rec.agent_pid = params.agent_pid;
         }
         let gid = rec.info.group_id.clone();
@@ -1877,8 +1913,13 @@ impl StewardEngine {
         if h.version != HANDOFF_VERSION {
             bail!("unsupported hand-off version {}", h.version);
         }
+        let registry = self.registry();
         let mut tasks = HashMap::new();
-        for t in h.tasks {
+        for mut t in h.tasks {
+            // A hand-off from an older daemon carries no card label: derive it from the agent id.
+            if t.info.agent_label.is_none() {
+                t.info.agent_label = Self::agent_label_for(&registry, t.info.agent_id.as_deref());
+            }
             let tid = t.info.id.clone();
             let pty = match t.pty {
                 Some(ph) => {
