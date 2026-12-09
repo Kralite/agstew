@@ -1,0 +1,13 @@
+[package]
+name = "agstew-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agstew-proto.workspace = true
+agstew-server.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+tokio.workspace = true

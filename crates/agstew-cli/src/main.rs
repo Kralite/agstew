@@ -1,0 +1,1651 @@
+use agstew_core::{
+    agents::AgentRegistry,
+    logging::{
+        install_panic_hook, log_file_path, open_daemon_stderr_file, read_log_tail, LogFileKind,
+    },
+    shims::{
+        agy_session_start_hook_json, build_shimmed_execution, dynamic_context_from_env,
+        ensure_shim_dir, ensure_zdotdir_proxy, resolve_real_binary,
+    },
+};
+use agstew_proto::{
+    CardMoveTarget, CreateGroupParams, ReplyTaskParams, ReportTaskParams, RpcRequest, RpcResponse,
+    SessionMoveTarget, SpawnTaskParams, TaskStatus, UpdateTaskParams, WaitEventsParams,
+    ENV_GROUP_ID, ENV_TASK_ID,
+};
+use agstew_server::{default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+const ROOT_AFTER_HELP: &str = "\
+Quick Start:
+  agstew                                  Launch/attach dual-zone TUI (auto-starts background daemon)
+  agstew install                          Install to ~/.local/bin/agstew & register silent agy hook
+  agstew agents                           List built-in (claude/agy/codex/opencode) & custom adapters
+  agstew start                            Start the daemon (if needed) and open the TUI
+  agstew stop                             Stop the daemon, closing all sessions
+  agstew restart                          stop + start (closes all sessions), reopen TUI
+  agstew reload                           Hot-reload the daemon onto this binary, KEEPING sessions (after updating)
+
+Steward / Worker Coordination & Diagnostics:
+  agstew spawn -t \"Auth API\" --agent agy --prompt \"Implement JWT\" --worktree feat-auth
+  agstew watch                            Stream single-line events (for Claude Code `Monitor`)
+  agstew wait --any                       Exit 0 on next event (for `agy` Background Task wakeup)
+  agstew report -s done \"Tests passed\"    Report progress/blocker from subtask to parent mailbox
+  agstew logs t2 --tail 30                Read ANSI-stripped plain-text terminal tail
+  agstew logs --crash                     Inspect crash backtraces (~/.agstew/logs/crash.log)
+  agstew logs --daemon                    Inspect background daemon log (~/.agstew/logs/daemon.log)
+
+Task IDs:
+  Group-scoped: every WorkGroup numbers tasks from t1, full id is <group>.t<n> (e.g. g2.t3).
+  Short ids (t3) are accepted everywhere and expanded with the command's group,
+  then $AGSTEW_GROUP_ID, then a unique match; ambiguous short ids are rejected.
+
+Session Environment (auto-injected into every agstew PTY):
+  AGSTEW_SOCKET, AGSTEW_GROUP_ID, AGSTEW_TASK_ID (e.g. g1.t2), AGSTEW_PARENT_ID, AGSTEW_ROLE";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "agstew",
+    version,
+    about = "agstew (Agent Steward) — Multi-WorkGroup CLI Agent Orchestrator & Native PTY Workspace",
+    after_help = ROOT_AFTER_HELP
+)]
+struct Cli {
+    /// Custom Unix Domain Socket path (defaults to $AGSTEW_SOCKET or ~/.agstew/agstew.sock)
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Launch or attach the dual-zone interactive TUI workspace (default when no subcommand is given)
+    #[command(after_help = "TUI Keys:\n  Tab/1-9:switch group | hjkl:select card | ,/.:scroll card rows | Enter/i:type into terminal (Ctrl-\\ or Ctrl-g exits)\n  [/]:session page | w:page layout | {/}:cycle pane | PgUp/PgDn/End:scrollback | ?:shortcuts | S:settings\n\nCtrl-b prefix (press Ctrl-b, then the key; also works while typing into a terminal):\n  c:new task | x:close | r:rename | p:pin/unpin | s/u:split/unsplit | </>:move column\n  H/L:move card one slot | K/J:move card one row | g/G:new/rename group | q or d:detach\n\nMouse: click a card to preview/focus it, drag cards/title bars to rearrange, drag borders to resize.")]
+    Tui {
+        /// Directory the first WorkGroup's Main starts in when no WorkGroup exists yet (defaults to current working directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
+    /// Start the background daemon (if not running), then open the TUI
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon.")]
+    Start {
+        /// Only start the daemon; don't open the TUI afterwards
+        #[arg(long)]
+        no_tui: bool,
+    },
+
+    /// Stop the background daemon, CLOSING every session (groups, panes, mailboxes)
+    #[command(after_help = "Everything managed by agstew is terminated. To upgrade without losing sessions, use `agstew reload` instead.")]
+    Stop,
+
+    /// Restart the daemon: stop it (CLOSING all sessions), start a fresh one, open the TUI
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio; restart = stop + start, so every session is closed.\nTo upgrade agstew WITHOUT losing sessions, use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.")]
+    Restart {
+        /// Only restart the daemon; don't open the TUI afterwards
+        #[arg(long)]
+        no_tui: bool,
+    },
+
+    /// Hot-reload the daemon onto this agstew binary, KEEPING all sessions, then open the TUI
+    #[command(after_help = "The running daemon re-executes itself as this (e.g. freshly installed) agstew binary in the same process: every pane process, screen, layout, mailbox and setting survives, and `agstew watch` / `wait` clients reconnect on their own. Use it after updating agstew.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.")]
+    Reload {
+        /// Only reload the daemon; don't open the TUI afterwards
+        #[arg(long)]
+        no_tui: bool,
+    },
+
+    /// Manage the background persistence daemon (internal/advanced: start, stop, restart, status)
+    #[command(hide = true)]
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+
+    /// Manage WorkGroup tabs (list, new, rename, close)
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
+
+    /// Spawn a new subtask (Worker) inside a WorkGroup
+    #[command(after_help = "Examples:\n  agstew spawn -t \"Run Tests\" -- cargo test\n  agstew spawn -t \"Refactor\" --agent claude --prompt \"Clean up RPC layer\" --worktree feat-rpc --pin")]
+    Spawn {
+        /// Human-readable title displayed on the task card
+        #[arg(long, short = 't')]
+        title: String,
+
+        /// Initial execution summary on the card
+        #[arg(long)]
+        summary: Option<String>,
+
+        /// Target WorkGroup ID (defaults to $AGSTEW_GROUP_ID, then the --parent task's group, then the first group)
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+
+        /// Parent task ID receiving reports (defaults to $AGSTEW_TASK_ID or group's steward)
+        #[arg(long)]
+        parent: Option<String>,
+
+        /// Agent adapter ID (shell | claude | agy | codex | opencode, or custom ~/.agstew/agents/<id>.json)
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Initial task prompt passed when launching an Agent adapter
+        #[arg(long)]
+        prompt: Option<String>,
+
+        /// Working directory override (defaults to the WorkGroup's directory, i.e. Main's live working directory)
+        #[arg(long)]
+        cwd: Option<String>,
+
+        /// Create or attach an isolated Git Worktree under <repo>/.agstew/worktrees/<name> on branch `agstew/<name>` (off by default)
+        #[arg(long)]
+        worktree: Option<String>,
+
+        /// Pin the spawned session to the lower session track. Default: subtasks spawned from inside
+        /// an agstew task ($AGSTEW_TASK_ID set, e.g. by an agent) stay unpinned; tasks you spawn from
+        /// an outside terminal follow the "Pin New Tasks by Default" setting (on unless changed)
+        #[arg(long, conflicts_with = "no_pin")]
+        pin: bool,
+
+        /// Don't pin the spawned session (it can be previewed by clicking its card)
+        #[arg(long)]
+        no_pin: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Explicit command and arguments to run in the native PTY (e.g. `-- cargo test`)
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+
+    /// Proactively update a task card's title, status, or current execution summary
+    Update {
+        /// Target task ID (defaults to $AGSTEW_TASK_ID)
+        #[arg(long)]
+        task: Option<String>,
+
+        /// New task title displayed on the card
+        #[arg(long)]
+        title: Option<String>,
+
+        /// New status (running | idle | blocked | done | exited)
+        #[arg(long)]
+        status: Option<String>,
+
+        /// Current execution summary text displayed on the card
+        #[arg(long)]
+        summary: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Report subtask progress, completion, or a blocking question to the parent/steward mailbox
+    #[command(after_help = "Examples:\n  agstew report -s done \"Implemented JWT middleware and unit tests\"\n  agstew report -s blocked \"Should we use SQLite or Postgres?\" && agstew wait")]
+    Report {
+        /// Sender task ID (defaults to $AGSTEW_TASK_ID)
+        #[arg(long)]
+        task: Option<String>,
+
+        /// Explicit recipient task ID (defaults to the task's parent, normally $AGSTEW_PARENT_ID; if that parent was closed or has exited, the nearest live ancestor, ultimately the group steward)
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Optional updated status (working | idle | blocked | done)
+        #[arg(long, short = 's')]
+        status: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Plain-text report message delivered to the recipient's Event Mailbox
+        message: String,
+    },
+
+    /// Stream real-time single-line plain-text mailbox events (auto-exits 0 when watched subtasks close/exit so Claude `Monitor` terminates in lockstep)
+    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.")]
+    Watch {
+        /// Filter by WorkGroup ID (defaults to $AGSTEW_GROUP_ID if set)
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+
+        /// Filter events addressed to a specific task ID (defaults to $AGSTEW_TASK_ID if set)
+        #[arg(long)]
+        task: Option<String>,
+
+        /// Only watch events from a specific subtask ID (auto-exits 0 as soon as that subtask closes or exits)
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Keep watching indefinitely even after all current subtasks close or exit
+        #[arg(long)]
+        persistent: bool,
+
+        /// Output NDJSON lines instead of formatted plain text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Block until new mailbox event(s) arrive, print plain text, and exit 0 (designed for `agy` Background Task wakeup)
+    #[command(after_help = "Examples:\n  agstew wait --any                 Wake on next unread/incoming event (use WaitMsBeforeAsync: 500 in agy)\n  agstew wait --all --timeout 300   Wait until all subtasks finish or any hits `blocked`")]
+    Wait {
+        /// Recipient task ID to wait on (defaults to $AGSTEW_TASK_ID or group steward)
+        #[arg(long)]
+        task: Option<String>,
+
+        /// WorkGroup ID fallback when --task is omitted
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+
+        /// Only wake on events from a specific subtask ID
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Wake as soon as any single event arrives (default behavior)
+        #[arg(long)]
+        any: bool,
+
+        /// Wait until all subtasks in the group have finished (or any hits `blocked`)
+        #[arg(long)]
+        all: bool,
+
+        /// Optional timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect plain-text status of tasks in a WorkGroup (or a single task)
+    Status {
+        /// Optional specific task ID to inspect
+        task_id: Option<String>,
+
+        /// Filter by WorkGroup ID (defaults to $AGSTEW_GROUP_ID if set)
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read unread plain-text messages from a task's Event Mailbox
+    Inbox {
+        /// Target task ID (defaults to $AGSTEW_TASK_ID or group steward)
+        #[arg(long)]
+        task: Option<String>,
+
+        /// WorkGroup fallback when --task is omitted
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+
+        /// Peek unread messages without marking them as read
+        #[arg(long)]
+        peek: bool,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read ANSI-stripped terminal tail lines of a task, or inspect `agstew` diagnostic logs (`--crash` / `--daemon` / `--tui`)
+    #[command(after_help = "Examples:\n  agstew logs t2 --tail 30     Read subtask t2's clean terminal output\n  agstew logs --crash          Inspect saved panic/crash stack traces (~/.agstew/logs/crash.log)\n  agstew logs --daemon -n 50   Inspect background daemon logs (~/.agstew/logs/daemon.log)\n  agstew logs --tui -n 50      Inspect TUI client logs (~/.agstew/logs/tui.log)")]
+    Logs {
+        /// Target task ID (e.g. t2); omit when using `--crash`, `--daemon`, or `--tui`
+        task_id: Option<String>,
+
+        /// Read crash backtrace log (`~/.agstew/logs/crash.log`)
+        #[arg(long)]
+        crash: bool,
+
+        /// Read background daemon runtime log (`~/.agstew/logs/daemon.log`)
+        #[arg(long)]
+        daemon: bool,
+
+        /// Read TUI client runtime log (`~/.agstew/logs/tui.log`)
+        #[arg(long)]
+        tui: bool,
+
+        /// Number of trailing plain-text lines to return
+        #[arg(long, short = 'n', default_value_t = 30)]
+        tail: usize,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Reply to a blocked subtask via its Event Mailbox (`waiting_mailbox=true`, which includes any live subtask that reported `blocked`; otherwise auto-forwards to the PTY of a live subtask)
+    #[command(after_help = "When to use `reply` vs `send`:\n  - Use `agstew reply <id> \"...\"` when the subtask is waiting on its mailbox (`waiting_mailbox=true` in `agstew status`).\n  - Use `agstew send <id> \"...\"` when assigning a follow-up task, steering, or queuing input to a live interactive subtask (`alive=true, waiting_mailbox=false`).")]
+    Reply {
+        /// Recipient subtask ID (e.g. t2)
+        task_id: String,
+
+        /// Plain-text reply / decision delivered to the subtask's mailbox
+        message: String,
+
+        /// Sender task ID (defaults to $AGSTEW_TASK_ID or group steward)
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a follow-up prompt or command directly to a live task's PTY (auto-detects the target agent's configured submit key, e.g. `cmd+enter`)
+    #[command(after_help = "Submit Key Discovery:\n  `agstew send` automatically inspects the target agent's keybinding config (`~/.claude/keybindings.json`, `~/.codex/config.toml`, `~/.config/opencode/tui.json`, `~/.gemini/antigravity-cli/keybindings.json`, or `$AGSTEW_SUBMIT_KEY_<AGENT>` / `~/.agstew/submit_keys.json`) and transmits the exact CSI-u / chord sequence (such as `cmd+enter` -> `\\x1b[13;9u`).\n\nExamples:\n  agstew send t2 \"Now add unit tests for the auth handler\"\n  agstew send t2 --submit-key cmd+enter \"Run full benchmark\"")]
+    Send {
+        /// Target task ID
+        task_id: String,
+
+        /// Command or text to write to the target PTY
+        text: String,
+
+        /// Do not send the submit key after writing text
+        #[arg(long)]
+        no_enter: bool,
+
+        /// Override the auto-detected submit key or chord (e.g. `enter`, `cmd+enter`, `ctrl+enter`, `ctrl+x ctrl+s`)
+        #[arg(long)]
+        submit_key: Option<String>,
+    },
+
+    /// Pin a task session as a column on the lower session track
+    Pin {
+        /// Target task ID to Pin
+        task_id: String,
+    },
+
+    /// Unpin a task session from the lower session track
+    Unpin {
+        /// Target task ID to Unpin
+        task_id: String,
+    },
+
+    /// Reorder upper task cards or mutate lower session columns / vertical splits
+    Layout {
+        #[command(subcommand)]
+        action: LayoutAction,
+    },
+
+    /// Terminate a subtask and optionally remove its managed Git Worktree
+    Kill {
+        /// Subtask ID to terminate (primary Steward cannot be killed individually; use `group close`)
+        task_id: String,
+
+        /// Also remove the task's managed <repo>/.agstew/worktrees/<slug> worktree and its
+        /// `agstew/<slug>` branch, discarding uncommitted work (skipped if another open task uses it)
+        #[arg(long)]
+        cleanup_worktree: bool,
+    },
+
+    /// Install `agstew` into global PATH (~/.local/bin) and register host hooks (e.g. `agy` SessionStart)
+    Install {
+        /// Target bin directory in global PATH (defaults to ~/.local/bin)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+
+        /// Custom hooks.json path for Antigravity (`agy`) (defaults to ~/.gemini/config/hooks.json)
+        #[arg(long)]
+        agy_hooks_path: Option<PathBuf>,
+
+        /// Skip configuring host hooks (such as ~/.gemini/config/hooks.json)
+        #[arg(long)]
+        skip_agy_hook: bool,
+    },
+
+    /// List registered Agent Adapters (built-in `claude`, `agy`, `codex`, `opencode` + `~/.agstew/agents/*.json`)
+    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands} to add new CLI agents without recompiling.")]
+    Agents {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print dynamic session coordination context compiled into this binary (empty when outside agstew)
+    Context {
+        /// Optional target agent adapter ID (claude | agy | codex | opencode)
+        #[arg(long)]
+        agent: Option<String>,
+    },
+
+    /// Internal lifecycle hook handlers (invoked automatically by CLI agents such as `agy`)
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HookEvent {
+    /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`)
+    SessionStart,
+}
+
+#[derive(Subcommand, Debug)]
+enum DaemonAction {
+    /// Ensure background daemon is running
+    Start,
+    /// Gracefully stop background daemon, terminate managed PTYs, and remove socket
+    Stop,
+    /// Stop any running daemon and start a clean background daemon instance
+    Restart,
+    /// Check daemon socket connection, active WorkGroup count, and task count
+    Status,
+    /// Internal foreground server loop (spawned automatically)
+    #[command(hide = true)]
+    Run {
+        /// Restore state from a live-restart hand-off file (internal)
+        #[arg(long)]
+        resume: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum GroupAction {
+    /// List all active WorkGroups and layout summary
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new WorkGroup tab and launch its primary Steward session (card title `Main`)
+    New {
+        /// WorkGroup tab display name
+        #[arg(long)]
+        name: String,
+        /// Directory Main starts in (defaults to the current directory). A WorkGroup has no fixed
+        /// path: it follows Main's live working directory (new subtasks and worktrees start there)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Primary Steward agent adapter ID (shell | claude | agy | codex | opencode | custom)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Explicit command override for the primary Steward PTY
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Rename an existing WorkGroup tab
+    Rename {
+        /// Target WorkGroup ID (e.g. g1)
+        group_id: String,
+        /// New WorkGroup display name
+        name: String,
+    },
+    /// Close a WorkGroup tab and terminate all its tasks
+    Close {
+        /// Target WorkGroup ID (e.g. g1)
+        group_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LayoutAction {
+    /// Reorder a task card. Cards form one ordered sequence that the TUI wraps into rows by width
+    #[command(after_help = "Examples:\n  agstew layout move-card -g g1 t4 --index 1   # place t4 before the card currently at position 1\n  agstew layout move-card -g g1 t2 --last      # move t2 to the end")]
+    MoveCard {
+        /// Target WorkGroup ID (e.g. g1)
+        #[arg(long, short = 'g')]
+        group: String,
+        /// Card's task ID (e.g. t2)
+        task_id: String,
+        /// 0-based position in the card order: the card is inserted before the card currently there
+        #[arg(long, default_value_t = 0, conflicts_with = "last")]
+        index: usize,
+        /// Move the card to the end of the order
+        #[arg(long)]
+        last: bool,
+    },
+    /// Reorder a session as a standalone column, move it to another page, or split it into a column
+    #[command(after_help = "Examples:\n  agstew layout move-session -g g1 t3 --col 0                # standalone column before global column 0\n  agstew layout move-session -g g1 t3 --col 1 --split-index 1  # below the first pane of column 1\n  agstew layout move-session -g g1 t3 --page 1 --col 0       # first column of page 2 (page = page count -> new page)")]
+    MoveSession {
+        /// Target WorkGroup ID (e.g. g1)
+        #[arg(long, short = 'g')]
+        group: String,
+        /// Session's task ID (e.g. t3)
+        task_id: String,
+        /// Target 0-based column index (global across pages; with --page, the index within that page)
+        #[arg(long)]
+        col: usize,
+        /// Merge vertically into `col` at 0-based vertical slot `split_index` (omit to insert a standalone column)
+        #[arg(long, conflicts_with = "page")]
+        split_index: Option<usize>,
+        /// Insert as a standalone column at position `col` of this 0-based session page
+        /// (a page number equal to the current page count creates a new page)
+        #[arg(long)]
+        page: Option<usize>,
+    },
+    /// Set relative sizes of session columns (widths) or of the split panes inside one column (heights)
+    #[command(after_help = "Examples:\n  agstew layout resize -g g1 2 1          # first column twice as wide as the second\n  agstew layout resize -g g1 --col 1 1 3  # in column 1 (0-based), lower pane 3x taller\n\nIn the TUI, drag the border between two session columns or split panes instead.")]
+    Resize {
+        /// Target WorkGroup ID (e.g. g1)
+        #[arg(long, short = 'g')]
+        group: String,
+        /// 0-based column whose split panes to resize (omit to resize the columns themselves)
+        #[arg(long)]
+        col: Option<usize>,
+        /// One relative weight per column (or per pane with --col), each 1..=10000; for columns, an
+        /// optional extra trailing weight sets the temporary preview column's width
+        #[arg(required = true, num_args = 1..)]
+        weights: Vec<u16>,
+    },
+}
+
+fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("shim") {
+        return exec_agent_shim(&raw_args[2..]);
+    }
+    if raw_args.get(1).map(String::as_str) == Some("hook")
+        && raw_args.get(2).map(String::as_str) == Some("session-start")
+    {
+        return run_session_start_hook();
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?
+        .block_on(async_main())
+}
+
+fn run_session_start_hook() -> Result<()> {
+    let registry = AgentRegistry::default();
+    println!("{}", agy_session_start_hook_json(&registry));
+    Ok(())
+}
+
+fn exec_agent_shim(args: &[String]) -> Result<()> {
+    let Some(agent) = args.first().map(String::as_str) else {
+        bail!("usage: agstew shim <agent> [args...]");
+    };
+    let tail_args = &args[1..];
+    let self_exe = std::env::current_exe().ok();
+    let real_bin = resolve_real_binary(agent, self_exe.as_deref())?;
+
+    let runtime_dir = std::env::var(agstew_proto::ENV_SOCKET)
+        .ok()
+        .and_then(|s| Path::new(&s).parent().map(Path::to_path_buf));
+    let registry = match runtime_dir {
+        Some(ref dir) => AgentRegistry::with_runtime_dir(dir),
+        None => AgentRegistry::default(),
+    };
+    let plan = build_shimmed_execution(&registry, agent, tail_args)?;
+
+    // Register the active CLI Agent ID on this task in the Daemon so `agstew send` knows which
+    // agent keybinding config (e.g. Claude's `cmd+enter`) to use even when launched inside a shell!
+    #[cfg(unix)]
+    if let (Ok(sock), Ok(tid)) = (
+        std::env::var(agstew_proto::ENV_SOCKET),
+        std::env::var(ENV_TASK_ID),
+    ) {
+        if !sock.trim().is_empty() && !tid.trim().is_empty() {
+            if let Some(adapter) = registry.find_by_binary(agent) {
+                if !agstew_core::agents::is_passthrough_invocation(adapter.as_ref(), tail_args) {
+                    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(120)));
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(120)));
+                        let req = RpcRequest::UpdateTask(UpdateTaskParams {
+                            task_id: tid,
+                            title: None,
+                            status: None,
+                            summary: None,
+                            agent_id: Some(adapter.id().to_string()),
+                            // `exec` below keeps this PID, so it is the agent's own PID: the
+                            // registration expires automatically when the agent exits.
+                            agent_pid: Some(std::process::id()),
+                        });
+                        if let Ok(mut payload) = serde_json::to_vec(&req) {
+                            payload.push(b'\n');
+                            let _ = stream.write_all(&payload);
+                            let _ = stream.flush();
+                            let mut ack_buf = [0u8; 256];
+                            let _ = std::io::Read::read(&mut stream, &mut ack_buf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cmd = std::process::Command::new(&real_bin);
+    cmd.args(&plan.args);
+    for (k, v) in plan.extra_envs {
+        cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        bail!("failed to exec {:?}: {}", real_bin, err);
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+async fn async_main() -> Result<()> {
+    let cli = Cli::parse();
+    let socket_path = cli.socket.unwrap_or_else(default_socket_path);
+    install_panic_hook("cli", socket_path.clone(), None);
+
+    match cli.command {
+        None => {
+            ensure_daemon(&socket_path).await?;
+            let cwd = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .to_string_lossy()
+                .to_string();
+            agstew_tui::run_tui(&socket_path, cwd).await?;
+        }
+        Some(Commands::Tui { dir }) => {
+            ensure_daemon(&socket_path).await?;
+            let cwd = dir
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+                .to_string_lossy()
+                .to_string();
+            agstew_tui::run_tui(&socket_path, cwd).await?;
+        }
+        Some(Commands::Stop) => {
+            stop_daemon(&socket_path).await;
+        }
+        Some(Commands::Restart { no_tui }) => {
+            stop_daemon(&socket_path).await;
+            ensure_daemon(&socket_path).await?;
+            use std::io::IsTerminal;
+            if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                println!(
+                    "agstew daemon restarted at {} (all sessions closed)",
+                    socket_path.display()
+                );
+            } else {
+                let cwd = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .to_string_lossy()
+                    .to_string();
+                agstew_tui::run_tui(&socket_path, cwd).await?;
+            }
+        }
+        Some(Commands::Reload { no_tui }) => {
+            let kept = live_restart_daemon(&socket_path).await?;
+            use std::io::IsTerminal;
+            if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                if kept {
+                    println!(
+                        "agstew daemon reloaded at {} (sessions kept)",
+                        socket_path.display()
+                    );
+                } else {
+                    println!("agstew daemon started at {}", socket_path.display());
+                }
+            } else {
+                let cwd = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .to_string_lossy()
+                    .to_string();
+                agstew_tui::run_tui(&socket_path, cwd).await?;
+            }
+        }
+        Some(Commands::Start { no_tui }) => {
+            ensure_daemon(&socket_path).await?;
+            use std::io::IsTerminal;
+            if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                println!("agstew daemon running at {}", socket_path.display());
+            } else {
+                let cwd = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .to_string_lossy()
+                    .to_string();
+                agstew_tui::run_tui(&socket_path, cwd).await?;
+            }
+        }
+        Some(Commands::Daemon { action }) => match action {
+            DaemonAction::Run { resume } => {
+                run_uds_daemon_with_resume(socket_path, resume).await?;
+            }
+            DaemonAction::Start => {
+                ensure_daemon(&socket_path).await?;
+                println!("agstew daemon running at {}", socket_path.display());
+            }
+            DaemonAction::Stop => {
+                stop_daemon(&socket_path).await;
+            }
+            DaemonAction::Restart => {
+                stop_daemon(&socket_path).await;
+                ensure_daemon(&socket_path).await?;
+                println!("agstew daemon restarted at {}", socket_path.display());
+            }
+            DaemonAction::Status => {
+                if let Ok(mut client) = UdsClient::connect(&socket_path).await {
+                    let _ = client.request(&RpcRequest::Ping).await?;
+                    let resp = client
+                        .request(&RpcRequest::GetState { group_id: None })
+                        .await?;
+                    if let RpcResponse::State { groups } = resp {
+                        let tasks: usize = groups.iter().map(|g| g.tasks.len()).sum();
+                        println!(
+                            "running socket={} groups={} tasks={}",
+                            socket_path.display(),
+                            groups.len(),
+                            tasks
+                        );
+                    }
+                } else {
+                    println!("stopped socket={}", socket_path.display());
+                }
+            }
+        },
+        Some(Commands::Group { action }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            match action {
+                GroupAction::List { json } => {
+                    if let RpcResponse::State { groups } = client
+                        .request(&RpcRequest::GetState { group_id: None })
+                        .await?
+                    {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&groups)?);
+                        } else {
+                            for g in groups {
+                                println!(
+                                    "{}\tname=\"{}\"\ttasks={}\tsession_cols={}\tdir={}",
+                                    g.id,
+                                    g.name,
+                                    g.tasks.len(),
+                                    g.session_columns.len(),
+                                    g.root_dir
+                                );
+                            }
+                        }
+                    }
+                }
+                GroupAction::New {
+                    name,
+                    dir,
+                    agent,
+                    json,
+                    command,
+                } => {
+                    let root_dir = dir
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .to_string_lossy()
+                        .to_string();
+                    let runtime_dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
+                    let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+                    if let Some(ref raw) = agent {
+                        registry.validate_agent_choice(raw)?;
+                    }
+                    let cmd_opt = if command.is_empty() {
+                        None
+                    } else {
+                        Some(command)
+                    };
+                    if let RpcResponse::GroupCreated { group } = client
+                        .request(&RpcRequest::CreateGroup(CreateGroupParams {
+                            name,
+                            root_dir,
+                            steward_title: None,
+                            steward_agent: agent,
+                            steward_command: cmd_opt,
+                            rows: Some(24),
+                            cols: Some(80),
+                        }))
+                        .await?
+                    {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&group)?);
+                        } else {
+                            println!(
+                                "created group={} name=\"{}\" steward={} dir={}",
+                                group.id, group.name, group.steward_id, group.root_dir
+                            );
+                        }
+                    }
+                }
+                GroupAction::Rename { group_id, name } => {
+                    client
+                        .request(&RpcRequest::RenameGroup { group_id, name })
+                        .await?;
+                    println!("ok");
+                }
+                GroupAction::Close { group_id } => {
+                    client
+                        .request(&RpcRequest::CloseGroup { group_id })
+                        .await?;
+                    println!("ok");
+                }
+            }
+        }
+        Some(Commands::Spawn {
+            title,
+            summary,
+            group,
+            parent,
+            agent,
+            prompt,
+            cwd,
+            worktree,
+            pin,
+            no_pin,
+            json,
+            command,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let pin = if pin || no_pin {
+                pin
+            } else if env_non_empty(ENV_TASK_ID).is_some() {
+                // Spawned by a task (agent or a shell inside a pane): a background subtask.
+                false
+            } else {
+                matches!(
+                    client.request(&RpcRequest::GetSettings).await,
+                    Ok(RpcResponse::Settings { settings }) if settings.pin_new_tasks
+                )
+            };
+            let group_id = group.or_else(|| env_non_empty(ENV_GROUP_ID));
+            let parent_id = parent.or_else(|| env_non_empty(ENV_TASK_ID));
+            let runtime_dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
+            let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+            if let Some(ref raw) = agent {
+                registry.validate_agent_choice(raw)?;
+            }
+
+            if let RpcResponse::TaskSpawned { task } = client
+                .request(&RpcRequest::SpawnTask(SpawnTaskParams {
+                    group_id,
+                    parent_id,
+                    title,
+                    summary,
+                    agent,
+                    prompt,
+                    command,
+                    cwd,
+                    worktree,
+                    pin,
+                    placement: None,
+                    rows: Some(24),
+                    cols: Some(80),
+                }))
+                .await?
+            {
+                if json {
+                    println!("{}", serde_json::to_string(&task)?);
+                } else {
+                    let wt = task.worktree_name.as_deref().unwrap_or("-");
+                    println!(
+                        "spawned task={} group={} title=\"{}\" worktree={} cwd={}",
+                        task.id, task.group_id, task.title, wt, task.cwd
+                    );
+                }
+            }
+        }
+        Some(Commands::Update {
+            task,
+            title,
+            status,
+            summary,
+            json,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let task_id = task
+                .or_else(|| env_non_empty(ENV_TASK_ID))
+                .ok_or_else(|| anyhow!("--task is required when $AGSTEW_TASK_ID is not set"))?;
+            let parsed_status = match status {
+                Some(ref s) => Some(
+                    TaskStatus::parse_loose(s)
+                        .ok_or_else(|| anyhow!("invalid status '{s}' (expected running|idle|blocked|done|exited)"))?,
+                ),
+                None => None,
+            };
+            if let RpcResponse::TaskUpdated { task } = client
+                .request(&RpcRequest::UpdateTask(UpdateTaskParams {
+                    task_id,
+                    title,
+                    status: parsed_status,
+                    summary,
+                    agent_id: None,
+                    agent_pid: None,
+                }))
+                .await?
+            {
+                if json {
+                    println!("{}", serde_json::to_string(&task)?);
+                } else {
+                    println!(
+                        "updated task={} status={} title=\"{}\" summary=\"{}\"",
+                        task.id,
+                        task.status.as_str(),
+                        task.title,
+                        task.summary
+                    );
+                }
+            }
+        }
+        Some(Commands::Report {
+            task,
+            to,
+            status,
+            json,
+            message,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let from_task_id = task
+                .or_else(|| env_non_empty(ENV_TASK_ID))
+                .ok_or_else(|| anyhow!("--task is required when $AGSTEW_TASK_ID is not set"))?;
+            // No explicit `--to`: the daemon routes to the task's current parent (it is the source
+            // of truth; a closed or exited parent falls back to the nearest live ancestor / steward).
+            let to_task_id = to;
+            let parsed_status = match status {
+                Some(ref s) => Some(
+                    TaskStatus::parse_loose(s)
+                        .ok_or_else(|| anyhow!("invalid status '{s}'"))?,
+                ),
+                None => None,
+            };
+            if let RpcResponse::MessageDelivered { message } = client
+                .request(&RpcRequest::ReportTask(ReportTaskParams {
+                    from_task_id,
+                    to_task_id,
+                    status: parsed_status,
+                    message,
+                }))
+                .await?
+            {
+                if json {
+                    println!("{}", serde_json::to_string(&message)?);
+                } else {
+                    println!("{}", message.format_plain_line());
+                }
+            }
+        }
+        Some(Commands::Watch {
+            group,
+            task,
+            from,
+            persistent,
+            json,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let group_id = group.or_else(|| env_non_empty(ENV_GROUP_ID));
+            let target_task_id = task.or_else(|| env_non_empty(ENV_TASK_ID));
+
+            client
+                .start_watch_with_options(
+                    group_id.clone(),
+                    target_task_id.clone(),
+                    from.clone(),
+                    persistent,
+                )
+                .await?;
+            let mut stdout = std::io::stdout();
+            loop {
+                match client.next_watch_event().await {
+                    Ok(Some(msg)) => {
+                        if json {
+                            writeln!(stdout, "{}", serde_json::to_string(&msg)?)?;
+                        } else {
+                            writeln!(stdout, "{}", msg.format_plain_line())?;
+                        }
+                        stdout.flush()?;
+                    }
+                    Ok(None) => break,
+                    // Daemon live restart: reconnect and keep streaming.
+                    Err(err) if err.to_string() == WATCH_INTERRUPTED => {
+                        client = reconnect_daemon(&socket_path).await?;
+                        client
+                            .start_watch_with_options(
+                                group_id.clone(),
+                                target_task_id.clone(),
+                                from.clone(),
+                                persistent,
+                            )
+                            .await?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Some(Commands::Wait {
+            task,
+            group,
+            from,
+            any: _,
+            all,
+            timeout,
+            json,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let target_task_id = task.or_else(|| env_non_empty(ENV_TASK_ID));
+            let group_id = group.or_else(|| env_non_empty(ENV_GROUP_ID));
+
+            let req = RpcRequest::WaitEvents(WaitEventsParams {
+                target_task_id,
+                group_id,
+                filter_from_task_id: from,
+                wait_all_children: all,
+                timeout_ms: timeout.map(|s| s * 1000),
+            });
+            // A dropped connection (daemon live restart) is retried; daemon errors are not.
+            let resp = loop {
+                match client.request_raw(&req).await {
+                    Ok(RpcResponse::Error { message }) => bail!(message),
+                    Ok(resp) => break resp,
+                    Err(_) => client = reconnect_daemon(&socket_path).await?,
+                }
+            };
+            if let RpcResponse::Inbox { messages } = resp {
+                if json {
+                    println!("{}", serde_json::to_string(&messages)?);
+                } else if messages.is_empty() {
+                    println!("(timeout: 0 new events)");
+                } else {
+                    for m in messages {
+                        println!("{}", m.format_plain_line());
+                    }
+                }
+            }
+        }
+        Some(Commands::Status {
+            task_id,
+            group,
+            json,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let group_filter = group.or_else(|| env_non_empty(ENV_GROUP_ID));
+            if let RpcResponse::State { groups } = client
+                .request(&RpcRequest::GetState {
+                    group_id: group_filter,
+                })
+                .await?
+            {
+                if let Some(ref tid) = task_id {
+                    let found = groups
+                        .iter()
+                        .flat_map(|g| g.tasks.iter())
+                        .find(|t| &t.id == tid)
+                        .ok_or_else(|| anyhow!("task not found: {tid}"))?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(found)?);
+                    } else {
+                        println!(
+                            "{}\trole={}\tagent={}\tstatus={}\talive={}\twaiting_mailbox={}\tpinned={}\tunread={}\tworktree={}\ttitle=\"{}\"\tsummary=\"{}\"",
+                            found.id,
+                            found.role.as_str(),
+                            found.agent_id.as_deref().unwrap_or("shell"),
+                            found.status.as_str(),
+                            found.alive,
+                            found.waiting_on_mailbox,
+                            found.pinned,
+                            found.unread_count,
+                            found.worktree_name.as_deref().unwrap_or("-"),
+                            found.title,
+                            found.summary
+                        );
+                    }
+                } else if json {
+                    println!("{}", serde_json::to_string_pretty(&groups)?);
+                } else {
+                    for g in groups {
+                        println!(
+                            "group={} name=\"{}\" session_cols={} preview={} dir={}",
+                            g.id,
+                            g.name,
+                            g.session_columns.len(),
+                            g.preview_task_id.as_deref().unwrap_or("-"),
+                            g.root_dir
+                        );
+                        for t in g.tasks {
+                            println!(
+                                "  {}\t[{}]\tagent={}\tstatus={}\talive={}\twaiting_mailbox={}\tpinned={}\tunread={}\twt={}\ttitle=\"{}\"\tsummary=\"{}\"",
+                                t.id,
+                                t.role.as_str(),
+                                t.agent_id.as_deref().unwrap_or("shell"),
+                                t.status.as_str(),
+                                t.alive,
+                                t.waiting_on_mailbox,
+                                t.pinned,
+                                t.unread_count,
+                                t.worktree_name.as_deref().unwrap_or("-"),
+                                t.title,
+                                t.summary
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some(Commands::Inbox {
+            task,
+            group,
+            peek,
+            json,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let resolved_task = match task.or_else(|| env_non_empty(ENV_TASK_ID)) {
+                Some(t) => t,
+                None => {
+                    let g_filter = group.or_else(|| env_non_empty(ENV_GROUP_ID));
+                    if let RpcResponse::State { groups } = client
+                        .request(&RpcRequest::GetState { group_id: g_filter })
+                        .await?
+                    {
+                        groups
+                            .first()
+                            .map(|g| g.steward_id.clone())
+                            .ok_or_else(|| anyhow!("no workgroup available"))?
+                    } else {
+                        bail!("failed to query workgroup state");
+                    }
+                }
+            };
+            if let RpcResponse::Inbox { messages } = client
+                .request(&RpcRequest::GetInbox {
+                    task_id: resolved_task,
+                    mark_read: !peek,
+                })
+                .await?
+            {
+                if json {
+                    println!("{}", serde_json::to_string(&messages)?);
+                } else if messages.is_empty() {
+                    println!("(inbox empty)");
+                } else {
+                    for m in messages {
+                        println!("{}", m.format_plain_line());
+                    }
+                }
+            }
+        }
+        Some(Commands::Logs {
+            task_id,
+            crash,
+            daemon,
+            tui,
+            tail,
+            json,
+        }) => {
+            if crash || daemon || tui {
+                let kind = if crash {
+                    LogFileKind::Crash
+                } else if daemon {
+                    LogFileKind::Daemon
+                } else {
+                    LogFileKind::Tui
+                };
+                let path = log_file_path(&socket_path, kind);
+                let lines = read_log_tail(&socket_path, kind, tail);
+                if json {
+                    println!("{}", serde_json::to_string(&lines)?);
+                } else if lines.is_empty() {
+                    println!("(no entries in {})", path.display());
+                } else {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                return Ok(());
+            }
+
+            let tid = task_id.ok_or_else(|| {
+                anyhow!("task_id is required unless --crash, --daemon, or --tui is specified")
+            })?;
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            if let RpcResponse::Logs { lines, .. } = client
+                .request(&RpcRequest::GetLogs { task_id: tid, tail })
+                .await?
+            {
+                if json {
+                    println!("{}", serde_json::to_string(&lines)?);
+                } else {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+        Some(Commands::Reply {
+            task_id,
+            message,
+            from,
+            json,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            let from_task_id = from.or_else(|| env_non_empty(ENV_TASK_ID));
+            if let RpcResponse::MessageDelivered { message } = client
+                .request(&RpcRequest::ReplyTask(ReplyTaskParams {
+                    from_task_id,
+                    to_task_id: task_id,
+                    message,
+                }))
+                .await?
+            {
+                if json {
+                    println!("{}", serde_json::to_string(&message)?);
+                } else {
+                    println!("{}", message.format_plain_line());
+                }
+            }
+        }
+        Some(Commands::Send {
+            task_id,
+            text,
+            no_enter,
+            submit_key,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            client
+                .request(&RpcRequest::SendInput {
+                    task_id,
+                    text,
+                    press_enter: !no_enter,
+                    submit_key_override: submit_key,
+                })
+                .await?;
+            println!("ok");
+        }
+        Some(Commands::Pin { task_id }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            client
+                .request(&RpcRequest::SetPin {
+                    task_id,
+                    pinned: true,
+                })
+                .await?;
+            println!("ok");
+        }
+        Some(Commands::Unpin { task_id }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            client
+                .request(&RpcRequest::SetPin {
+                    task_id,
+                    pinned: false,
+                })
+                .await?;
+            println!("ok");
+        }
+        Some(Commands::Layout { action }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            match action {
+                LayoutAction::MoveCard {
+                    group,
+                    task_id,
+                    index,
+                    last,
+                } => {
+                    let target = if last {
+                        CardMoveTarget::ToNewBottomRow
+                    } else {
+                        CardMoveTarget::ToRow { row: 0, index }
+                    };
+                    if let RpcResponse::GroupCreated { group } = client
+                        .request(&RpcRequest::MoveCard {
+                            group_id: group,
+                            task_id,
+                            target,
+                        })
+                        .await?
+                    {
+                        let order: Vec<&str> = group
+                            .card_grid
+                            .rows
+                            .iter()
+                            .flatten()
+                            .map(String::as_str)
+                            .collect();
+                        println!("ok order={}", order.join(","));
+                    }
+                }
+                LayoutAction::MoveSession {
+                    group,
+                    task_id,
+                    col,
+                    split_index,
+                    page,
+                } => {
+                    let target = match (split_index, page) {
+                        (Some(pane_index), _) => SessionMoveTarget::SplitInColumn {
+                            col_index: col,
+                            pane_index,
+                        },
+                        (None, Some(page)) => SessionMoveTarget::InsertColumnInPage { page, index: col },
+                        (None, None) => SessionMoveTarget::InsertColumn { col_index: col },
+                    };
+                    if let RpcResponse::GroupCreated { group } = client
+                        .request(&RpcRequest::MoveSession {
+                            group_id: group,
+                            task_id,
+                            target,
+                        })
+                        .await?
+                    {
+                        let pages = group
+                            .session_columns
+                            .iter()
+                            .map(|c| c.page as usize + 1)
+                            .max()
+                            .unwrap_or(0);
+                        println!(
+                            "ok session_columns={} pages={pages}",
+                            group.session_columns.len()
+                        );
+                    }
+                }
+                LayoutAction::Resize {
+                    group,
+                    col,
+                    weights,
+                } => {
+                    if let RpcResponse::GroupCreated { group } = client
+                        .request(&RpcRequest::SetSessionWeights {
+                            group_id: group,
+                            col_index: col,
+                            weights,
+                        })
+                        .await?
+                    {
+                        let cols: Vec<String> = group
+                            .session_columns
+                            .iter()
+                            .map(|c| {
+                                let panes: Vec<String> =
+                                    c.panes.iter().map(|p| p.weight.to_string()).collect();
+                                format!("{}[{}]", c.weight, panes.join(","))
+                            })
+                            .collect();
+                        println!("ok weights={}", cols.join(" "));
+                    }
+                }
+            }
+        }
+        Some(Commands::Kill {
+            task_id,
+            cleanup_worktree,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            client
+                .request(&RpcRequest::KillTask {
+                    task_id,
+                    cleanup_worktree,
+                })
+                .await?;
+            println!("ok");
+        }
+        Some(Commands::Install {
+            bin_dir,
+            agy_hooks_path,
+            skip_agy_hook,
+        }) => {
+            run_install(&socket_path, bin_dir, agy_hooks_path, skip_agy_hook)?;
+        }
+        Some(Commands::Agents { json }) => {
+            let runtime_dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
+            let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+            let self_exe = std::env::current_exe().ok();
+            let infos: Vec<_> = registry.adapters().iter().map(|a| a.to_info()).collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&infos)?);
+            } else {
+                for info in infos {
+                    let detected = resolve_real_binary(&info.binary, self_exe.as_deref())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "not-found".to_string());
+                    let source = if info.builtin { "builtin" } else { "custom" };
+                    println!(
+                        "{}\t[{}]\tbin={} ({})\tsubmit_key=\"{}\"\twakeup=\"{}\"\tinjection=\"{}\"",
+                        info.id,
+                        source,
+                        info.binary,
+                        detected,
+                        info.submit_key,
+                        info.wakeup_strategy,
+                        info.injection_strategy
+                    );
+                }
+            }
+        }
+        Some(Commands::Context { agent }) => {
+            let runtime_dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
+            let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+            if let Some(ctx) = dynamic_context_from_env(&registry, agent.as_deref()) {
+                println!("{ctx}");
+            }
+        }
+        Some(Commands::Hook { event }) => match event {
+            HookEvent::SessionStart => {
+                run_session_start_hook()?;
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn run_install(
+    socket_path: &Path,
+    bin_dir_override: Option<PathBuf>,
+    agy_hooks_override: Option<PathBuf>,
+    skip_agy_hook: bool,
+) -> Result<()> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .context("$HOME is not set")?;
+    let is_default_bin_dir = bin_dir_override.is_none();
+    let target_dir = bin_dir_override.unwrap_or_else(|| home.join(".local").join("bin"));
+    std::fs::create_dir_all(&target_dir)
+        .with_context(|| format!("failed to create {:?}", target_dir))?;
+
+    let current_exe = std::env::current_exe().context("failed to determine current agstew path")?;
+    let target_bin = target_dir.join("agstew");
+
+    let same_file = current_exe.canonicalize().ok() == target_bin.canonicalize().ok();
+    if !same_file {
+        // Atomic temp-file + rename prevents Apple Silicon Mach-O vnode code-signature SIGKILL
+        let tmp_bin = target_dir.join(".agstew.install.tmp");
+        std::fs::copy(&current_exe, &tmp_bin)
+            .with_context(|| format!("failed to copy {:?} to {:?}", current_exe, tmp_bin))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tmp_bin)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp_bin, perms)?;
+        }
+        std::fs::rename(&tmp_bin, &target_bin)
+            .with_context(|| format!("failed to move binary into {:?}", target_bin))?;
+    }
+    println!("installed binary: {}", target_bin.display());
+
+    // Ensure default ~/.local/bin is in global shell PATH if not already present
+    let in_current_path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d == target_dir))
+        .unwrap_or(false);
+    if is_default_bin_dir && !in_current_path {
+        let zshrc = home.join(".zshrc");
+        let export_line = format!("export PATH=\"{}:$PATH\"", target_dir.display());
+        let already_in_rc = std::fs::read_to_string(&zshrc)
+            .map(|s| s.contains(&target_dir.to_string_lossy().to_string()))
+            .unwrap_or(false);
+        if !already_in_rc {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&zshrc)
+                .with_context(|| format!("failed to update {:?}", zshrc))?;
+            writeln!(f, "\n# Added by agstew install\n{export_line}")?;
+            println!("added {} to {}", target_dir.display(), zshrc.display());
+        }
+    }
+
+    let fallback_rt = home.join(".agstew");
+    let runtime_dir = socket_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(fallback_rt);
+    let registry = AgentRegistry::with_runtime_dir(&runtime_dir);
+
+    let shims = ensure_shim_dir(&runtime_dir, &target_bin, &registry)?;
+    let _ = ensure_zdotdir_proxy(&runtime_dir)?;
+    println!("prepared in-pane shims ({} agents): {}", registry.adapters().len(), shims.display());
+
+    if !skip_agy_hook {
+        for adapter in registry.adapters() {
+            let override_p = if adapter.id() == "agy" {
+                agy_hooks_override.as_deref()
+            } else {
+                None
+            };
+            if let Some(installed_hook_path) =
+                adapter.install_host_hooks(&target_bin, &home, override_p)?
+            {
+                println!(
+                    "registered {} host hook: {}",
+                    adapter.id(),
+                    installed_hook_path
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Reconnect after the daemon dropped the connection (live restart), waiting up to ~20s.
+async fn reconnect_daemon(socket_path: &Path) -> Result<UdsClient> {
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(mut client) = UdsClient::connect(socket_path).await {
+            if client.request(&RpcRequest::Ping).await.is_ok() {
+                return Ok(client);
+            }
+        }
+    }
+    bail!("agstew daemon did not come back at {}", socket_path.display())
+}
+
+/// Live-restart the running daemon onto this binary (sessions kept). Returns `false` when no
+/// daemon was running and a fresh one was started instead.
+async fn live_restart_daemon(socket_path: &Path) -> Result<bool> {
+    let Ok(mut client) = UdsClient::connect(socket_path).await else {
+        ensure_daemon(socket_path).await?;
+        return Ok(false);
+    };
+    if client.request(&RpcRequest::Ping).await.is_err() {
+        ensure_daemon(socket_path).await?;
+        return Ok(false);
+    }
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    match client.request_raw(&RpcRequest::LiveRestart { exe }).await {
+        Ok(RpcResponse::Ok) => {}
+        Ok(RpcResponse::Error { message }) => bail!(
+            "the running daemon can't live-restart ({message}); it predates this feature. \
+             Run `agstew restart` once (this closes all sessions); `agstew reload` works from then on."
+        ),
+        Ok(other) => bail!("unexpected daemon reply to live restart: {other:?}"),
+        Err(err) => return Err(err.context("live restart request failed")),
+    }
+    drop(client);
+    // The same process re-execs; wait for the new binary to serve the socket again.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    reconnect_daemon(socket_path).await?;
+    Ok(true)
+}
+
+async fn stop_daemon(socket_path: &Path) {
+    if let Ok(mut client) = UdsClient::connect(socket_path).await {
+        let _ = client.request(&RpcRequest::Shutdown).await;
+        for _ in 0..30 {
+            if UdsClient::connect(socket_path).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = std::fs::remove_file(socket_path);
+        println!("agstew daemon stopped.");
+    } else {
+        let _ = std::fs::remove_file(socket_path);
+        println!("agstew daemon is not running.");
+    }
+}
+
+async fn ensure_daemon(socket_path: &Path) -> Result<()> {
+    if let Ok(mut client) = UdsClient::connect(socket_path).await {
+        if client.request(&RpcRequest::Ping).await.is_ok() {
+            return Ok(());
+        }
+    }
+
+    let stderr_target = open_daemon_stderr_file(socket_path)
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let exe = std::env::current_exe().context("failed to locate current agstew executable")?;
+    std::process::Command::new(exe)
+        .arg("--socket")
+        .arg(socket_path)
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_target)
+        .spawn()
+        .context("failed to spawn background agstew daemon")?;
+
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(mut client) = UdsClient::connect(socket_path).await {
+            if client.request(&RpcRequest::Ping).await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
+    bail!(
+        "timed out waiting for agstew daemon to start at {}",
+        socket_path.display()
+    )
+}

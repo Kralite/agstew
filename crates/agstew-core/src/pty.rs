@@ -1,0 +1,642 @@
+use crate::log_ring::PlainTextLogRing;
+use agstew_proto::{
+    ScreenRun, ScreenSnapshot, TaskId, TermColor, CELL_BOLD, CELL_DIM, CELL_INVERSE, CELL_ITALIC,
+    CELL_UNDERLINE,
+};
+use anyhow::{Context, Result};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_SCROLLBACK_LINES: usize = 5000;
+const BOOT_QUIET_GRACE_MS: u64 = 450;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct PtyState {
+    parser: vt100::Parser,
+    log_ring: PlainTextLogRing,
+    rows: u16,
+    cols: u16,
+}
+
+/// Everything needed to re-attach a live PTY in a re-exec'd daemon (`agstew restart`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtyHandoff {
+    /// PTY master file descriptor, kept open (CLOEXEC cleared) across `exec`.
+    pub master_fd: RawFd,
+    pub child_pid: Option<u32>,
+    pub rows: u16,
+    pub cols: u16,
+    /// `vt100` screen state (`state_formatted`) replayed into the new parser.
+    pub screen: Vec<u8>,
+    pub log_lines: Vec<String>,
+    pub spawned_at_ms: u64,
+    pub last_activity_ms: u64,
+    pub has_user_interaction: u64,
+}
+
+/// `dup` with `FD_CLOEXEC` so PTY masters never leak into later-spawned children.
+fn dup_cloexec(fd: RawFd) -> Result<OwnedFd> {
+    // SAFETY: F_DUPFD_CLOEXEC returns a fresh descriptor we exclusively own (or -1).
+    let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new < 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to dup PTY master");
+    }
+    // SAFETY: `new` is a valid, owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+fn set_cloexec(fd: RawFd, on: bool) {
+    // SAFETY: plain flag update on a descriptor we own.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let flags = if on {
+                flags | libc::FD_CLOEXEC
+            } else {
+                flags & !libc::FD_CLOEXEC
+            };
+            libc::fcntl(fd, libc::F_SETFD, flags);
+        }
+    }
+}
+
+/// Block until `pid` exits and return its exit code (`128 + signal` when killed by a signal).
+fn wait_pid(pid: u32) -> i32 {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: waiting on our own child; `status` is a valid out-pointer.
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if rc == pid as libc::pid_t {
+            break;
+        }
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        -1
+    }
+}
+
+pub struct PtySession {
+    task_id: TaskId,
+    state: Arc<Mutex<PtyState>>,
+    /// PTY master; owned here (not by `portable-pty`) so it can be handed to a re-exec'd daemon.
+    master_fd: OwnedFd,
+    writer: Mutex<Box<dyn Write + Send>>,
+    spawned_at_ms: u64,
+    last_activity_ms: Arc<AtomicU64>,
+    has_user_interaction: Arc<AtomicU64>,
+    /// PID of the process spawned in the PTY (the shell / agent), for live cwd lookups.
+    child_pid: Option<u32>,
+    /// Serializes whole `text + submit-key` deliveries so concurrent `agstew send` / `reply`
+    /// callers targeting the same PTY can never interleave their keystrokes.
+    submit_lock: Mutex<()>,
+}
+
+/// Current working directory of a live process (macOS `proc_pidinfo`, Linux `/proc/<pid>/cwd`).
+pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        // SAFETY: `info` is a properly sized, zeroed out-buffer for PROC_PIDVNODEPATHINFO.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                size,
+            )
+        };
+        if n != size {
+            return None;
+        }
+        let raw: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .iter()
+            .flatten()
+            .map(|&c| c as u8)
+            .take_while(|&b| b != 0)
+            .collect();
+        let path = String::from_utf8(raw).ok()?;
+        (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+impl PtySession {
+    /// Live working directory of the process running in this PTY (follows `cd`).
+    pub fn current_dir(&self) -> Option<std::path::PathBuf> {
+        self.child_pid.and_then(process_cwd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn<F>(
+        task_id: TaskId,
+        command: &[String],
+        cwd: &Path,
+        envs: &[(String, String)],
+        rows: u16,
+        cols: u16,
+        log_capacity: usize,
+        is_steward_shell: bool,
+        on_exit: F,
+    ) -> Result<Arc<Self>>
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
+        let rows = rows.max(4);
+        let cols = cols.max(12);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("failed to open native PTY")?;
+
+        let prog = command.first().map(String::as_str).unwrap_or("/bin/sh");
+        let mut cmd = CommandBuilder::new(prog);
+        if command.len() > 1 {
+            cmd.args(&command[1..]);
+        }
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("failed to spawn command {:?}", command))?;
+        drop(pair.slave);
+
+        let child_pid = child.process_id();
+        // We reap the child ourselves (`waitpid`), so `portable-pty`'s handle is not needed.
+        drop(child);
+        let raw = pair
+            .master
+            .as_raw_fd()
+            .context("PTY master has no file descriptor")?;
+        let master_fd = dup_cloexec(raw)?;
+        drop(pair.master);
+
+        let parser = vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES);
+        let boot_ms = now_ms();
+        // Workers start active immediately; interactive Steward shell starts idle during initial prompt draw
+        let initial_activity = if is_steward_shell { 0 } else { boot_ms };
+        Self::start(
+            task_id,
+            master_fd,
+            child_pid,
+            (rows, cols),
+            parser,
+            PlainTextLogRing::new(log_capacity),
+            boot_ms,
+            initial_activity,
+            u64::from(!is_steward_shell),
+            on_exit,
+        )
+    }
+
+    /// Re-attach a PTY handed over by the previous daemon process (live `agstew restart`).
+    pub fn resume<F>(
+        task_id: TaskId,
+        h: PtyHandoff,
+        log_capacity: usize,
+        on_exit: F,
+    ) -> Result<Arc<Self>>
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
+        // SAFETY: the descriptor was inherited across exec and is owned by nobody else here.
+        let master_fd = unsafe { OwnedFd::from_raw_fd(h.master_fd) };
+        set_cloexec(master_fd.as_raw_fd(), true);
+        let mut parser = vt100::Parser::new(h.rows, h.cols, DEFAULT_SCROLLBACK_LINES);
+        parser.process(&h.screen);
+        let mut ring = PlainTextLogRing::new(log_capacity);
+        ring.restore_lines(h.log_lines);
+        let session = Self::start(
+            task_id,
+            master_fd,
+            h.child_pid,
+            (h.rows, h.cols),
+            parser,
+            ring,
+            h.spawned_at_ms,
+            h.last_activity_ms,
+            h.has_user_interaction,
+            on_exit,
+        )?;
+        // Nudge full-screen apps to repaint against the restored screen (SIGWINCH).
+        if h.cols > 9 {
+            session.set_winsize(h.rows, h.cols - 1);
+            session.set_winsize(h.rows, h.cols);
+        }
+        Ok(session)
+    }
+
+    /// State for handing this PTY to a re-exec'd daemon; clears `FD_CLOEXEC` on the master so
+    /// it survives `exec`.
+    pub fn handoff(&self) -> PtyHandoff {
+        set_cloexec(self.master_fd.as_raw_fd(), false);
+        let (rows, cols, screen, log_lines) = match self.state.lock() {
+            Ok(g) => (
+                g.rows,
+                g.cols,
+                g.parser.screen().state_formatted(),
+                g.log_ring.export_lines(),
+            ),
+            Err(_) => (24, 80, Vec::new(), Vec::new()),
+        };
+        PtyHandoff {
+            master_fd: self.master_fd.as_raw_fd(),
+            child_pid: self.child_pid,
+            rows,
+            cols,
+            screen,
+            log_lines,
+            spawned_at_ms: self.spawned_at_ms,
+            last_activity_ms: self.last_activity_ms.load(Ordering::Relaxed),
+            has_user_interaction: self.has_user_interaction.load(Ordering::Relaxed),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start<F>(
+        task_id: TaskId,
+        master_fd: OwnedFd,
+        child_pid: Option<u32>,
+        (rows, cols): (u16, u16),
+        parser: vt100::Parser,
+        log_ring: PlainTextLogRing,
+        boot_ms: u64,
+        initial_activity: u64,
+        interacted: u64,
+        on_exit: F,
+    ) -> Result<Arc<Self>>
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
+        let mut reader = File::from(dup_cloexec(master_fd.as_raw_fd())?);
+        let writer: Box<dyn Write + Send> = Box::new(File::from(dup_cloexec(master_fd.as_raw_fd())?));
+
+        let state = Arc::new(Mutex::new(PtyState {
+            parser,
+            log_ring,
+            rows,
+            cols,
+        }));
+        let last_activity_ms = Arc::new(AtomicU64::new(initial_activity));
+        let has_user_interaction = Arc::new(AtomicU64::new(interacted));
+
+        let session = Arc::new(Self {
+            task_id: task_id.clone(),
+            state: Arc::clone(&state),
+            master_fd,
+            writer: Mutex::new(writer),
+            spawned_at_ms: boot_ms,
+            last_activity_ms: Arc::clone(&last_activity_ms),
+            has_user_interaction: Arc::clone(&has_user_interaction),
+            child_pid,
+            submit_lock: Mutex::new(()),
+        });
+
+        let reader_state = Arc::clone(&state);
+        let reader_activity = Arc::clone(&last_activity_ms);
+        let reader_interacted = Arc::clone(&has_user_interaction);
+        std::thread::Builder::new()
+            .name(format!("agstew-pty-read-{task_id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let ts = now_ms();
+                            if reader_interacted.load(Ordering::Relaxed) > 0
+                                || ts.saturating_sub(boot_ms) > BOOT_QUIET_GRACE_MS
+                            {
+                                reader_activity.store(ts, Ordering::Relaxed);
+                            }
+                            if let Ok(mut guard) = reader_state.lock() {
+                                guard.parser.process(&buf[..n]);
+                                guard.log_ring.push_bytes(&buf[..n]);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .context("failed to spawn PTY reader thread")?;
+
+        if let Some(pid) = child_pid {
+            std::thread::Builder::new()
+                .name(format!("agstew-pty-wait-{task_id}"))
+                .spawn(move || {
+                    let code = wait_pid(pid);
+                    std::thread::sleep(Duration::from_millis(25));
+                    on_exit(code);
+                })
+                .context("failed to spawn PTY child-wait thread")?;
+        }
+
+        Ok(session)
+    }
+
+    fn set_winsize(&self, rows: u16, cols: u16) {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ on our PTY master with a valid winsize pointer.
+        unsafe {
+            libc::ioctl(self.master_fd.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+        }
+    }
+
+    pub fn is_actively_working(&self, threshold_ms: u64) -> bool {
+        self.is_actively_working_since(threshold_ms, 0)
+    }
+
+    pub fn is_actively_working_since(&self, threshold_ms: u64, min_after_ms: u64) -> bool {
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        if last == 0 || last <= min_after_ms {
+            return false;
+        }
+        let _ = self.spawned_at_ms;
+        now_ms().saturating_sub(last) <= threshold_ms
+    }
+
+    pub fn touch_activity(&self) {
+        self.has_user_interaction.store(1, Ordering::Relaxed);
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.contains(&b'\r')
+            || bytes.contains(&b'\n')
+            || bytes.starts_with(b"\x1b[13;")
+            || bytes == [0x13]
+        {
+            self.has_user_interaction.store(1, Ordering::Relaxed);
+            self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+        }
+        // Snap view back to live bottom when typing into the terminal
+        if !bytes.starts_with(b"\x1b[<64;") && !bytes.starts_with(b"\x1b[<65;") {
+            if let Ok(mut guard) = self.state.lock() {
+                if guard.parser.screen().scrollback() > 0 {
+                    guard.parser.set_scrollback(0);
+                }
+            }
+        }
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY writer mutex poisoned"))?;
+        writer
+            .write_all(bytes)
+            .context("failed writing bytes to PTY")?;
+        writer.flush().ok();
+        Ok(())
+    }
+
+    /// Send text and (optionally) dispatch the Agent's resolved submit frame(s) (e.g. `\r`,
+    /// Kitty CSI-u `\x1b[13;9u` for `cmd+enter`, or multi-step chords like `ctrl+x ctrl+s`)
+    /// separated by a short frame gap so TUI CLI Agents treat it as an actual submit action.
+    pub fn send_text_with_submit(&self, text: &str, submit_frames: &[Vec<u8>]) -> Result<()> {
+        let _delivery = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !text.is_empty() {
+            self.write_bytes(text.as_bytes())?;
+        }
+        if !submit_frames.is_empty() {
+            if !text.is_empty() {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            for (idx, frame) in submit_frames.iter().enumerate() {
+                if idx > 0 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                self.write_bytes(frame)?;
+            }
+            self.touch_activity();
+        }
+        Ok(())
+    }
+
+    pub fn send_text_and_enter(&self, text: &str, press_enter: bool) -> Result<()> {
+        let frames = if press_enter {
+            vec![b"\r".to_vec()]
+        } else {
+            Vec::new()
+        };
+        self.send_text_with_submit(text, &frames)
+    }
+
+    /// Adjust scrollback offset (`delta_lines > 0` scrolls UP into history, `< 0` scrolls DOWN,
+    /// `i32::MIN` jumps straight to `0` live bottom).
+    pub fn scroll(&self, delta_lines: i32) -> usize {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        if delta_lines == i32::MIN {
+            guard.parser.set_scrollback(0);
+            return 0;
+        }
+        let cur = guard.parser.screen().scrollback();
+        let target = if delta_lines >= 0 {
+            cur.saturating_add(delta_lines as usize)
+        } else {
+            cur.saturating_sub(delta_lines.unsigned_abs() as usize)
+        };
+        guard.parser.set_scrollback(target);
+        guard.parser.screen().scrollback()
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        let rows = rows.max(2);
+        let cols = cols.max(8);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("PTY state mutex poisoned"))?;
+            if state.rows == rows && state.cols == cols {
+                return Ok(());
+            }
+            state.rows = rows;
+            state.cols = cols;
+            state.parser.set_size(rows, cols);
+        }
+        self.set_winsize(rows, cols);
+        Ok(())
+    }
+
+    /// Hang up the task's process group (SIGHUP), escalating to SIGKILL if it lingers.
+    pub fn kill(&self) -> Result<()> {
+        let Some(pid) = self.child_pid else {
+            return Ok(());
+        };
+        let pid = pid as libc::pid_t;
+        // SAFETY: signalling our own child's process group (it is a session leader).
+        unsafe {
+            if libc::kill(-pid, libc::SIGHUP) != 0 {
+                libc::kill(pid, libc::SIGHUP);
+            }
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            // SAFETY: as above; harmless if the process is already gone.
+            unsafe {
+                if libc::kill(pid, 0) == 0 {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn log_tail(&self, count: usize) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|g| g.log_ring.tail(count))
+            .unwrap_or_default()
+    }
+
+    pub fn screen_snapshot(&self) -> ScreenSnapshot {
+        let guard = self.state.lock().expect("PTY state mutex poisoned");
+        let screen = guard.parser.screen();
+        let (rows, cols) = screen.size();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let hide_cursor = screen.hide_cursor();
+        let scrollback_offset = screen.scrollback();
+        let alternate_screen = screen.alternate_screen();
+        let mouse_protocol =
+            !matches!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+
+        let mut lines = Vec::with_capacity(rows as usize);
+        for r in 0..rows {
+            let mut row_runs: Vec<ScreenRun> = Vec::new();
+            let mut c = 0u16;
+            while c < cols {
+                let Some(cell) = screen.cell(r, c) else {
+                    c += 1;
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    c += 1;
+                    continue;
+                }
+                let text = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " ".to_string()
+                };
+                let width: u16 = if cell.is_wide() { 2 } else { 1 };
+                let fg = convert_color(cell.fgcolor());
+                let bg = convert_color(cell.bgcolor());
+                let mut flags = 0u8;
+                if cell.bold() {
+                    flags |= CELL_BOLD;
+                }
+                if cell.italic() {
+                    flags |= CELL_ITALIC;
+                }
+                if cell.underline() {
+                    flags |= CELL_UNDERLINE;
+                }
+                if cell.inverse() {
+                    flags |= CELL_INVERSE;
+                }
+
+                if let Some(last) = row_runs.last_mut() {
+                    if last.fg == fg && last.bg == bg && last.flags == flags {
+                        last.text.push_str(&text);
+                        last.width += width;
+                        c += 1;
+                        continue;
+                    }
+                }
+                row_runs.push(ScreenRun {
+                    text,
+                    width,
+                    fg,
+                    bg,
+                    flags: flags & !CELL_DIM,
+                });
+                c += 1;
+            }
+            lines.push(row_runs);
+        }
+
+        ScreenSnapshot {
+            task_id: self.task_id.clone(),
+            rows,
+            cols,
+            cursor_row,
+            cursor_col,
+            hide_cursor,
+            scrollback_offset,
+            alternate_screen,
+            mouse_protocol,
+            lines,
+        }
+    }
+}
+
+fn convert_color(color: vt100::Color) -> TermColor {
+    match color {
+        vt100::Color::Default => TermColor::Default,
+        vt100::Color::Idx(i) => TermColor::Idx(i),
+        vt100::Color::Rgb(r, g, b) => TermColor::Rgb(r, g, b),
+    }
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn process_cwd_reads_live_directory() {
+        let me = super::process_cwd(std::process::id()).expect("own cwd");
+        let expected = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(me.canonicalize().unwrap(), expected);
+    }
+}

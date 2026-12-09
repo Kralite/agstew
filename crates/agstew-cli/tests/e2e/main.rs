@@ -1,0 +1,45 @@
+//! agstew end-to-end suite (single harness-less binary).
+//!
+//! Layers covered:
+//! - `lifecycle`: daemon bootstrap / restart / stop / detach persistence, groups, install, hooks,
+//!   `--help` contract, error paths.
+//! - `mailbox`: report / reply / inbox / wait / watch / send / logs / status semantics.
+//! - `agents`: per-agent (claude, agy, codex, opencode, custom) launch + shim context injection
+//!   and submit-key adaptation.
+//! - `wakeup`: cross-agent wakeup, each agent as steward waking on a worker of another agent
+//!   through its native mechanism (Monitor / Background Task / blocking wait); direct-send mesh.
+//! - `nested`: subtask → sub-subtask chains, sibling-to-sibling wakeup, routing isolation.
+//! - `layout`: card order / session columns / splits / weights / worktree via CLI.
+//! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
+//!
+//! See `docs/testing.md` for the design.
+//!
+//! Run: `cargo test -p agstew-cli --test e2e [-- <filter>]`.
+
+mod support;
+
+mod agents;
+mod layout;
+mod lifecycle;
+mod mailbox;
+mod nested;
+mod tui;
+mod wakeup;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(support::fake_agent::FLAG) {
+        let agent = args.get(2).cloned().unwrap_or_else(|| "unknown".into());
+        std::process::exit(support::fake_agent::run(&agent, &args[3..]));
+    }
+
+    let mut tests = Vec::new();
+    tests.extend(lifecycle::tests());
+    tests.extend(mailbox::tests());
+    tests.extend(agents::tests());
+    tests.extend(wakeup::tests());
+    tests.extend(nested::tests());
+    tests.extend(layout::tests());
+    tests.extend(tui::tests());
+    support::runner::run(tests);
+}

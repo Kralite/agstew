@@ -1,0 +1,114 @@
+# End-to-End Test System (`agstew`)
+
+English | [简体中文](./testing_zh.md)
+
+This document describes how `agstew` is tested end to end: a hermetic per-test environment, scripted stand-ins for the four built-in CLI agents, a cross-agent wake-up matrix, and a headless driver for the real TUI.
+
+---
+
+## 1. Layers
+
+| Layer | Location | What it proves |
+|---|---|---|
+| Unit tests | `crates/*/src/**` (`#[cfg(test)]`) | Pure logic: layout math, ANSI stripping, key encoding, config parsing, rendering of a fixed state |
+| Protocol e2e | `crates/agstew-server/tests/e2e_coordination.rs` | In-process daemon + `UdsClient`: RPC semantics without the CLI |
+| **System e2e** | `crates/agstew-cli/tests/e2e/` | The real `agstew` binary, a real background daemon, real PTYs, fake agents and the real TUI |
+
+Run everything with the standard gate (see `AGENTS.md`), or only the system suite:
+
+```bash
+cargo test -p agstew-cli --test e2e                     # all system e2e tests
+cargo test -p agstew-cli --test e2e -- wakeup           # substring filter
+cargo test -p agstew-cli --test e2e -- --exact tui::detach_and_reattach_restore_the_same_workspace
+cargo test -p agstew-cli --test e2e -- --list
+cargo test -p agstew-cli --test e2e -- --test-threads 1 # serial (also honours $RUST_TEST_THREADS)
+```
+
+The full suite takes about 15 seconds.
+
+---
+
+## 2. Hermetic environment (`support/env.rs`)
+
+Each test builds its own `E2e` environment:
+
+- **Isolated `$HOME`** under `/tmp/agstew-e2e-<pid>-<n>/home`. The daemon therefore uses the *default* runtime layout (`~/.agstew/agstew.sock`, `shims/`, `logs/`, `context/`, `agents/`), and nothing from the developer's real `~/.claude`, `~/.codex`, `~/.gemini` or `~/.config/opencode` can leak in.
+- **Scrubbed process environment** (`env_clear`): `SHELL=/bin/sh`, a minimal `PATH`, and no inherited `AGSTEW_*`, so the suite behaves the same when run from inside an agstew pane.
+- **Fake agents on `PATH`** under the real names `claude`, `agy`, `codex`, `opencode` and the custom `mybot` (registered through `~/.agstew/agents/mybot.json`).
+- **Per-agent submit-key profile** written into the isolated home, so every agent uses a different, non-default submit key and `agstew send` / `reply` must discover each one:
+
+  | Agent | Config file | Key | Expected PTY bytes |
+  |---|---|---|---|
+  | `claude` | `~/.claude/keybindings.json` | `cmd+enter` | `ESC [13;9u` |
+  | `codex` | `~/.codex/config.toml` | `ctrl-enter` | `ESC [13;5u` |
+  | `agy` | `~/.gemini/antigravity-cli/keybindings.json` | `meta+enter` | `ESC [13;3u` |
+  | `opencode` | `~/.config/opencode/tui.json` | `ctrl+x ctrl+s` (chord) | `0x18 0x13` |
+  | `mybot` | — | `enter` | `\r` |
+
+  The expected bytes are hard-coded in the harness rather than computed with agstew's encoder, so discovery and encoding are verified independently.
+- Helpers for CLI calls under a pane identity (`ok_as(as_task(g, t, parent), ...)`), background `watch` / `wait` processes (`spawn_bg`), JSON state (`state`, `task`, `peek`), log polling (`wait_log`) and recorded agent launches (`invocations`).
+- **Failure diagnostics**: when a test panics, `Drop` prints `agstew status`, every task's unread inbox and terminal tail, and the daemon log, then keeps the temp directory for inspection. On success the daemon is stopped and the directory removed.
+
+---
+
+## 3. Fake agents (`support/fake_agent.rs`)
+
+The e2e binary uses `harness = false` and re-executes itself as a fake agent (`<test-exe> --agstew-fake-agent <id> ...`), so no Python, Node or real agent CLI is needed. The fake reproduces each agent's observable contract with agstew:
+
+- **Launch record**: argv plus relevant env (`OPENCODE_CONFIG_CONTENT`, `AGSTEW_SHIM_INJECTED_*`, `AGSTEW_*`) is written as JSON for every launch, which is how context injection is asserted.
+- **Composer**: stdin is switched to byte-at-a-time mode. A message is submitted only when the agent's configured submit bytes arrive. A bare Enter that is not the submit key is a composer newline (`[fake:<id>] NEWLINE`).
+- **Scripted turns**: a submitted message (or the initial `--prompt`) is a turn. Each line, or each segment separated by ` ;; `, is either a shell command (a tool call whose output appears in the PTY) or a directive:
+
+  | Directive | Models |
+  |---|---|
+  | `@monitor <cmd>` | Claude Code `Monitor`: every stdout line of `<cmd>` (e.g. `agstew watch`) wakes the agent |
+  | `@background <cmd>` | Antigravity Background Task: one wake-up when `<cmd>` (e.g. `agstew wait --any`) exits |
+  | `@block <cmd>` | Codex / OpenCode blocking tool call: the output becomes a wake-up within the current turn |
+  | `@on-wake <cmd>` | The agent's "reasoning": `<cmd>` runs with `$AGSTEW_E2E_EVENT`; any `@...` lines it prints run as directives (e.g. re-arm) |
+  | `@altscreen <t>` / `@mainscreen` | Full-screen TUI apps (alternate screen + mouse reporting) |
+  | `@spam <n>`, `@print <t>`, `@sleep <ms>`, `@exit <code>` | Output volume, markers, timing, exit |
+
+- Every step prints a `[fake:<id>] ...` marker (`READY`, `SUBMIT:`, `TURN n BEGIN/END`, `WAKE via=...`, `MONITOR_CLOSED`, `EXIT`) that tests read through `agstew logs`.
+
+---
+
+## 4. Suites and coverage
+
+| Suite | Coverage |
+|---|---|
+| `lifecycle` | Daemon auto-start, `start`, `daemon status`, `stop`, `restart` (fresh state); **live `reload`** keeping the same task processes, PTY output, input with each agent's submit key, mailboxes, layout, a pre-reload `watch` and exit-code delivery; detach persistence; group new/list/rename/close; error paths (unknown agent, bad status, killing the steward, writing to exited tasks); the `--help` contract for every subcommand (AGENTS.md rule 6); `install` into an isolated home (binary, `.zshrc`, non-destructive and idempotent `hooks.json` merge, shims, zdotdir); pane environment (`AGSTEW_*`, shims first on `PATH`), `hook session-start` and `context` inside and outside panes; diagnostic logs |
+| `mailbox` | `report` routing to the parent or `--to`, unread counters, `inbox` peek vs. read; `wait --any / --from / --all / --timeout`; `watch` streaming, initial unread flush, auto-exit with the last worker, `--from`, `--persistent`, `--json`; `reply` through the mailbox when `waiting_mailbox=true` vs. auto-forward into the PTY; `send` with `--no-enter` / `--submit-key`; exit events (done vs. exited, silent user kill); ANSI-stripped logs; RUN → IDLE activity detection and sticky `blocked` / `done` |
+| `agents` | For `claude`, `agy`, `codex`, `opencode` and the custom agent: direct launch (`--agent --prompt`) and in-pane shim launch inject context **exactly once** with the right role and parent; stewards get the steward guide; the shim registers the foreground agent so later `send`s switch to its key; passthrough subcommands are untouched and do not register; submit-key discovery from each config file, `$AGSTEW_SUBMIT_KEY_<AGENT>` and `~/.agstew/submit_keys.json`; `agy` prompt becomes bare once its SessionStart hook is installed |
+| `wakeup` | **Cross-agent delegation ring**: claude → agy (Monitor + `watch`), agy → codex (Background Task `wait --any`, re-armed), codex → opencode and opencode → claude (blocking `wait` loop). Each steward spawns a worker of another agent type, wakes on its `blocked` report, checks `waiting_mailbox`, replies through the mailbox, wakes on `done`, sends a follow-up with the **worker's** submit key, and wakes on the exit; Claude's Monitor closes by itself. Plus a **direct-send full mesh** (every agent `send`s to every other agent concurrently) and `reply` auto-forward using the target's key |
+| `nested` | Three-level chain (claude → codex → opencode): the grandchild's question is answered by the child, every event goes to the direct parent, and nothing from the grandchild reaches the steward; sibling → sibling wake-up (mailbox `--to` wakes an armed Background Task, which answers with a direct `send`); `wait --all` scoped to the caller's own children; WorkGroup isolation; orphaned subtasks (closed or exited parent) fall back to the nearest live ancestor, ultimately the steward |
+| `layout` | `spawn` pin defaults (inside a task → unpinned, outside → "Pin New Tasks by Default", `--pin` / `--no-pin`), group directory following Main's live cwd, card order (append, `--index`, `--last`), pin / unpin, vertical split and unsplit, session pages (create, move, dense numbering), column and pane weights, cleanup after kill, opt-in Git worktrees (branch, cwd, `.git/info/exclude`, `--cleanup-worktree` removing dir + branch, never removing a worktree another task still uses, error outside a repository) |
+| `tui` | The real `TuiApp` attached headlessly (see below): tab badges (`!N`, `✉N`), cards (role icon, worktree badge, status, summary), live session content from fake agents, PTYs resized to their pane, live updates; preview / pin / split / unsplit / unpin by click and keyboard; terminal focus with modified Enter reaching the agent; New Task / rename / settings / shortcuts / confirm-close modals, the `Ctrl-b` prefix and group tabs; right-click menus and quick spawn; dragging cards, pane headers and column borders; detach / re-attach; window too small, resize, scrollback and alternate-screen apps; session pages (`[` / `]`), Unpin / ✕ pane buttons, the shared theme and "Pin New Tasks by Default" settings, the worktree checkbox in the New Task dialog, and the close dialog's worktree handling (clean → removed, unsaved work → kept unless ticked) |
+
+---
+
+## 5. Headless TUI driver (`agstew_tui::HeadlessTui`)
+
+`crates/agstew-tui/src/app/headless.rs` wraps the production `TuiApp` (same state machine, renderer and input handlers as `run_tui`) around ratatui's in-memory `TestBackend`. It stays a pure protocol client:
+
+```rust
+let mut t = HeadlessTui::attach(&socket, project_dir, 160, 48).await?;
+t.key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL).await?; // Ctrl-b prefix
+t.key(KeyCode::Char('n')).await?;                            // New Task dialog
+t.click(x, y).await?; t.right_click(x, y).await?; t.drag(from, to).await?;
+t.resize(120, 40).await?;
+assert!(t.contains("🔍 Preview t2 · alpha"));
+let (x, y) = t.find("t3 · bravo").unwrap();
+let panes = &t.hit_map().panes; // the same hit map the mouse handler uses
+```
+
+Text extraction measures glyphs exactly like ratatui, so wide characters (emoji, CJK) appear as a single `char` in `lines()` / `text()` and substring assertions read naturally. `run_tui` and `HeadlessTui` share `TuiApp::draw_frame` and `TuiApp::dispatch_event`, so the headless path cannot drift from the interactive one.
+
+---
+
+## 6. Writing a new e2e test
+
+1. Add a `pub fn` to the matching suite file and list it in that file's `e2e_tests!["suite"; ...]`.
+2. Start with `let e = E2e::new("short-name");` (use `E2e::builder(..)` for `.git_repo()`, `.default_keys()` or extra env).
+3. Drive the product the way a user or agent would: CLI calls (`e.ok`, `e.ok_as`), keystrokes into agents (`e.send`), or the headless TUI.
+4. Wait on observable state (`wait_log`, `wait_task`, `wait_until`, `Bg::wait_line`); never use fixed sleeps for correctness.
+5. Prefer asserting on structured state (`status --json`, `inbox --peek --json`) and use `[fake:<id>]` markers for agent-side behaviour.

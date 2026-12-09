@@ -1,0 +1,29 @@
+[package]
+name = "agstew-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agstew"
+path = "src/main.rs"
+
+[dependencies]
+agstew-core.workspace = true
+agstew-proto.workspace = true
+agstew-server.workspace = true
+agstew-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+crossterm.workspace = true
+
+# Unified end-to-end suite. `harness = false` because the same test binary doubles as the
+# scripted fake `claude` / `agy` / `codex` / `opencode` agent processes (see tests/e2e/support/fake_agent.rs).
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+harness = false

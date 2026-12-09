@@ -1,0 +1,2724 @@
+use crate::clipboard::{copy_to_system_clipboard, extract_selected_text, PaneSelection};
+use crate::keymap::encode_key_to_pty;
+use crate::render::{
+    card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, rect_contains, ConfirmCloseTarget, ContextAction,
+    ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, PromptModal,
+    ResizeHandle, ResizeKind,
+    RenderView, UiPreferences, AGENT_CHOICES,
+};
+use agstew_proto::{
+    short_task_id,
+    CardMoveTarget, CreateGroupParams, RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
+    SpawnTaskParams, TaskId, TaskRole, UpdateTaskParams, WorkGroupInfo,
+};
+use agstew_server::{append_log, install_panic_hook, LogFileKind, UdsClient};
+use anyhow::Result;
+use crossterm::{
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    },
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    backend::{Backend, CrosstermBackend},
+    Terminal,
+};
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub mod headless;
+
+const IDLE_PRESETS_MS: &[u64] = &[800, 1800, 3000, 5000];
+
+fn emergency_restore_terminal() {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+}
+
+struct TerminalCleanupGuard {
+    kbd_enhanced: bool,
+}
+
+impl Drop for TerminalCleanupGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        if self.kbd_enhanced {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+    }
+}
+
+pub struct TuiApp {
+    socket_path: PathBuf,
+    client: UdsClient,
+    groups: Vec<WorkGroupInfo>,
+    active_group_idx: usize,
+    selected_task_id: Option<TaskId>,
+    focused_pane_task_id: Option<TaskId>,
+    mode: InputMode,
+    card_scroll_col: usize,
+    /// Session page shown in the lower track.
+    session_page: usize,
+    screens: HashMap<TaskId, ScreenSnapshot>,
+    known_pane_sizes: HashMap<TaskId, (u16, u16)>,
+    selection: Option<PaneSelection>,
+    prefs: UiPreferences,
+    last_hit: HitMap,
+    drag_source: Option<DragSource>,
+    drag_start_pos: Option<(u16, u16)>,
+    drop_preview: Option<DropPreview>,
+    /// Session border being dragged to resize columns / split panes.
+    resize_drag: Option<ResizeHandle>,
+    /// `Ctrl-b` was pressed; the next key is a prefix command (`q` / `d` detach).
+    prefix_armed: bool,
+    modal: Option<PromptModal>,
+    context_menu: Option<ContextMenu>,
+    status_notice: Option<String>,
+    should_quit: bool,
+}
+
+impl TuiApp {
+    pub async fn new(
+        socket_path: PathBuf,
+        mut client: UdsClient,
+        initial_dir: String,
+    ) -> Result<Self> {
+        let mut prefs = UiPreferences::default();
+        if let Ok(RpcResponse::Settings { settings }) =
+            client.request_raw(&RpcRequest::GetSettings).await
+        {
+            prefs.idle_threshold_ms = settings.idle_threshold_ms;
+            set_theme(&settings.theme);
+            prefs.pin_new_tasks = settings.pin_new_tasks;
+        }
+
+        let mut groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
+        if groups.is_empty() {
+            let default_name = Path::new(&initial_dir)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            let _ = client
+                .request_raw(&RpcRequest::CreateGroup(CreateGroupParams {
+                    name: default_name,
+                    root_dir: initial_dir,
+                    steward_title: None,
+                    steward_agent: None,
+                    steward_command: None,
+                    rows: Some(24),
+                    cols: Some(80),
+                }))
+                .await;
+            groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
+        }
+
+        let selected_task_id = groups.first().map(|g| g.steward_id.clone());
+        let focused_pane_task_id = selected_task_id.clone();
+
+        Ok(Self {
+            socket_path,
+            client,
+            groups,
+            active_group_idx: 0,
+            selected_task_id,
+            focused_pane_task_id,
+            mode: InputMode::Normal,
+            card_scroll_col: 0,
+            session_page: 0,
+            screens: HashMap::new(),
+            known_pane_sizes: HashMap::new(),
+            selection: None,
+            prefs,
+            last_hit: HitMap::default(),
+            drag_source: None,
+            drag_start_pos: None,
+            drop_preview: None,
+            resize_drag: None,
+            prefix_armed: false,
+            modal: None,
+            context_menu: None,
+            status_notice: None,
+            should_quit: false,
+        })
+    }
+
+    async fn fetch_groups(client: &mut UdsClient) -> Result<Vec<WorkGroupInfo>> {
+        match client
+            .request_raw(&RpcRequest::GetState { group_id: None })
+            .await?
+        {
+            RpcResponse::State { groups } => Ok(groups),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Crash-proof RPC wrapper:
+    /// - Never aborts the TUI on `RpcResponse::Error` (logs to `~/.agstew/logs/tui.log` and shows `status_notice`).
+    /// - Automatically attempts UDS socket reconnection if the background daemon restarted.
+    async fn rpc(&mut self, req: &RpcRequest) -> Option<RpcResponse> {
+        let first = self.client.request_raw(req).await;
+        let resp = match first {
+            Ok(r) => r,
+            Err(io_err) => {
+                append_log(
+                    &self.socket_path,
+                    LogFileKind::Tui,
+                    "WARN",
+                    &format!("UDS request failed ({io_err:#}); attempting reconnect"),
+                );
+                match UdsClient::connect(&self.socket_path).await {
+                    Ok(mut fresh) => match fresh.request_raw(req).await {
+                        Ok(r) => {
+                            self.client = fresh;
+                            append_log(
+                                &self.socket_path,
+                                LogFileKind::Tui,
+                                "INFO",
+                                "reconnected to agstew daemon",
+                            );
+                            r
+                        }
+                        Err(err2) => {
+                            self.status_notice =
+                                Some(format!("Daemon disconnected: {err2} (retrying; Ctrl-b q to exit)"));
+                            return None;
+                        }
+                    },
+                    Err(_) => {
+                        self.status_notice =
+                            Some("Daemon stopped or unreachable (press q to exit)".to_string());
+                        return None;
+                    }
+                }
+            }
+        };
+
+        if let RpcResponse::Error { message } = resp {
+            append_log(
+                &self.socket_path,
+                LogFileKind::Tui,
+                "WARN",
+                &format!("RPC returned error: {message}"),
+            );
+            self.status_notice = Some(message);
+            return None;
+        }
+        Some(resp)
+    }
+
+    async fn prompt_confirm_close_task(&mut self, task_id: &str) {
+        let Some(g) = self.active_group().cloned() else {
+            return;
+        };
+        self.context_menu = None;
+        if let Some(task) = g.tasks.iter().find(|t| t.id == task_id) {
+            if task.role == TaskRole::Steward {
+                self.modal = Some(PromptModal::ConfirmClose {
+                    target: ConfirmCloseTarget::Group {
+                        group_id: g.id,
+                        name: g.name,
+                    },
+                    confirm_focused: true,
+                });
+            } else {
+                let worktree = if task.worktree_path.is_some() {
+                    match self
+                        .rpc(&RpcRequest::WorktreeStatus {
+                            task_id: task.id.clone(),
+                        })
+                        .await
+                    {
+                        Some(RpcResponse::WorktreeStatus {
+                            worktree_path: Some(_),
+                            shared,
+                            work,
+                        }) => Some(WorktreeClose {
+                            name: task.worktree_name.clone().unwrap_or_default(),
+                            shared,
+                            remove: !shared && work.is_none(),
+                            work,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                self.modal = Some(PromptModal::ConfirmClose {
+                    target: ConfirmCloseTarget::Task {
+                        task_id: task.id.clone(),
+                        title: task.title.clone(),
+                        worktree,
+                    },
+                    confirm_focused: true,
+                });
+            }
+        }
+    }
+
+    fn prompt_confirm_close_group(&mut self, group_id: &str) {
+        self.context_menu = None;
+        if let Some(g) = self.groups.iter().find(|g| g.id == group_id) {
+            self.modal = Some(PromptModal::ConfirmClose {
+                target: ConfirmCloseTarget::Group {
+                    group_id: g.id.clone(),
+                    name: g.name.clone(),
+                },
+                confirm_focused: true,
+            });
+        }
+    }
+
+    async fn perform_confirmed_close(&mut self, target: ConfirmCloseTarget) -> Result<()> {
+        match target {
+            ConfirmCloseTarget::Task {
+                task_id, worktree, ..
+            } => {
+                let cleanup_worktree = worktree.is_some_and(|w| w.remove && !w.shared);
+                let _ = self
+                    .rpc(&RpcRequest::KillTask {
+                        task_id,
+                        cleanup_worktree,
+                    })
+                    .await;
+                self.refresh_state_and_screens().await?;
+            }
+            ConfirmCloseTarget::Group { group_id, .. } => {
+                if self
+                    .rpc(&RpcRequest::CloseGroup { group_id })
+                    .await
+                    .is_some()
+                {
+                    self.card_scroll_col = 0;
+                    self.session_page = 0;
+                    self.selection = None;
+                    self.refresh_state_and_screens().await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn active_group(&self) -> Option<&WorkGroupInfo> {
+        self.groups.get(self.active_group_idx)
+    }
+
+    async fn refresh_state_and_screens(&mut self) -> Result<()> {
+        if let Some(RpcResponse::State { groups }) =
+            self.rpc(&RpcRequest::GetState { group_id: None }).await
+        {
+            self.groups = groups;
+        }
+        if self.groups.is_empty() {
+            self.active_group_idx = 0;
+            self.selected_task_id = None;
+            self.focused_pane_task_id = None;
+            self.screens.clear();
+            return Ok(());
+        }
+        if self.active_group_idx >= self.groups.len() {
+            self.active_group_idx = self.groups.len() - 1;
+        }
+
+        for pane_box in self.last_hit.panes.clone() {
+            let r = pane_box.inner_rect.height;
+            let c = pane_box.inner_rect.width;
+            if r >= 2 && c >= 8 && self.known_pane_sizes.get(&pane_box.task_id) != Some(&(r, c)) {
+                let _ = self
+                    .rpc(&RpcRequest::ResizePty {
+                        task_id: pane_box.task_id.clone(),
+                        rows: r,
+                        cols: c,
+                    })
+                    .await;
+                self.known_pane_sizes.insert(pane_box.task_id.clone(), (r, c));
+            }
+        }
+
+        let group = &self.groups[self.active_group_idx];
+        if self
+            .selected_task_id
+            .as_ref()
+            .is_none_or(|id| !group.tasks.iter().any(|t| &t.id == id))
+        {
+            self.selected_task_id = Some(group.steward_id.clone());
+        }
+
+        let mut visible_session_ids: Vec<TaskId> = group
+            .session_columns
+            .iter()
+            .flat_map(|c| c.panes.iter().map(|p| p.task_id.clone()))
+            .collect();
+        if let Some(ref preview_id) = group.preview_task_id {
+            if !visible_session_ids.contains(preview_id)
+                && group.tasks.iter().any(|t| &t.id == preview_id)
+            {
+                visible_session_ids.push(preview_id.clone());
+            }
+        }
+
+        if self
+            .focused_pane_task_id
+            .as_ref()
+            .is_none_or(|id| !visible_session_ids.contains(id))
+        {
+            self.focused_pane_task_id = visible_session_ids.first().cloned();
+            if self.focused_pane_task_id.is_none() && self.mode == InputMode::TerminalFocus {
+                self.mode = InputMode::Normal;
+            }
+        }
+
+        if !visible_session_ids.is_empty() {
+            if let Some(RpcResponse::Screens { screens }) = self
+                .rpc(&RpcRequest::GetScreens {
+                    task_ids: visible_session_ids,
+                })
+                .await
+            {
+                self.screens.clear();
+                for s in screens {
+                    self.screens.insert(s.task_id.clone(), s);
+                }
+            }
+        } else {
+            self.screens.clear();
+        }
+
+        Ok(())
+    }
+
+    fn open_settings_modal(&mut self) {
+        self.context_menu = None;
+        self.modal = Some(PromptModal::Settings { selected_row: 0 });
+    }
+
+    fn open_spawn_modal(&mut self, placement: Option<SessionMoveTarget>) {
+        self.context_menu = None;
+        // The task id (`t3`) already numbers the card, so the default title stays unnumbered.
+        self.modal = Some(PromptModal::SpawnTask {
+            title: "worker".to_string(),
+            agent_idx: 0,
+            command: String::new(),
+            use_worktree: false,
+            worktree: String::new(),
+            pin: placement.is_some() || self.prefs.pin_new_tasks,
+            placement,
+            active_field: 0,
+        });
+    }
+
+    /// "Append as the last column of the page being viewed" (creates a fresh page if the viewer
+    /// is on the empty page past the last one).
+    fn active_page_append_target(&self) -> SessionMoveTarget {
+        SessionMoveTarget::InsertColumnInPage {
+            page: self.session_page.min(self.real_page_count()),
+            index: usize::MAX,
+        }
+    }
+
+    fn open_new_group_modal(&mut self) {
+        self.context_menu = None;
+        self.modal = Some(PromptModal::NewGroup {
+            name: format!("group-{}", self.groups.len() + 1),
+        });
+    }
+
+    /// Pin a task as the last column of the page currently shown (not the last page).
+    async fn pin_to_active_page(&mut self, task_id: TaskId) {
+        let Some(gid) = self.active_group().map(|g| g.id.clone()) else {
+            return;
+        };
+        // May be one past the last page (a fresh empty page): this creates it.
+        let page = self.session_page.min(self.real_page_count());
+        let _ = self
+            .rpc(&RpcRequest::MoveSession {
+                group_id: gid,
+                task_id,
+                target: SessionMoveTarget::InsertColumnInPage {
+                    page,
+                    index: usize::MAX,
+                },
+            })
+            .await;
+    }
+
+    /// Pages that actually hold columns (0 when nothing is pinned).
+    fn real_page_count(&self) -> usize {
+        self.active_group()
+            .map(|g| {
+                g.session_columns
+                    .iter()
+                    .map(|c| c.page as usize + 1)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    fn session_page_count(&self) -> usize {
+        self.active_group()
+            .map(|g| {
+                g.session_columns
+                    .iter()
+                    .map(|c| c.page as usize + 1)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+            .max(1)
+    }
+
+    /// Switch to the page holding global session column `col_idx` (the preview column, at
+    /// `col_idx == len`, is shown on whatever page is active).
+    fn ensure_session_col_visible(&mut self, col_idx: usize) {
+        if let Some(page) = self
+            .active_group()
+            .and_then(|g| g.session_columns.get(col_idx))
+            .map(|c| c.page as usize)
+        {
+            self.session_page = page;
+        }
+    }
+
+    fn switch_session_page(&mut self, delta: isize) {
+        let n = self.session_page_count() as isize;
+        self.session_page = (self.session_page as isize + delta).clamp(0, n - 1) as usize;
+    }
+
+    /// Clicking an unpinned task card opens it in the single Temporary Preview Session Pane;
+    /// clicking an already-pinned task card jumps straight to its pinned session pane!
+    async fn activate_or_preview_card(&mut self, task_id: &str) -> Result<()> {
+        let Some(g) = self.active_group().cloned() else {
+            return Ok(());
+        };
+        self.selected_task_id = Some(task_id.to_string());
+
+        if let Some(col_idx) = g
+            .session_columns
+            .iter()
+            .position(|c| c.panes.iter().any(|p| p.task_id == task_id))
+        {
+            self.focused_pane_task_id = Some(task_id.to_string());
+            self.ensure_session_col_visible(col_idx);
+            return Ok(());
+        }
+
+        // Unpinned card -> display in the Temporary Preview Pane
+        if self
+            .rpc(&RpcRequest::SetPreview {
+                group_id: g.id,
+                task_id: Some(task_id.to_string()),
+            })
+            .await
+            .is_some()
+        {
+            self.refresh_state_and_screens().await?;
+            self.focused_pane_task_id = Some(task_id.to_string());
+            let preview_col = self
+                .active_group()
+                .map(|grp| grp.session_columns.len())
+                .unwrap_or(0);
+            self.ensure_session_col_visible(preview_col);
+        }
+        Ok(())
+    }
+
+    async fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(());
+        }
+
+        if self.context_menu.is_some() {
+            return self.handle_context_menu_key(key).await;
+        }
+
+        if self.modal.is_some() {
+            return self.handle_modal_key(key).await;
+        }
+
+        self.status_notice = None;
+
+        // tmux-style prefix: `Ctrl-b` then `q` (or `d`) detaches, so a stray `q` never quits.
+        // Works in both modes; `Ctrl-b Ctrl-b` sends a literal Ctrl-b to the focused terminal.
+        if self.prefix_armed {
+            self.prefix_armed = false;
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('d') => self.should_quit = true,
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    // `Ctrl-b c` is tmux's "create"; it maps to the new-task command.
+                    let cmd = if c == 'c' { 'n' } else { c };
+                    if PREFIX_COMMANDS.contains(cmd) {
+                        self.run_normal_key(KeyEvent::new(KeyCode::Char(cmd), key.modifiers))
+                            .await?;
+                    }
+                }
+                _ if is_prefix_key(&key) && self.mode == InputMode::TerminalFocus => {
+                    if let Some(tid) = self.focused_pane_task_id.clone() {
+                        let _ = self
+                            .rpc(&RpcRequest::WritePtyRaw {
+                                task_id: tid,
+                                data: vec![0x02],
+                            })
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if is_prefix_key(&key) {
+            self.prefix_armed = true;
+            self.status_notice = Some(
+                "Ctrl-b … c new · x close · r rename · p pin · s/u split · q detach · ? help"
+                    .to_string(),
+            );
+            return Ok(());
+        }
+
+        // Cmd+C (Super, reported via the kitty keyboard protocol) or Ctrl+Shift+C copies the
+        // active in-pane selection instead of reaching the PTY. Plain Ctrl+C is never intercepted.
+        if is_copy_chord(&key) && self.copy_current_selection() {
+            return Ok(());
+        }
+
+        if self.mode == InputMode::TerminalFocus {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            if ctrl && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('g')) {
+                self.mode = InputMode::Normal;
+                return Ok(());
+            }
+            if shift && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                if let Some(tid) = self.focused_pane_task_id.clone() {
+                    let delta = if key.code == KeyCode::PageUp { 12 } else { -12 };
+                    let _ = self
+                        .rpc(&RpcRequest::ScrollPty {
+                            task_id: tid,
+                            delta_lines: delta,
+                        })
+                        .await;
+                }
+                return Ok(());
+            }
+            self.selection = None;
+            if let Some(tid) = self.focused_pane_task_id.clone() {
+                if let Some(bytes) = encode_key_to_pty(key) {
+                    let _ = self
+                        .rpc(&RpcRequest::WritePtyRaw {
+                            task_id: tid,
+                            data: bytes,
+                        })
+                        .await;
+                }
+            } else {
+                self.mode = InputMode::Normal;
+            }
+            return Ok(());
+        }
+
+        // Normal Mode: layout / lifecycle commands only run behind the `Ctrl-b` prefix, so
+        // stray typing in Normal mode can't close, move or create anything.
+        if let KeyCode::Char(c) = key.code {
+            if PREFIX_COMMANDS.contains(c)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                let shown = if c == 'n' { 'c' } else { c };
+                self.status_notice = Some(format!("Use Ctrl-b {shown}"));
+                return Ok(());
+            }
+        }
+        self.run_normal_key(key).await
+    }
+
+    /// Normal-mode commands. Keys in [`PREFIX_COMMANDS`] only arrive here via `Ctrl-b <key>`.
+    async fn run_normal_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.selection = None;
+            }
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                self.modal = Some(PromptModal::Keybindings);
+            }
+            KeyCode::Char('S') | KeyCode::F(2) => {
+                self.open_settings_modal();
+            }
+            KeyCode::PageUp => {
+                if let Some(tid) = self.focused_pane_task_id.clone() {
+                    let _ = self
+                        .rpc(&RpcRequest::ScrollPty {
+                            task_id: tid,
+                            delta_lines: 12,
+                        })
+                        .await;
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(tid) = self.focused_pane_task_id.clone() {
+                    let _ = self
+                        .rpc(&RpcRequest::ScrollPty {
+                            task_id: tid,
+                            delta_lines: -12,
+                        })
+                        .await;
+                }
+            }
+            KeyCode::End => {
+                if let Some(tid) = self.focused_pane_task_id.clone() {
+                    let _ = self
+                        .rpc(&RpcRequest::ScrollPty {
+                            task_id: tid,
+                            delta_lines: i32::MIN,
+                        })
+                        .await;
+                }
+            }
+            KeyCode::Tab => {
+                if !self.groups.is_empty() {
+                    self.active_group_idx = (self.active_group_idx + 1) % self.groups.len();
+                    self.card_scroll_col = 0;
+                    self.session_page = 0;
+                }
+            }
+            KeyCode::BackTab => {
+                if !self.groups.is_empty() {
+                    self.active_group_idx =
+                        (self.active_group_idx + self.groups.len() - 1) % self.groups.len();
+                    self.card_scroll_col = 0;
+                    self.session_page = 0;
+                }
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = (d as usize) - ('1' as usize);
+                if idx < self.groups.len() {
+                    self.active_group_idx = idx;
+                    self.card_scroll_col = 0;
+                    self.session_page = 0;
+                }
+            }
+            KeyCode::Char('g') => self.open_new_group_modal(),
+            KeyCode::Char('G') => {
+                if let Some(g) = self.active_group() {
+                    self.modal = Some(PromptModal::RenameGroup {
+                        group_id: g.id.clone(),
+                        buffer: g.name.clone(),
+                    });
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => self.move_card_selection(-1, 0),
+            KeyCode::Char('l') | KeyCode::Right => self.move_card_selection(1, 0),
+            KeyCode::Char('k') | KeyCode::Up => self.move_card_selection(0, -1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_card_selection(0, 1),
+            KeyCode::Char('H') => self.keyboard_shift_card(-1, 0).await?,
+            KeyCode::Char('L') => self.keyboard_shift_card(1, 0).await?,
+            KeyCode::Char('K') => self.keyboard_shift_card(0, -1).await?,
+            KeyCode::Char('J') => self.keyboard_shift_card(0, 1).await?,
+            KeyCode::Char(',') => self.scroll_cards(-1),
+            KeyCode::Char('.') => self.scroll_cards(1),
+            KeyCode::Char('[') => self.switch_session_page(-1),
+            KeyCode::Char(']') => self.switch_session_page(1),
+            KeyCode::Char('w') => {
+                self.context_menu = None;
+                self.modal = Some(PromptModal::PageLayout);
+            }
+            KeyCode::Char('{') => self.cycle_focused_pane(-1),
+            KeyCode::Char('}') => self.cycle_focused_pane(1),
+            KeyCode::Char('p') => {
+                if let (Some(g), Some(tid)) =
+                    (self.active_group().cloned(), self.selected_task_id.clone())
+                {
+                    let currently_pinned = g
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.pinned)
+                        .unwrap_or(false);
+                    self.execute_context_action(ContextAction::SetPin {
+                        task_id: tid,
+                        pinned: !currently_pinned,
+                    })
+                    .await?;
+                }
+            }
+            KeyCode::Char('s') => self.keyboard_split_selected_into_focused_col().await?,
+            KeyCode::Char('u') => self.keyboard_unsplit_focused_pane().await?,
+            KeyCode::Char('<') => self.keyboard_move_focused_col(-1).await?,
+            KeyCode::Char('>') => self.keyboard_move_focused_col(1).await?,
+            KeyCode::Char('r') => {
+                if let (Some(g), Some(tid)) = (self.active_group(), self.selected_task_id.clone()) {
+                    if let Some(task) = g.tasks.iter().find(|t| t.id == tid) {
+                        self.modal = Some(PromptModal::RenameTask {
+                            task_id: tid,
+                            buffer: task.title.clone(),
+                        });
+                    }
+                }
+            }
+            KeyCode::Char('n') => {
+                self.open_spawn_modal(None);
+            }
+            KeyCode::Char('x') => {
+                if let Some(tid) = self.selected_task_id.clone() {
+                    self.prompt_confirm_close_task(&tid).await;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('i') => {
+                if let Some(sel) = self.selected_task_id.clone() {
+                    self.activate_or_preview_card(&sel).await?;
+                }
+                if self.focused_pane_task_id.is_some() {
+                    self.mode = InputMode::TerminalFocus;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_modal_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(mut modal) = self.modal.take() else {
+            return Ok(());
+        };
+
+        if let PromptModal::PageLayout = modal {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('w') => {
+                    return Ok(());
+                }
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => {
+                    self.switch_session_page(-1)
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => {
+                    self.switch_session_page(1)
+                }
+                _ => {}
+            }
+            self.modal = Some(modal);
+            return Ok(());
+        }
+
+        if let PromptModal::Keybindings = modal {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::F(1)
+            ) {
+                return Ok(());
+            }
+            self.modal = Some(modal);
+            return Ok(());
+        }
+
+        if let PromptModal::ConfirmClose {
+            target,
+            mut confirm_focused,
+        } = modal
+        {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    return Ok(());
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.perform_confirmed_close(target).await?;
+                    return Ok(());
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    let mut target = target;
+                    toggle_worktree_removal(&mut target);
+                    self.modal = Some(PromptModal::ConfirmClose {
+                        target,
+                        confirm_focused,
+                    });
+                    return Ok(());
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    confirm_focused = !confirm_focused;
+                    self.modal = Some(PromptModal::ConfirmClose {
+                        target,
+                        confirm_focused,
+                    });
+                    return Ok(());
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if confirm_focused {
+                        self.perform_confirmed_close(target).await?;
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    self.modal = Some(PromptModal::ConfirmClose {
+                        target,
+                        confirm_focused,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        if let PromptModal::Settings {
+            ref mut selected_row,
+        } = modal
+        {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('S') | KeyCode::Char('q') | KeyCode::F(2) => {
+                    return Ok(());
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                    *selected_row = (*selected_row + SETTINGS_ROWS - 1) % SETTINGS_ROWS;
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    *selected_row = (*selected_row + 1) % SETTINGS_ROWS;
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.adjust_setting(*selected_row, -1).await?;
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.adjust_setting(*selected_row, 1).await?;
+                }
+                _ => {}
+            }
+            self.modal = Some(modal);
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                return Ok(());
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                if let PromptModal::SpawnTask {
+                    active_field,
+                    use_worktree,
+                    ..
+                } = &mut modal
+                {
+                    *active_field = (*active_field + 1) % 6;
+                    if *active_field == 4 && !*use_worktree {
+                        *active_field = 5;
+                    }
+                }
+                self.modal = Some(modal);
+                return Ok(());
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if let PromptModal::SpawnTask {
+                    active_field,
+                    use_worktree,
+                    ..
+                } = &mut modal
+                {
+                    *active_field = (*active_field + 5) % 6;
+                    if *active_field == 4 && !*use_worktree {
+                        *active_field = 3;
+                    }
+                }
+                self.modal = Some(modal);
+                return Ok(());
+            }
+            KeyCode::Left => {
+                if let PromptModal::SpawnTask {
+                    ref mut agent_idx,
+                    active_field: 1,
+                    ..
+                } = modal
+                {
+                    *agent_idx = (*agent_idx + AGENT_CHOICES.len() - 1) % AGENT_CHOICES.len();
+                }
+                self.modal = Some(modal);
+                return Ok(());
+            }
+            KeyCode::Right => {
+                if let PromptModal::SpawnTask {
+                    ref mut agent_idx,
+                    active_field: 1,
+                    ..
+                } = modal
+                {
+                    *agent_idx = (*agent_idx + 1) % AGENT_CHOICES.len();
+                }
+                self.modal = Some(modal);
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                match modal {
+                    PromptModal::RenameTask { task_id, buffer } => {
+                        let trimmed = buffer.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let _ = self
+                                .client
+                                .request(&RpcRequest::UpdateTask(UpdateTaskParams {
+                                    task_id,
+                                    title: Some(trimmed),
+                                    status: None,
+                                    summary: None,
+                                    agent_id: None,
+                                    agent_pid: None,
+                                }))
+                                .await;
+                        }
+                    }
+                    PromptModal::RenameGroup { group_id, buffer } => {
+                        let trimmed = buffer.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let _ = self
+                                .client
+                                .request(&RpcRequest::RenameGroup {
+                                    group_id,
+                                    name: trimmed,
+                                })
+                                .await;
+                        }
+                    }
+                    PromptModal::NewGroup { name } => {
+                        let name = name.trim().to_string();
+                        // Start Main where the current group's Main is (or the TUI launch dir).
+                        let root_dir = self
+                            .active_group()
+                            .map(|g| g.root_dir.clone())
+                            .or_else(|| {
+                                std::env::current_dir()
+                                    .ok()
+                                    .map(|p| p.to_string_lossy().to_string())
+                            })
+                            .unwrap_or_else(|| ".".to_string());
+                        if !name.is_empty()
+                            && self
+                                .rpc(&RpcRequest::CreateGroup(CreateGroupParams {
+                                    name,
+                                    root_dir,
+                                    steward_title: None,
+                                    steward_agent: None,
+                                    steward_command: None,
+                                    rows: Some(24),
+                                    cols: Some(80),
+                                }))
+                                .await
+                                .is_some()
+                        {
+                            self.refresh_state_and_screens().await?;
+                            self.active_group_idx = self.groups.len().saturating_sub(1);
+                        }
+                    }
+                    PromptModal::SpawnTask {
+                        title,
+                        agent_idx,
+                        command,
+                        use_worktree,
+                        worktree,
+                        pin,
+                        placement,
+                        ..
+                    } => {
+                        if let Some(gid) = self.active_group().map(|g| g.id.clone()) {
+                            let agent_choice =
+                                AGENT_CHOICES.get(agent_idx).copied().unwrap_or("shell");
+                            let (agent_opt, prompt_opt, cmd_vec) = if agent_choice == "shell" {
+                                let cv = if command.trim().is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![
+                                        "/bin/sh".to_string(),
+                                        "-lc".to_string(),
+                                        command.trim().to_string(),
+                                    ]
+                                };
+                                (None, None, cv)
+                            } else {
+                                let pr = if command.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(command.trim().to_string())
+                                };
+                                (Some(agent_choice.to_string()), pr, Vec::new())
+                            };
+                            let wt = if !use_worktree || worktree.trim().is_empty() {
+                                None
+                            } else {
+                                Some(worktree.trim().to_string())
+                            };
+                            let effective_pin = pin || placement.is_some();
+                            // Pinned without an explicit spot → the page being viewed.
+                            let placement = placement.or_else(|| {
+                                effective_pin.then(|| self.active_page_append_target())
+                            });
+                            if let Some(RpcResponse::TaskSpawned { task }) = self
+                                .rpc(&RpcRequest::SpawnTask(SpawnTaskParams {
+                                    group_id: Some(gid.clone()),
+                                    parent_id: None,
+                                    title: if title.trim().is_empty() {
+                                        "worker".to_string()
+                                    } else {
+                                        title.trim().to_string()
+                                    },
+                                    summary: None,
+                                    agent: agent_opt,
+                                    prompt: prompt_opt,
+                                    command: cmd_vec,
+                                    cwd: None,
+                                    worktree: wt,
+                                    pin: effective_pin,
+                                    placement,
+                                    rows: Some(24),
+                                    cols: Some(80),
+                                }))
+                                .await
+                            {
+                                self.selected_task_id = Some(task.id.clone());
+                                if effective_pin {
+                                    self.focused_pane_task_id = Some(task.id);
+                                } else {
+                                    let _ = self.activate_or_preview_card(&task.id).await;
+                                }
+                            }
+                        }
+                    }
+                    PromptModal::Keybindings
+                    | PromptModal::Settings { .. }
+                    | PromptModal::ConfirmClose { .. }
+                    | PromptModal::PageLayout => {}
+                }
+                return Ok(());
+            }
+            KeyCode::Backspace => {
+                match &mut modal {
+                    PromptModal::RenameTask { buffer, .. }
+                    | PromptModal::RenameGroup { buffer, .. } => {
+                        buffer.pop();
+                    }
+                    PromptModal::NewGroup { name } => {
+                        name.pop();
+                    }
+                    PromptModal::SpawnTask {
+                        title,
+                        command,
+                        worktree,
+                        active_field,
+                        ..
+                    } => match *active_field {
+                        0 => {
+                            title.pop();
+                        }
+                        2 => {
+                            command.pop();
+                        }
+                        4 => {
+                            worktree.pop();
+                        }
+                        _ => {}
+                    },
+                    PromptModal::Keybindings
+                    | PromptModal::Settings { .. }
+                    | PromptModal::ConfirmClose { .. }
+                    | PromptModal::PageLayout => {}
+                }
+                self.modal = Some(modal);
+            }
+            KeyCode::Char(c) => {
+                match &mut modal {
+                    PromptModal::RenameTask { buffer, .. }
+                    | PromptModal::RenameGroup { buffer, .. } => {
+                        buffer.push(c);
+                    }
+                    PromptModal::NewGroup { name } => {
+                        name.push(c);
+                    }
+                    PromptModal::SpawnTask {
+                        title,
+                        agent_idx,
+                        command,
+                        use_worktree,
+                        worktree,
+                        pin,
+                        active_field,
+                        ..
+                    } => match *active_field {
+                        0 => title.push(c),
+                        1 if c == ' ' || c == 'l' => {
+                            *agent_idx = (*agent_idx + 1) % AGENT_CHOICES.len();
+                        }
+                        1 if c == 'h' => {
+                            *agent_idx =
+                                (*agent_idx + AGENT_CHOICES.len() - 1) % AGENT_CHOICES.len();
+                        }
+                        2 => command.push(c),
+                        3 if c == ' ' => {
+                            *use_worktree = !*use_worktree;
+                            if *use_worktree {
+                                if worktree.trim().is_empty() {
+                                    *worktree = worktree_slug(title);
+                                }
+                                *active_field = 4;
+                            }
+                        }
+                        4 => worktree.push(c),
+                        5 if c == ' ' => *pin = !*pin,
+                        _ => {}
+                    },
+                    PromptModal::Keybindings
+                    | PromptModal::Settings { .. }
+                    | PromptModal::ConfirmClose { .. }
+                    | PromptModal::PageLayout => {}
+                }
+                self.modal = Some(modal);
+            }
+            _ => {
+                self.modal = Some(modal);
+            }
+        }
+        Ok(())
+    }
+
+    async fn adjust_setting(&mut self, row: usize, dir: isize) -> Result<()> {
+        match row {
+            0 => {
+                let cur = THEMES.iter().position(|t| t.id == th().id).unwrap_or(0) as isize;
+                let next = &THEMES[(cur + dir).rem_euclid(THEMES.len() as isize) as usize];
+                set_theme(next.id);
+                let _ = self
+                    .client
+                    .request(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: Some(next.id.to_string()),
+                        pin_new_tasks: None,
+                    })
+                    .await;
+            }
+            1 => {
+                let cur_idx = IDLE_PRESETS_MS
+                    .iter()
+                    .position(|v| *v == self.prefs.idle_threshold_ms)
+                    .unwrap_or(1);
+                let next_idx =
+                    (cur_idx as isize + dir).rem_euclid(IDLE_PRESETS_MS.len() as isize) as usize;
+                let ms = IDLE_PRESETS_MS[next_idx];
+                self.prefs.idle_threshold_ms = ms;
+                let _ = self
+                    .client
+                    .request(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: Some(ms),
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: None,
+                    })
+                    .await;
+            }
+            2 => {
+                self.prefs.mouse_wheel_always_scrollback =
+                    !self.prefs.mouse_wheel_always_scrollback;
+            }
+            3 => {
+                self.prefs.auto_copy_selection = !self.prefs.auto_copy_selection;
+            }
+            4 => {
+                self.prefs.pin_new_tasks = !self.prefs.pin_new_tasks;
+                let _ = self
+                    .client
+                    .request(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: Some(self.prefs.pin_new_tasks),
+                    })
+                    .await;
+            }
+            5 => {
+                self.selection = None;
+                self.status_notice = Some("Selection cleared".to_string());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Mouse handling inside the page layout popup: drag mini panes to rearrange sessions across
+    /// pages (drop on the dashed box to create a page); click a page or pane to open it.
+    async fn handle_page_layout_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
+        let (x, y) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self
+                    .last_hit
+                    .layout_add_page_rect
+                    .is_some_and(|r| rect_contains(r, x, y))
+                {
+                    // Open a fresh empty page; it becomes real once something is pinned there.
+                    self.session_page = self.real_page_count();
+                    self.modal = None;
+                } else if let Some(p) = self
+                    .last_hit
+                    .layout_panes
+                    .iter()
+                    .find(|p| rect_contains(p.rect, x, y))
+                    .cloned()
+                {
+                    self.drag_source = Some(DragSource::SessionPane { task_id: p.task_id });
+                    self.drag_start_pos = Some((x, y));
+                    self.drop_preview = None;
+                } else if let Some(&(page, _)) = self
+                    .last_hit
+                    .layout_page_rects
+                    .iter()
+                    .find(|(_, r)| rect_contains(*r, x, y))
+                {
+                    self.session_page = page;
+                    self.modal = None;
+                } else if self
+                    .last_hit
+                    .layout_popup_rect
+                    .is_some_and(|r| !rect_contains(r, x, y))
+                {
+                    self.modal = None;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let (Some(_), Some((sx, sy)), Some(g)) = (
+                    self.drag_source.as_ref(),
+                    self.drag_start_pos,
+                    self.active_group().cloned(),
+                ) {
+                    if x.abs_diff(sx) >= 2 || y.abs_diff(sy) >= 1 {
+                        self.drop_preview = compute_layout_drop(&self.last_hit, &g, x, y);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let src = self.drag_source.take();
+                let moved = self
+                    .drag_start_pos
+                    .take()
+                    .is_some_and(|(sx, sy)| x.abs_diff(sx) >= 2 || y.abs_diff(sy) >= 1);
+                let preview = self.drop_preview.take();
+                let Some(DragSource::SessionPane { task_id }) = src else {
+                    return Ok(());
+                };
+                match preview {
+                    Some(DropPreview::Session { target, .. }) if moved => {
+                        if let Some(gid) = self.active_group().map(|g| g.id.clone()) {
+                            let _ = self
+                                .rpc(&RpcRequest::MoveSession {
+                                    group_id: gid,
+                                    task_id,
+                                    target,
+                                })
+                                .await;
+                            self.refresh_state_and_screens().await?;
+                        }
+                    }
+                    _ if !moved => {
+                        // Plain click on a mini pane: open its page and focus it.
+                        if let Some(p) = self.last_hit.layout_panes.iter().find(|p| p.task_id == task_id) {
+                            self.session_page = p.page;
+                        }
+                        self.focused_pane_task_id = Some(task_id.clone());
+                        self.selected_task_id = Some(task_id);
+                        self.modal = None;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Resize the two session areas separated by `handle` so the border follows the pointer.
+    /// Weights are renormalized to a ~10000 total for fine-grained ratios.
+    async fn apply_resize_drag(&mut self, handle: ResizeHandle, x: u16, y: u16) {
+        let Some(gidx) = self.groups.get(self.active_group_idx).map(|_| self.active_group_idx) else {
+            return;
+        };
+        let (pos, start, total, min) = match handle.kind {
+            ResizeKind::Columns { .. } => (
+                x,
+                handle.first.x,
+                handle.first.width + handle.second.width,
+                SESSION_MIN_RESIZE_WIDTH,
+            ),
+            ResizeKind::Panes { .. } => (
+                y,
+                handle.first.y,
+                handle.first.height + handle.second.height,
+                SESSION_MIN_RESIZE_HEIGHT,
+            ),
+        };
+        if total < min * 2 {
+            return;
+        }
+        let first_len = (pos + 1).saturating_sub(start).clamp(min, total - min);
+
+        let group = &mut self.groups[gidx];
+        let (col_index, weights): (Option<usize>, Vec<u16>) = {
+            let (mut ws, a, b, col_index): (Vec<f64>, usize, usize, Option<usize>) = match handle.kind {
+                ResizeKind::Columns { left, right } => {
+                    // Columns of every page plus a trailing entry for the preview column.
+                    let mut ws: Vec<f64> = group
+                        .session_columns
+                        .iter()
+                        .map(|c| c.weight.max(1) as f64)
+                        .collect();
+                    ws.push(group.preview_weight.max(1) as f64);
+                    (ws, left, right, None)
+                }
+                ResizeKind::Panes { col, upper } => match group.session_columns.get(col) {
+                    Some(c) => (
+                        c.panes.iter().map(|p| p.weight.max(1) as f64).collect(),
+                        upper,
+                        upper + 1,
+                        Some(col),
+                    ),
+                    None => return,
+                },
+            };
+            if a >= ws.len() || b >= ws.len() {
+                return;
+            }
+            let pair = ws[a] + ws[b];
+            ws[a] = pair * first_len as f64 / total as f64;
+            ws[b] = pair - ws[a];
+            let sum: f64 = ws.iter().sum();
+            let scaled = ws
+                .iter()
+                .map(|w| ((w * 10_000.0 / sum).round() as u16).clamp(1, 10_000))
+                .collect();
+            (col_index, scaled)
+        };
+
+        // Optimistic local update so the border tracks the pointer without waiting for a refresh.
+        match col_index {
+            None => {
+                for (c, w) in group.session_columns.iter_mut().zip(&weights) {
+                    c.weight = *w;
+                }
+                if let Some(w) = weights.get(group.session_columns.len()) {
+                    group.preview_weight = *w;
+                }
+            }
+            Some(ci) => {
+                if let Some(c) = group.session_columns.get_mut(ci) {
+                    for (p, w) in c.panes.iter_mut().zip(&weights) {
+                        p.weight = *w;
+                    }
+                }
+            }
+        }
+        let group_id = group.id.clone();
+        let _ = self
+            .client
+            .request(&RpcRequest::SetSessionWeights {
+                group_id,
+                col_index,
+                weights,
+            })
+            .await;
+    }
+
+    /// Flat card order of the active group (cards auto-wrap into rows by width).
+    fn card_order(&self) -> Vec<TaskId> {
+        self.active_group().map(card_flow).unwrap_or_default()
+    }
+
+    fn cards_per_row(&self) -> usize {
+        self.last_hit.cards_per_row.max(1)
+    }
+
+    /// Largest valid card-row scroll offset for the last rendered geometry.
+    fn max_card_scroll(&self) -> usize {
+        let total_rows = (self.card_order().len() + 1).div_ceil(self.cards_per_row());
+        total_rows.saturating_sub(self.last_hit.card_visible_rows.max(1))
+    }
+
+    fn scroll_cards(&mut self, delta: isize) {
+        let next = (self.card_scroll_col as isize + delta).max(0) as usize;
+        self.card_scroll_col = next.min(self.max_card_scroll());
+    }
+
+    /// Move the selection through the wrapped card flow: `dx` steps along the order, `dy` jumps a row.
+    fn move_card_selection(&mut self, dx: isize, dy: isize) {
+        let order = self.card_order();
+        if order.is_empty() {
+            return;
+        }
+        let per_row = self.cards_per_row();
+        let cur = self
+            .selected_task_id
+            .as_ref()
+            .and_then(|id| order.iter().position(|t| t == id))
+            .unwrap_or(0);
+        let next = (cur as isize + dx + dy * per_row as isize).clamp(0, order.len() as isize - 1)
+            as usize;
+        self.selected_task_id = Some(order[next].clone());
+        let row = next / per_row;
+        let visible = self.last_hit.card_visible_rows.max(1);
+        if row < self.card_scroll_col {
+            self.card_scroll_col = row;
+        } else if row >= self.card_scroll_col + visible {
+            self.card_scroll_col = row + 1 - visible;
+        }
+    }
+
+    /// Shift the selected card along the flat order (`H`/`L` by one, `K`/`J` by one row).
+    async fn keyboard_shift_card(&mut self, dx: isize, dy: isize) -> Result<()> {
+        let (Some(g), Some(tid)) = (self.active_group().cloned(), self.selected_task_id.clone())
+        else {
+            return Ok(());
+        };
+        let order = card_flow(&g);
+        let Some(cur) = order.iter().position(|t| t == &tid) else {
+            return Ok(());
+        };
+        let per_row = self.cards_per_row() as isize;
+        let dest = (cur as isize + dx + dy * per_row).clamp(0, order.len() as isize - 1) as usize;
+        if dest == cur {
+            return Ok(());
+        }
+        // `index` counts positions before removal, so moving forward needs one extra slot.
+        let index = if dest > cur { dest + 1 } else { dest };
+        let _ = self
+            .rpc(&RpcRequest::MoveCard {
+                group_id: g.id,
+                task_id: tid,
+                target: CardMoveTarget::ToRow { row: 0, index },
+            })
+            .await;
+        Ok(())
+    }
+
+    fn cycle_focused_pane(&mut self, delta: isize) {
+        let Some(g) = self.active_group() else {
+            return;
+        };
+        let mut flat: Vec<(usize, TaskId)> = g
+            .session_columns
+            .iter()
+            .enumerate()
+            .flat_map(|(c_idx, col)| col.panes.iter().map(move |p| (c_idx, p.task_id.clone())))
+            .collect();
+        if let Some(ref pid) = g.preview_task_id {
+            if !flat.iter().any(|(_, tid)| tid == pid) {
+                flat.push((g.session_columns.len(), pid.clone()));
+            }
+        }
+        if flat.is_empty() {
+            return;
+        }
+        let cur = self
+            .focused_pane_task_id
+            .as_ref()
+            .and_then(|id| flat.iter().position(|(_, t)| t == id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(flat.len() as isize) as usize;
+        let (col_idx, tid) = flat[next].clone();
+        self.focused_pane_task_id = Some(tid.clone());
+        self.selected_task_id = Some(tid);
+        self.ensure_session_col_visible(col_idx);
+    }
+
+    async fn keyboard_split_selected_into_focused_col(&mut self) -> Result<()> {
+        let Some(g) = self.active_group().cloned() else {
+            return Ok(());
+        };
+        let Some(sel_id) = self.selected_task_id.clone() else {
+            return Ok(());
+        };
+        if g.session_columns.is_empty() {
+            let _ = self
+                .rpc(&RpcRequest::SetPin {
+                    task_id: sel_id,
+                    pinned: true,
+                })
+                .await;
+            return Ok(());
+        }
+
+        let target_col = self
+            .focused_pane_task_id
+            .as_ref()
+            .and_then(|fid| {
+                g.session_columns
+                    .iter()
+                    .position(|c| c.panes.iter().any(|p| &p.task_id == fid))
+            })
+            .unwrap_or(0);
+
+        let final_col = if g.session_columns[target_col]
+            .panes
+            .iter()
+            .all(|p| p.task_id == sel_id)
+        {
+            if target_col > 0 {
+                target_col - 1
+            } else if target_col + 1 < g.session_columns.len() {
+                target_col + 1
+            } else {
+                return Ok(());
+            }
+        } else {
+            target_col
+        };
+
+        let pane_count = g.session_columns[final_col].panes.len();
+        if self
+            .rpc(&RpcRequest::MoveSession {
+                group_id: g.id,
+                task_id: sel_id.clone(),
+                target: SessionMoveTarget::SplitInColumn {
+                    col_index: final_col,
+                    pane_index: pane_count,
+                },
+            })
+            .await
+            .is_some()
+        {
+            self.focused_pane_task_id = Some(sel_id);
+        }
+        Ok(())
+    }
+
+    async fn keyboard_unsplit_focused_pane(&mut self) -> Result<()> {
+        let (Some(g), Some(fid)) =
+            (self.active_group().cloned(), self.focused_pane_task_id.clone())
+        else {
+            return Ok(());
+        };
+        let Some(col_idx) = g
+            .session_columns
+            .iter()
+            .position(|c| c.panes.iter().any(|p| p.task_id == fid))
+        else {
+            return Ok(());
+        };
+        if g.session_columns[col_idx].panes.len() <= 1 {
+            return Ok(());
+        }
+        let _ = self
+            .rpc(&RpcRequest::MoveSession {
+                group_id: g.id,
+                task_id: fid,
+                target: SessionMoveTarget::InsertColumn {
+                    col_index: col_idx + 1,
+                },
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn keyboard_move_focused_col(&mut self, delta: isize) -> Result<()> {
+        let (Some(g), Some(fid)) =
+            (self.active_group().cloned(), self.focused_pane_task_id.clone())
+        else {
+            return Ok(());
+        };
+        let Some(col_idx) = g
+            .session_columns
+            .iter()
+            .position(|c| c.panes.iter().any(|p| p.task_id == fid))
+        else {
+            return Ok(());
+        };
+        let new_col = if delta < 0 {
+            col_idx.saturating_sub(1)
+        } else {
+            (col_idx + 2).min(g.session_columns.len() + 1)
+        };
+        let _ = self
+            .rpc(&RpcRequest::MoveSession {
+                group_id: g.id,
+                task_id: fid,
+                target: SessionMoveTarget::InsertColumn { col_index: new_col },
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn handle_context_menu_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(mut menu) = self.context_menu.take() else {
+            return Ok(());
+        };
+        if menu.items.is_empty() {
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                return Ok(());
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                menu.selected = (menu.selected + menu.items.len() - 1) % menu.items.len();
+                self.context_menu = Some(menu);
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                menu.selected = (menu.selected + 1) % menu.items.len();
+                self.context_menu = Some(menu);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let action = menu.items[menu.selected].action.clone();
+                self.execute_context_action(action).await?;
+            }
+            _ => {
+                self.context_menu = Some(menu);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy the non-empty selection (if any) to the clipboard. Returns `true` when a selection existed.
+    fn copy_current_selection(&mut self) -> bool {
+        let Some(sel) = self.selection.as_ref().filter(|s| s.is_non_empty()) else {
+            return false;
+        };
+        let text = self
+            .screens
+            .get(&sel.task_id)
+            .map(|screen| extract_selected_text(screen, sel))
+            .unwrap_or_default();
+        self.status_notice = Some(if text.is_empty() {
+            "Nothing to copy".to_string()
+        } else if copy_to_system_clipboard(&text) {
+            format!("Copied {} chars", text.chars().count())
+        } else {
+            "Copy failed: no clipboard tool available".to_string()
+        });
+        true
+    }
+
+    async fn execute_context_action(&mut self, action: ContextAction) -> Result<()> {
+        self.context_menu = None;
+        match action {
+            ContextAction::CopySelection => {
+                self.copy_current_selection();
+            }
+            ContextAction::OpenNewSubtaskModal { placement } => {
+                self.open_spawn_modal(placement);
+            }
+            ContextAction::QuickSpawn {
+                agent,
+                placement,
+                promote_preview_task,
+            } => {
+                if let Some(prev_tid) = promote_preview_task {
+                    self.pin_to_active_page(prev_tid).await;
+                }
+                if let Some(g) = self.active_group().cloned() {
+                    let title = agent.clone().unwrap_or_else(|| "worker".to_string());
+                    let should_pin = placement.is_some() || self.prefs.pin_new_tasks;
+                    let placement =
+                        placement.or_else(|| should_pin.then(|| self.active_page_append_target()));
+                    if let Some(RpcResponse::TaskSpawned { task }) = self
+                        .rpc(&RpcRequest::SpawnTask(SpawnTaskParams {
+                            group_id: Some(g.id),
+                            parent_id: None,
+                            title,
+                            summary: None,
+                            agent,
+                            prompt: None,
+                            command: Vec::new(),
+                            cwd: None,
+                            worktree: None,
+                            pin: should_pin,
+                            placement: placement.clone(),
+                            rows: Some(24),
+                            cols: Some(80),
+                        }))
+                        .await
+                    {
+                        self.selected_task_id = Some(task.id.clone());
+                        if should_pin {
+                            self.focused_pane_task_id = Some(task.id.clone());
+                            self.mode = InputMode::TerminalFocus;
+                            self.refresh_state_and_screens().await?;
+                            if let Some(SessionMoveTarget::InsertColumn { col_index }) = placement {
+                                self.ensure_session_col_visible(col_index);
+                            }
+                        } else {
+                            self.activate_or_preview_card(&task.id).await?;
+                        }
+                    }
+                }
+            }
+            ContextAction::PreviewOrFocusTask { task_id } => {
+                self.activate_or_preview_card(&task_id).await?;
+            }
+            ContextAction::SetPin { task_id, pinned } => {
+                if pinned {
+                    self.pin_to_active_page(task_id.clone()).await;
+                } else {
+                    let _ = self
+                        .client
+                        .request(&RpcRequest::SetPin {
+                            task_id: task_id.clone(),
+                            pinned,
+                        })
+                        .await;
+                }
+                if pinned {
+                    self.focused_pane_task_id = Some(task_id);
+                }
+                self.refresh_state_and_screens().await?;
+            }
+            ContextAction::ClosePreview => {
+                if let Some(gid) = self.active_group().map(|g| g.id.clone()) {
+                    let _ = self
+                        .client
+                        .request(&RpcRequest::SetPreview {
+                            group_id: gid,
+                            task_id: None,
+                        })
+                        .await;
+                    self.refresh_state_and_screens().await?;
+                }
+            }
+            ContextAction::UnsplitPane { task_id, col_index } => {
+                if let Some(gid) = self.active_group().map(|g| g.id.clone()) {
+                    let _ = self
+                        .client
+                        .request(&RpcRequest::MoveSession {
+                            group_id: gid,
+                            task_id: task_id.clone(),
+                            target: SessionMoveTarget::InsertColumn {
+                                col_index: col_index + 1,
+                            },
+                        })
+                        .await;
+                    self.focused_pane_task_id = Some(task_id);
+                    self.refresh_state_and_screens().await?;
+                }
+            }
+            ContextAction::RenameTask {
+                task_id,
+                current_title,
+            } => {
+                self.modal = Some(PromptModal::RenameTask {
+                    task_id,
+                    buffer: current_title,
+                });
+            }
+            ContextAction::CloseTask { task_id } => {
+                self.prompt_confirm_close_task(&task_id).await;
+            }
+            ContextAction::RenameGroup {
+                group_id,
+                current_name,
+            } => {
+                self.modal = Some(PromptModal::RenameGroup {
+                    group_id,
+                    buffer: current_name,
+                });
+            }
+            ContextAction::CloseGroup { group_id } => {
+                self.prompt_confirm_close_group(&group_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Right-click menus: short labels, most-used first, destructive actions last, and nothing a
+    /// plain click already does (clicking a card previews / focuses it).
+    fn open_context_menu_at(&mut self, x: u16, y: u16) {
+        let item = |label: &str, action: ContextAction| ContextMenuItem {
+            label: label.to_string(),
+            action,
+        };
+
+        // 1. WorkGroup tab
+        for (tab_idx, rect) in &self.last_hit.tab_rects {
+            if rect_contains(*rect, x, y) {
+                if let Some(g) = self.groups.get(*tab_idx).cloned() {
+                    self.active_group_idx = *tab_idx;
+                    self.mode = InputMode::Normal;
+                    self.context_menu = Some(ContextMenu {
+                        anchor_x: x,
+                        anchor_y: y,
+                        title: g.name.clone(),
+                        items: vec![
+                            item(
+                                "New Task…",
+                                ContextAction::OpenNewSubtaskModal { placement: None },
+                            ),
+                            item(
+                                "Rename…",
+                                ContextAction::RenameGroup {
+                                    group_id: g.id.clone(),
+                                    current_name: g.name,
+                                },
+                            ),
+                            item("Close Group", ContextAction::CloseGroup { group_id: g.id }),
+                        ],
+                        selected: 0,
+                    });
+                }
+                return;
+            }
+        }
+
+        let Some(g) = self.active_group().cloned() else {
+            return;
+        };
+
+        // 2. `＋ New Task` card: one-click agents first, the full dialog last.
+        if let Some(add_rect) = self.last_hit.add_task_card_rect {
+            if rect_contains(add_rect, x, y) {
+                self.mode = InputMode::Normal;
+                let quick = |agent: Option<&str>| ContextAction::QuickSpawn {
+                    agent: agent.map(str::to_string),
+                    placement: None,
+                    promote_preview_task: None,
+                };
+                self.context_menu = Some(ContextMenu {
+                    anchor_x: x,
+                    anchor_y: y,
+                    title: "New Task".to_string(),
+                    items: vec![
+                        item("Claude", quick(Some("claude"))),
+                        item("Codex", quick(Some("codex"))),
+                        item("Antigravity", quick(Some("agy"))),
+                        item("OpenCode", quick(Some("opencode"))),
+                        item("Shell", quick(None)),
+                        item(
+                            "Custom…",
+                            ContextAction::OpenNewSubtaskModal { placement: None },
+                        ),
+                    ],
+                    selected: 0,
+                });
+                return;
+            }
+        }
+
+        let close_item = |task: &agstew_proto::TaskInfo| {
+            if task.role == TaskRole::Worker {
+                item(
+                    "Close",
+                    ContextAction::CloseTask {
+                        task_id: task.id.clone(),
+                    },
+                )
+            } else {
+                item(
+                    "Close Group",
+                    ContextAction::CloseGroup {
+                        group_id: g.id.clone(),
+                    },
+                )
+            }
+        };
+        let rename_item = |task: &agstew_proto::TaskInfo| {
+            item(
+                "Rename…",
+                ContextAction::RenameTask {
+                    task_id: task.id.clone(),
+                    current_title: task.title.clone(),
+                },
+            )
+        };
+
+        // 3. Task card
+        for card in &self.last_hit.cards {
+            if rect_contains(card.rect, x, y) {
+                self.mode = InputMode::Normal;
+                self.selected_task_id = Some(card.task_id.clone());
+                let Some(task) = g.tasks.iter().find(|t| t.id == card.task_id).cloned() else {
+                    return;
+                };
+                let items = vec![
+                    item(
+                        if task.pinned { "Unpin" } else { "Pin" },
+                        ContextAction::SetPin {
+                            task_id: task.id.clone(),
+                            pinned: !task.pinned,
+                        },
+                    ),
+                    rename_item(&task),
+                    close_item(&task),
+                ];
+                self.context_menu = Some(ContextMenu {
+                    anchor_x: x,
+                    anchor_y: y,
+                    title: format!("{} · {}", short_task_id(&task.id), task.title),
+                    items,
+                    selected: 0,
+                });
+                return;
+            }
+        }
+
+        // 4. Session pane (pinned or temporary preview)
+        for pane in &self.last_hit.panes {
+            if rect_contains(pane.outer_rect, x, y) {
+                self.mode = InputMode::Normal;
+                self.focused_pane_task_id = Some(pane.task_id.clone());
+                self.selected_task_id = Some(pane.task_id.clone());
+                let task = g.tasks.iter().find(|t| t.id == pane.task_id).cloned();
+
+                // Splitting a preview pane promotes it first: it becomes the last column of the
+                // active page, so Split Right goes right after it and Split Down splits inside it.
+                let active_page = self.session_page.min(self.real_page_count());
+                let (page, col_in_page) = if pane.is_preview {
+                    let n = g
+                        .session_columns
+                        .iter()
+                        .filter(|c| c.page as usize == active_page)
+                        .count();
+                    (active_page, n)
+                } else {
+                    page_position(&g, pane.col_index)
+                };
+                let target_col = if pane.is_preview {
+                    g.session_columns
+                        .iter()
+                        .filter(|c| c.page as usize <= active_page)
+                        .count()
+                } else {
+                    pane.col_index
+                };
+                let promote = pane.is_preview.then(|| pane.task_id.clone());
+
+                let mut items = Vec::new();
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.task_id == pane.task_id && s.is_non_empty())
+                {
+                    items.push(item("Copy", ContextAction::CopySelection));
+                }
+                items.push(item(
+                    "Split Right",
+                    ContextAction::QuickSpawn {
+                        agent: None,
+                        placement: Some(SessionMoveTarget::InsertColumnInPage {
+                            page,
+                            index: col_in_page + 1,
+                        }),
+                        promote_preview_task: promote.clone(),
+                    },
+                ));
+                items.push(item(
+                    "Split Down",
+                    ContextAction::QuickSpawn {
+                        agent: None,
+                        placement: Some(SessionMoveTarget::SplitInColumn {
+                            col_index: target_col,
+                            pane_index: pane.pane_index + 1,
+                        }),
+                        promote_preview_task: promote,
+                    },
+                ));
+                if pane.is_preview {
+                    items.push(item(
+                        "Pin",
+                        ContextAction::SetPin {
+                            task_id: pane.task_id.clone(),
+                            pinned: true,
+                        },
+                    ));
+                } else {
+                    if g.session_columns
+                        .get(pane.col_index)
+                        .is_some_and(|c| c.panes.len() > 1)
+                    {
+                        items.push(item(
+                            "Unsplit",
+                            ContextAction::UnsplitPane {
+                                task_id: pane.task_id.clone(),
+                                col_index: pane.col_index,
+                            },
+                        ));
+                    }
+                    items.push(item(
+                        "Unpin",
+                        ContextAction::SetPin {
+                            task_id: pane.task_id.clone(),
+                            pinned: false,
+                        },
+                    ));
+                }
+                if let Some(ref t) = task {
+                    items.push(rename_item(t));
+                }
+                if pane.is_preview {
+                    items.push(item("Close Preview", ContextAction::ClosePreview));
+                } else if let Some(ref t) = task {
+                    items.push(close_item(t));
+                }
+
+                let title = match task {
+                    Some(t) => format!("{} · {}", short_task_id(&t.id), t.title),
+                    None => pane.task_id.clone(),
+                };
+                self.context_menu = Some(ContextMenu {
+                    anchor_x: x,
+                    anchor_y: y,
+                    title,
+                    items,
+                    selected: 0,
+                });
+                break;
+            }
+        }
+    }
+
+    async fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
+        let x = mouse.column;
+        let y = mouse.row;
+
+        // Allow top-right menu buttons to toggle even while a modal is open
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if self.modal.is_none() && self.context_menu.is_none() {
+                if let Some(l_rect) = self.last_hit.layout_btn_rect {
+                    if rect_contains(l_rect, x, y) {
+                        self.modal = Some(PromptModal::PageLayout);
+                        return Ok(());
+                    }
+                }
+                if let Some(&(page, _)) = self
+                    .last_hit
+                    .session_page_tab_rects
+                    .iter()
+                    .find(|(_, r)| rect_contains(*r, x, y))
+                {
+                    self.session_page = page;
+                    return Ok(());
+                }
+            }
+            if let Some(d_rect) = self.last_hit.detach_btn_rect {
+                if rect_contains(d_rect, x, y) {
+                    self.should_quit = true;
+                    return Ok(());
+                }
+            }
+            if let Some(kb_rect) = self.last_hit.keybindings_btn_rect {
+                if rect_contains(kb_rect, x, y) {
+                    self.context_menu = None;
+                    if matches!(self.modal, Some(PromptModal::Keybindings)) {
+                        self.modal = None;
+                    } else {
+                        self.modal = Some(PromptModal::Keybindings);
+                    }
+                    return Ok(());
+                }
+            }
+            if let Some(st_rect) = self.last_hit.settings_btn_rect {
+                if rect_contains(st_rect, x, y) {
+                    self.context_menu = None;
+                    if matches!(self.modal, Some(PromptModal::Settings { .. })) {
+                        self.modal = None;
+                    } else {
+                        self.open_settings_modal();
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        if matches!(self.modal, Some(PromptModal::PageLayout)) {
+            return self.handle_page_layout_mouse(mouse).await;
+        }
+
+        if self.modal.is_some() {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if let Some(PromptModal::ConfirmClose { ref target, .. }) = self.modal.clone() {
+                    if let Some(c_rect) = self.last_hit.modal_confirm_btn_rect {
+                        if rect_contains(c_rect, x, y) {
+                            self.modal = None;
+                            self.perform_confirmed_close(target.clone()).await?;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(t_rect) = self.last_hit.modal_toggle_rect {
+                        if rect_contains(t_rect, x, y) {
+                            if let Some(PromptModal::ConfirmClose { target, .. }) = self.modal.as_mut() {
+                                toggle_worktree_removal(target);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if let Some(x_rect) = self.last_hit.modal_cancel_btn_rect {
+                        if rect_contains(x_rect, x, y) {
+                            self.modal = None;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Handle right-click context menu interactions when open
+        if self.context_menu.is_some() {
+            match mouse.kind {
+                MouseEventKind::Moved => {
+                    for (idx, item_rect) in &self.last_hit.context_item_rects {
+                        if rect_contains(*item_rect, x, y) {
+                            if let Some(ref mut m) = self.context_menu {
+                                m.selected = *idx;
+                            }
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let mut picked = None;
+                    for (idx, item_rect) in &self.last_hit.context_item_rects {
+                        if rect_contains(*item_rect, x, y) {
+                            picked = self
+                                .context_menu
+                                .as_ref()
+                                .and_then(|m| m.items.get(*idx))
+                                .map(|it| it.action.clone());
+                            break;
+                        }
+                    }
+                    if let Some(action) = picked {
+                        self.execute_context_action(action).await?;
+                        return Ok(());
+                    }
+                    // Clicked outside the menu: dismiss menu
+                    self.context_menu = None;
+                    return Ok(());
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.context_menu = None;
+                    self.open_context_menu_at(x, y);
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.open_context_menu_at(x, y);
+                return Ok(());
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // 1. Top tab clicks
+                for (tab_idx, rect) in &self.last_hit.tab_rects {
+                    if rect_contains(*rect, x, y) {
+                        self.active_group_idx = *tab_idx;
+                        self.mode = InputMode::Normal;
+                        self.card_scroll_col = 0;
+                        self.session_page = 0;
+                        self.selection = None;
+                        return Ok(());
+                    }
+                }
+                if let Some(plus_rect) = self.last_hit.new_tab_rect {
+                    if rect_contains(plus_rect, x, y) {
+                        self.mode = InputMode::Normal;
+                        self.open_new_group_modal();
+                        return Ok(());
+                    }
+                }
+
+                // 2. Upper `+ New Task` empty card click & task card clicks / drag start
+                if let Some(add_card_rect) = self.last_hit.add_task_card_rect {
+                    if rect_contains(add_card_rect, x, y) {
+                        self.mode = InputMode::Normal;
+                        self.open_spawn_modal(None);
+                        return Ok(());
+                    }
+                }
+
+                for card in self.last_hit.cards.clone() {
+                    if let Some(pin_rect) = card.pin_btn_rect {
+                        if rect_contains(pin_rect, x, y) {
+                            self.mode = InputMode::Normal;
+                            self.selected_task_id = Some(card.task_id.clone());
+                            let currently_pinned = self
+                                .active_group()
+                                .and_then(|g| g.tasks.iter().find(|t| t.id == card.task_id))
+                                .map(|t| t.pinned)
+                                .unwrap_or(false);
+                            self.execute_context_action(ContextAction::SetPin {
+                                task_id: card.task_id,
+                                pinned: !currently_pinned,
+                            })
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(cls_rect) = card.close_btn_rect {
+                        if rect_contains(cls_rect, x, y) {
+                            self.mode = InputMode::Normal;
+                            self.selected_task_id = Some(card.task_id.clone());
+                            self.prompt_confirm_close_task(&card.task_id).await;
+                            return Ok(());
+                        }
+                    }
+                    if rect_contains(card.rect, x, y) {
+                        self.mode = InputMode::Normal;
+                        self.selected_task_id = Some(card.task_id.clone());
+                        self.drag_source = Some(DragSource::Card {
+                            task_id: card.task_id.clone(),
+                        });
+                        self.drag_start_pos = Some((x, y));
+                        self.drop_preview = None;
+                        self.selection = None;
+                        return Ok(());
+                    }
+                }
+
+                // 3. Session borders: drag to resize columns / split panes
+                if let Some(handle) = self
+                    .last_hit
+                    .resize_handles
+                    .iter()
+                    .find(|h| rect_contains(h.rect, x, y))
+                    .copied()
+                {
+                    self.mode = InputMode::Normal;
+                    self.selection = None;
+                    self.resize_drag = Some(handle);
+                    return Ok(());
+                }
+
+                // 4. Lower pane header buttons / drag handle vs terminal body text selection
+                for pane in self.last_hit.panes.clone() {
+                    if let Some(pin_rect) = pane.pin_btn_rect {
+                        if rect_contains(pin_rect, x, y) {
+                            // Preview → Pin; pinned → Unpin.
+                            self.execute_context_action(ContextAction::SetPin {
+                                task_id: pane.task_id,
+                                pinned: pane.is_preview,
+                            })
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(cls_rect) = pane.close_btn_rect {
+                        if rect_contains(cls_rect, x, y) {
+                            if pane.is_preview {
+                                self.execute_context_action(ContextAction::ClosePreview)
+                                    .await?;
+                            } else {
+                                self.prompt_confirm_close_task(&pane.task_id).await;
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if rect_contains(pane.header_rect, x, y) {
+                        self.mode = InputMode::Normal;
+                        self.focused_pane_task_id = Some(pane.task_id.clone());
+                        self.selected_task_id = Some(pane.task_id.clone());
+                        if !pane.is_preview {
+                            self.drag_source = Some(DragSource::SessionPane {
+                                task_id: pane.task_id.clone(),
+                            });
+                            self.drag_start_pos = Some((x, y));
+                            self.drop_preview = None;
+                        }
+                        return Ok(());
+                    }
+                    if rect_contains(pane.inner_rect, x, y) {
+                        self.focused_pane_task_id = Some(pane.task_id.clone());
+                        self.selected_task_id = Some(pane.task_id.clone());
+                        self.mode = InputMode::TerminalFocus;
+                        let rel_col = x.saturating_sub(pane.inner_rect.x);
+                        let rel_row = y.saturating_sub(pane.inner_rect.y);
+                        self.selection = Some(PaneSelection {
+                            task_id: pane.task_id.clone(),
+                            anchor: (rel_col, rel_row),
+                            head: (rel_col, rel_row),
+                            dragging: true,
+                        });
+                        self.status_notice = None;
+                        return Ok(());
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(handle) = self.resize_drag {
+                    self.apply_resize_drag(handle, x, y).await;
+                    return Ok(());
+                }
+                // Active in-pane text selection drag
+                if let Some(ref mut sel) = self.selection {
+                    if sel.dragging {
+                        if let Some(pane) = self
+                            .last_hit
+                            .panes
+                            .iter()
+                            .find(|p| p.task_id == sel.task_id)
+                        {
+                            let clamped_x = x.clamp(
+                                pane.inner_rect.x,
+                                pane.inner_rect
+                                    .x
+                                    .saturating_add(pane.inner_rect.width.saturating_sub(1)),
+                            );
+                            let clamped_y = y.clamp(
+                                pane.inner_rect.y,
+                                pane.inner_rect
+                                    .y
+                                    .saturating_add(pane.inner_rect.height.saturating_sub(1)),
+                            );
+                            sel.head = (
+                                clamped_x.saturating_sub(pane.inner_rect.x),
+                                clamped_y.saturating_sub(pane.inner_rect.y),
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+
+                // Active card / pane-header layout drag
+                if let (Some(src), Some((sx, sy)), Some(g)) = (
+                    self.drag_source.clone(),
+                    self.drag_start_pos,
+                    self.active_group().cloned(),
+                ) {
+                    if x.abs_diff(sx) >= 2 || y.abs_diff(sy) >= 1 {
+                        self.drop_preview = compute_drop_preview(&self.last_hit, &g, &src, x, y);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.resize_drag.take().is_some() {
+                    return Ok(());
+                }
+                if let Some(ref mut sel) = self.selection {
+                    if sel.dragging {
+                        sel.dragging = false;
+                        if sel.is_non_empty() && self.prefs.auto_copy_selection {
+                            if let Some(screen) = self.screens.get(&sel.task_id) {
+                                let text = extract_selected_text(screen, sel);
+                                if !text.is_empty() && copy_to_system_clipboard(&text) {
+                                    self.status_notice =
+                                        Some(format!("Copied {} chars", text.chars().count()));
+                                }
+                            }
+                        } else if !sel.is_non_empty() {
+                            self.selection = None;
+                        }
+                        return Ok(());
+                    }
+                }
+
+                let src = self.drag_source.take();
+                self.drag_start_pos = None;
+                let preview = self.drop_preview.take();
+
+                match (src, preview, self.active_group().map(|g| g.id.clone())) {
+                    (Some(src), Some(preview), Some(gid)) => {
+                        let tid = match src {
+                            DragSource::Card { task_id } | DragSource::SessionPane { task_id } => {
+                                task_id
+                            }
+                        };
+                        match preview {
+                            DropPreview::Card { target, .. } => {
+                                let _ = self
+                                    .rpc(&RpcRequest::MoveCard {
+                                        group_id: gid,
+                                        task_id: tid,
+                                        target,
+                                    })
+                                    .await;
+                                self.refresh_state_and_screens().await?;
+                            }
+                            DropPreview::Session { target, .. } => {
+                                let _ = self
+                                    .rpc(&RpcRequest::MoveSession {
+                                        group_id: gid,
+                                        task_id: tid.clone(),
+                                        target,
+                                    })
+                                    .await;
+                                self.focused_pane_task_id = Some(tid);
+                                self.refresh_state_and_screens().await?;
+                            }
+                        }
+                    }
+                    // Simple click on a Task Card (without dragging): open in Temporary Preview Pane if unpinned,
+                    // or switch to its Pinned Session Pane if already pinned!
+                    (Some(DragSource::Card { task_id }), None, Some(_)) => {
+                        self.activate_or_preview_card(&task_id).await?;
+                        self.refresh_state_and_screens().await?;
+                    }
+                    _ => {}
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let is_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+
+                if rect_contains(self.last_hit.upper_zone_rect, x, y) {
+                    self.scroll_cards(if is_up { -1 } else { 1 });
+                    return Ok(());
+                }
+
+                // Vertical scroll inside a terminal session pane!
+                for pane in self.last_hit.panes.clone() {
+                    if rect_contains(pane.outer_rect, x, y) {
+                        let wants_app_mouse = !self.prefs.mouse_wheel_always_scrollback
+                            && !shift
+                            && self
+                                .screens
+                                .get(&pane.task_id)
+                                .map(|s| s.mouse_protocol)
+                                .unwrap_or(false);
+
+                        if wants_app_mouse {
+                            let col_1 = x
+                                .saturating_sub(pane.inner_rect.x)
+                                .saturating_add(1)
+                                .max(1);
+                            let row_1 = y
+                                .saturating_sub(pane.inner_rect.y)
+                                .saturating_add(1)
+                                .max(1);
+                            let btn = if is_up { 64 } else { 65 };
+                            let sgr = format!("\x1b[<{btn};{col_1};{row_1}M");
+                            let _ = self
+                                .rpc(&RpcRequest::WritePtyRaw {
+                                    task_id: pane.task_id.clone(),
+                                    data: sgr.into_bytes(),
+                                })
+                                .await;
+                        } else {
+                            let delta = if is_up { 5 } else { -5 };
+                            let _ = self
+                                .rpc(&RpcRequest::ScrollPty {
+                                    task_id: pane.task_id.clone(),
+                                    delta_lines: delta,
+                                })
+                                .await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl TuiApp {
+    /// Snapshot of everything the renderer needs for one frame.
+    fn render_view(&self) -> RenderView<'_> {
+        RenderView {
+            groups: &self.groups,
+            active_group_idx: self.active_group_idx,
+            selected_task_id: self.selected_task_id.as_deref(),
+            focused_pane_task_id: self.focused_pane_task_id.as_deref(),
+            mode: self.mode,
+            card_scroll_col: self.card_scroll_col,
+            session_page: self.session_page,
+            screens: &self.screens,
+            selection: self.selection.as_ref(),
+            prefs: &self.prefs,
+            drag_source: self.drag_source.as_ref(),
+            drop_preview: self.drop_preview.as_ref(),
+            modal: self.modal.as_ref(),
+            context_menu: self.context_menu.as_ref(),
+            status_notice: self.status_notice.as_deref(),
+        }
+    }
+
+    /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
+    fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+        let mut new_hit = HitMap::default();
+        terminal.draw(|f| {
+            new_hit = draw_workspace(f, &self.render_view());
+        })?;
+        self.last_hit = new_hit;
+        Ok(())
+    }
+
+    /// Refresh daemon state + screens, surfacing failures in the status bar instead of aborting.
+    async fn refresh_logging_errors(&mut self) {
+        if let Err(err) = self.refresh_state_and_screens().await {
+            append_log(
+                &self.socket_path,
+                LogFileKind::Tui,
+                "ERROR",
+                &format!("refresh error: {err:#}"),
+            );
+            self.status_notice = Some(format!("Refresh error: {err}"));
+        }
+    }
+
+    /// Route one terminal input event. Returns `true` when the caller should force a refresh
+    /// on the next tick (e.g. after a terminal resize).
+    async fn dispatch_event(&mut self, ev: Event) -> bool {
+        match ev {
+            Event::Key(k) => {
+                if let Err(err) = self.handle_key(k).await {
+                    append_log(
+                        &self.socket_path,
+                        LogFileKind::Tui,
+                        "ERROR",
+                        &format!("key handler error: {err:#}"),
+                    );
+                    self.status_notice = Some(format!("Error: {err}"));
+                }
+                let _ = self.refresh_state_and_screens().await;
+                false
+            }
+            Event::Mouse(m) => {
+                if let Err(err) = self.handle_mouse(m).await {
+                    append_log(
+                        &self.socket_path,
+                        LogFileKind::Tui,
+                        "ERROR",
+                        &format!("mouse handler error: {err:#}"),
+                    );
+                    self.status_notice = Some(format!("Error: {err}"));
+                }
+                false
+            }
+            Event::Resize(_, _) => true,
+            _ => false,
+        }
+    }
+}
+
+pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
+    install_panic_hook(
+        "tui",
+        socket_path.to_path_buf(),
+        Some(emergency_restore_terminal),
+    );
+    append_log(
+        socket_path,
+        LogFileKind::Tui,
+        "INFO",
+        &format!("attaching TUI to {}", socket_path.display()),
+    );
+
+    let client = UdsClient::connect(socket_path).await?;
+    let mut app = TuiApp::new(socket_path.to_path_buf(), client, initial_dir).await?;
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let kbd_enhanced = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
+    let _cleanup = TerminalCleanupGuard { kbd_enhanced };
+
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let tick_rate = Duration::from_millis(40);
+    let mut last_refresh = Instant::now() - tick_rate;
+
+    while !app.should_quit {
+        if last_refresh.elapsed() >= tick_rate {
+            app.refresh_logging_errors().await;
+            last_refresh = Instant::now();
+        }
+
+        app.draw_frame(&mut terminal)?;
+
+        if event::poll(Duration::from_millis(16))? && app.dispatch_event(event::read()?).await {
+            last_refresh = Instant::now() - tick_rate;
+        }
+    }
+
+    append_log(socket_path, LogFileKind::Tui, "INFO", "detached TUI cleanly");
+    Ok(())
+}
+
+/// Minimum column width / pane height (cells) a border drag can shrink a session area to.
+const SESSION_MIN_RESIZE_WIDTH: u16 = 12;
+const SESSION_MIN_RESIZE_HEIGHT: u16 = 4;
+
+/// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
+/// clear selection).
+const SETTINGS_ROWS: usize = 6;
+
+/// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
+/// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.
+const PREFIX_COMMANDS: &str = "nxrpsu<>HJKLgG";
+
+/// Suggested worktree name from a task title: lowercase ASCII, other runs become `-`.
+fn worktree_slug(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        "task".to_string()
+    } else {
+        out
+    }
+}
+
+/// Flip "also remove worktree" in a close confirmation (only meaningful when it has work).
+fn toggle_worktree_removal(target: &mut ConfirmCloseTarget) {
+    if let ConfirmCloseTarget::Task {
+        worktree: Some(wt), ..
+    } = target
+    {
+        if !wt.shared && wt.work.is_some() {
+            wt.remove = !wt.remove;
+        }
+    }
+}
+
+/// The `Ctrl-b` prefix key.
+fn is_prefix_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL
+}
+
+/// `Cmd+C` (reported as SUPER under the kitty keyboard protocol) or `Ctrl+Shift+C`.
+fn is_copy_chord(key: &KeyEvent) -> bool {
+    let is_c = matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
+    let m = key.modifiers;
+    is_c && (m.contains(KeyModifiers::SUPER)
+        || (m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_chord_matches_cmd_c_and_ctrl_shift_c_but_not_ctrl_c() {
+        assert!(is_copy_chord(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)));
+        assert!(is_copy_chord(&KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(!is_copy_chord(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!is_copy_chord(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn prefix_key_is_plain_ctrl_b() {
+        assert!(is_prefix_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        assert!(!is_prefix_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)));
+        assert!(!is_prefix_key(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+    }
+}

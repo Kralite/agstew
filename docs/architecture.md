@@ -1,0 +1,70 @@
+# System Architecture and Runtime Design (`agstew`)
+
+English | [简体中文](./architecture_zh.md)
+
+This document describes `agstew`'s client/server daemon architecture, crate boundaries, dual-path PTY output pipeline, and on-demand Git worktree isolation.
+
+---
+
+## 1. Client/Server Decoupling and the Daemon Model
+
+`agstew` compiles to a single binary that plays three roles: **Daemon (`agstew daemon run`)**, **TUI client (`agstew` / `agstew tui`)**, and **coordination CLI (`agstew spawn/watch/wait/...`)**:
+
+- **The daemon owns all persistent state**: every child-process PTY handle, the `vt100::Parser` virtual screen state machine, the ANSI-stripped plain-text log ring, the WorkGroup task tree, card order, and the split topology of the lower session area (including column widths and pane height ratios), as well as the event mailbox, all live in daemon memory (`agstew-core` + `agstew-server`).
+- **Stateless view client**: `agstew-tui` reads and writes state and terminal output solely through NDJSON protocol frames over a local Unix Domain Socket (default `~/.agstew/agstew.sock`). You can detach the TUI (`Ctrl-b q`) or close the terminal window at any time, and background agents and tasks keep running; run `agstew` again to restore the layout and screens within seconds. A future standalone desktop GUI client would connect the same way, as a peer protocol client.
+
+### Hot Reload (upgrade without losing sessions)
+
+`agstew reload` asks the running daemon to re-`exec` itself as the agstew binary you just ran (e.g. after `agstew install`), in the **same process**:
+
+1. The daemon serializes its whole state (groups, tasks, layout, mailboxes, settings, each pane's `vt100` screen and log ring) to `~/.agstew/handoff-<pid>.json`, and clears `FD_CLOEXEC` on every PTY master it owns.
+2. It `exec`s `agstew daemon run --resume <file>`. The pid is unchanged, so every pane process stays its child (exit codes are still reaped with `waitpid`) and every PTY master descriptor is inherited.
+3. The new binary rebuilds the engine from the file, re-attaches the PTYs (nudging full-screen apps to repaint) and serves the socket again.
+
+Shells and agents in the panes never notice. `agstew watch` streams and blocked `agstew wait` calls reconnect on their own (a normally finished watch ends with an explicit `WatchEnded` frame, so a dropped connection is recognisable), and the TUI reconnects on its next request. A daemon older than this feature can't hand off; run `agstew restart` once. `start` / `stop` / `restart` are the conventional lifecycle trio: `stop` (and therefore `restart` = stop + start) closes every session.
+
+### Background Lifecycle and Log Commands
+```bash
+agstew start            # Start the daemon if needed, then open the TUI (--no-tui: daemon only)
+agstew stop             # Stop the daemon (closing all sessions) and remove the socket file
+agstew restart          # stop + start: closes all sessions, then opens the TUI (--no-tui: daemon only)
+agstew reload           # Hot-reload onto this binary, KEEPING every session, then open the TUI (--no-tui: daemon only)
+agstew logs --daemon    # View background daemon logs (~/.agstew/logs/daemon.log)
+agstew logs --tui       # View TUI client logs (~/.agstew/logs/tui.log)
+agstew logs --crash     # View crash backtrace logs (~/.agstew/logs/crash.log)
+```
+
+---
+
+## 2. The Five Crates of the Cargo Workspace
+
+| Crate | Layer | Responsibilities and dependency constraints |
+|---|---|---|
+| `agstew-proto` | Protocol contract | Defines `WorkGroupInfo`, `TaskInfo`, `CardGridLayout`, `SessionColumn` / `PaneSlot`, `MailboxMessage`, `ScreenSnapshot`, `AgentAdapterInfo`, `DaemonSettings`, and `RpcRequest` / `RpcResponse`. Depends only on `serde`; no system I/O. |
+| `agstew-core` | Runtime engine | `engine.rs` (work group and task lifecycle, mailbox wake-ups), `agents/` (multi-vendor `AgentAdapter` plugins and registry), `layout.rs` (the single ordered card sequence, session columns, vertical splits, session pages and resize weights), `pty.rs` (`portable-pty` + `vt100`), `log_ring.rs` (plain-text log ring), `shims.rs` (per-pane `PATH` shim and `ZDOTDIR` proxy), `worktree.rs` (on-demand Git worktrees), `presets.rs` (default shell and launch-command resolution), `logging.rs` (`~/.agstew/logs/` diagnostic and crash logs). |
+| `agstew-server` | Transport service | Multi-connection local Unix Domain Socket server and async `UdsClient`, supporting regular request/response as well as long-lived `WatchEvents` event streams. |
+| `agstew-tui` | Terminal UI | A `ratatui` + `crossterm` client providing multi-work-group tabs, the two-area dynamic layout (width-wrapped card flow + paged session columns), mouse drag-and-drop with drop previews, border-drag resizing, color themes, and keystroke passthrough to terminals. It must never bypass the protocol layer to hold private business state. |
+| `agstew-cli` | Unified entry point | `clap`-based command-line entry, daemon auto-bootstrap, the `install` global installer, and millisecond-latency `shim` / `hook` entry points. |
+
+---
+
+## 3. Dual-Path PTY Output Pipeline
+
+Every task, whether a CLI agent or a plain `zsh`/`bash` script, runs in its own native pseudo-terminal (`portable-pty`). A background reader thread consumes the byte stream from the PTY master and writes it to two in-memory paths simultaneously:
+
+1. **VT100 screen grid path (for UI rendering)**
+   - Fed into `vt100::Parser`, which tracks exact characters, 16-color / 256-color / TrueColor RGB, bold/italic/underline/reverse attributes, and cursor position.
+   - When the TUI resizes the terminal or splits a column vertically, it automatically sends `ResizePty` to sync the underlying `TIOCSWINSZ`.
+2. **ANSI-stripped plain-text log ring path (for lightweight agent inspection)**
+   - The byte stream passes through a state-machine ANSI/CSI/OSC escape stripper that is UTF-8-safe across chunk boundaries (and correctly handles `\r` progress-bar overwrites and backspaces), then is stored line by line in a fixed-capacity ring buffer, `PlainTextLogRing` (500 lines by default).
+   - `agstew logs <task-id> --tail N` reads clean plain text directly from it, avoiding heavyweight screen snapshots entirely.
+
+---
+
+## 4. On-Demand Git Worktree Isolation
+
+- **Off by default**: newly created or spawned child tasks start directly in their WorkGroup's directory, which is the Main task's live working directory (a WorkGroup has no fixed path), with no extra branches or disk overhead.
+- **Explicit opt-in**: when the Git Worktree checkbox is ticked in the TUI new-task panel (the name is prefilled from the title), or `agstew spawn --worktree <name>` is passed on the CLI, `worktree.rs` locates the repository root of the task's directory, runs `git worktree add -b agstew/<slug>` under `<repo>/.agstew/worktrees/<slug>` (an existing worktree of that name is reused, and an existing `agstew/<slug>` branch is checked out instead of created), and starts the child task's PTY in that isolated worktree.
+- **Kept out of `git status`**: on creation, `/.agstew/` is appended to the repo-local `.git/info/exclude` (never committed; the tracked `.gitignore` is untouched).
+- **`.worktreeinclude`**: if the repo root has this file (gitignore syntax, e.g. `.env`), matching untracked/ignored files are copied from the main checkout into the new worktree so agents have local config.
+- **Cleanup on close**: closing a task in the TUI checks its worktree first. A clean worktree (no changed/untracked files and no commits since the branch was created) is removed together with its `agstew/<name>` branch automatically; one with work shows what it has and is kept unless you tick "also remove" (`r` / click); a worktree another open task still uses is always kept. On the CLI, `agstew kill <task-id> --cleanup-worktree` removes the worktree and its `agstew/` branch. Removal is limited to the managed `.agstew/worktrees/` prefix.

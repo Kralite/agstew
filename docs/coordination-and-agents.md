@@ -1,0 +1,98 @@
+# Steward–Worker Coordination Protocol and Multi-Vendor Agent Extension Architecture
+
+English | [简体中文](./coordination-and-agents_zh.md)
+
+This document describes `agstew`'s **plain-text event mailbox protocol**, its **single-binary dynamic context injection** mechanism, the 4 built-in adapters for mainstream agents (`claude`, `agy`, `codex`, `opencode`), and how to add support for new agents.
+
+---
+
+## 1. Plain-Text Event Mailbox
+
+When a worker calls `agstew report` or its child process exits, the Daemon **never automatically forces characters into the steward's PTY `stdin`** (which could interrupt the user's typing or accidentally trigger an interactive TUI menu). Instead, it writes a structured message to the target task's **plain-text event mailbox** and broadcasts it on the event bus; the steward then actively consumes it through its own mechanism:
+
+- **Streaming single-line wakeup via `agstew watch` (for Claude Code `Monitor`; lifecycle strictly bound to workers)**
+  - Each new report or child process exit prints a single line of plain text to `stdout` and flushes it immediately. `Monitor` then asynchronously interrupts and wakes the steward; the rest of the time it never blocks normal conversation between the user and the steward.
+  - **Exits automatically when workers are closed**: once all watched workers in the group have exited or been closed from the UI/CLI (`Close` / `agstew kill`), the Daemon ends the `watch` stream immediately, so the `agstew watch` process exits right away with `exit 0`, which in turn closes Claude Code's background `Monitor` (no lingering 30-minute timeout wait; pass `--persistent` if you want to watch indefinitely). A child process that **exits naturally** pushes an `exited` event; a worker **closed by the user** writes nothing to the mailbox and pushes no event, so the steward is not woken up just to comment on the closure (only the line marking the end of `Monitor` remains).
+- **`done` reports are delivered after output settles**: interactive agents (Claude Code in particular) often keep streaming a final answer after calling the `agstew report --status done` tool. To keep the steward from summarizing before the worker's final output is complete, `watch` / `wait` hold `status=done` reports until the sender's PTY has been silent for an idle threshold (up to 60s, `DONE_SETTLE_MAX_MS`) before delivering them; `blocked`, ordinary reports, `reply`, and `exited` events are still delivered immediately. The injected coordination prompt also establishes a convention: a worker must make `report --status done "<full final result>"` its **last step**, with the complete result in the message body, and use only `agstew update` for progress updates; the steward treats a worker as finished only on `status=done` or `exited`, and must confirm with `agstew status` that all dispatched workers are done before summarizing.
+- **One-shot exit wakeup via `agstew wait --any` (for Antigravity `agy` Background Task)**
+  - `agy` uses `run_command` (with `WaitMsBeforeAsync: 500`) to park `agstew wait --any` in the background task bar and ends the current turn normally. When any event arrives, the command prints plain text and exits with `exit 0`, directly triggering `agy`'s **Reactive Wakeup** (if active workers remain afterward, just park another one).
+  - When a worker is blocked and needs guidance from the steward, it runs `agstew report --status blocked "<question>"` and then likewise parks itself with `agstew wait`; the steward calls `agstew reply <task-id> "<answer>"` to wake the worker directly through the mailbox alone.
+- **Lightweight plain-text inspection**
+  - Prefer structured status: `agstew status` and `agstew inbox` (plain text on the order of tens of bytes).
+  - Fallback tail logs: `agstew logs <task-id> --tail 30` (reads clean plain text with ANSI escape sequences stripped; suited to ordinary shell build/test tasks that never call `report` themselves).
+- **Downstream dispatch decision (`reply` via mailbox vs. `send` to the terminal)**:
+  - `agstew status` explicitly prints each worker's `alive` (whether the process is alive) and `waiting_mailbox` (whether it is parked in `agstew wait`, or has reported `blocked` and is about to wait, i.e. is awaiting an answer):
+    1. **`waiting_mailbox=true`**: the worker is blocked waiting for guidance; the steward should call `agstew reply <task-id> "<answer>"` to wake it via the mailbox. A reply to a worker that reported `blocked` always goes to its mailbox, even if it has not reached `agstew wait` yet; the later `wait` returns it immediately.
+    2. **`alive=true` and `waiting_mailbox=false`**: an interactive worker (e.g. `agy` / `claude` / `codex` / `opencode` sitting at the input prompt after finishing its previous task, or one still running, where the sub-agent's own mechanism decides whether to steer or queue the new instruction); the steward should call `agstew send <task-id> "<new task>"` to submit directly to its terminal.
+       - **Adaptive submit-key resolution (supports custom shortcuts such as `cmd+enter`)**: `agstew` not only records the task's active `agent_id` when the pane Shim launches an agent (the registration expires automatically when that agent process exits, so the pane is treated as a plain shell again), but also, when running `agstew send` (and the automatic fallback forwarding of `reply`), uses the matching `AgentAdapter` to read the local keybinding config (Claude Code `~/.claude/keybindings.json`, Codex `~/.codex/config.toml`, OpenCode `~/.config/opencode/tui.json`, Antigravity `~/.gemini/antigravity-cli/keybindings.json`, or the env var `$AGSTEW_SUBMIT_KEY_<AGENT>` / `~/.agstew/submit_keys.json`). It sends the configured submit key (e.g. `cmd+enter` → Kitty CSI-u `\x1b[13;9u`, `ctrl+enter` → `\x1b[13;5u`, multi-step chords like `ctrl+x ctrl+s`) in a separate frame from the message body. `--submit-key <key>` can also override it explicitly.
+    3. **`alive=false`**: the one-shot command's child process has exited; call `agstew spawn` to launch a new worker.
+- **Hybrid real-time status awareness (protocol reports + PTY output activity)**:
+  - Beyond explicit `agstew update` / `agstew report` (e.g. `blocked` / `done`) and process exit-code detection, the Daemon tracks each PTY's output-activity timestamp in real time: whether steward or worker, as long as it is thinking (refreshing a terminal spinner) or running a command that keeps producing output, its card status automatically switches to `RUNNING`; once the terminal has been silent beyond a threshold (default `1.8s`, adjustable live from the TUI `Settings` menu) it falls back to `IDLE` (or keeps an already reported `DONE` / `BLOCKED`).
+
+### Environment Variables Injected into Managed Terminals
+Every PTY managed by `agstew` automatically receives the following context variables (CLI subcommands read them as defaults):
+- `AGSTEW_SOCKET`: path of the current Daemon's Unix Domain Socket
+- `AGSTEW_GROUP_ID`: ID of the owning group (e.g. `g1`)
+- `AGSTEW_TASK_ID`: current task ID (e.g. `g1.t1`)
+- `AGSTEW_PARENT_ID`: parent task ID (workers only)
+- `AGSTEW_ROLE`: `steward` (the coordinating main task) or `worker` (a subtask)
+
+**Task IDs are group-scoped**: every WorkGroup numbers its tasks from `t1` (the main task), and the full ID is `<group>.t<n>` (e.g. `g2.t3`), so IDs never collide across groups. The TUI shows the short form (`t3`). Every CLI command and RPC also accepts the short form: it is expanded with the command's own group, then `$AGSTEW_GROUP_ID` (set inside agstew panes), then a unique match across groups; a short ID that exists in several groups is rejected with a hint to pass the full ID or `-g`.
+
+**Pinning of spawned subtasks**: a subtask spawned from inside a task (an agent running `agstew spawn`, i.e. `$AGSTEW_TASK_ID` is set) stays **unpinned** by default, so it doesn't take over the user's session area; it appears as a card and can be previewed by clicking it. Tasks the user spawns from an outside terminal follow the TUI's "Pin New Tasks by Default" setting (on by default). `--pin` / `--no-pin` override either default.
+
+---
+
+## 2. Single-Binary Dynamic Context Injection (No External Skills)
+
+All coordination instruction templates are compiled directly into the `agstew` binary and stay in sync automatically as the binary is upgraded. No external static `SKILL.md` files are generated (so the global `/skills` list stays clean, and docs can never drift out of sync with the binary version). Running `agstew install` sets up the following:
+
+1. **Install onto the global `PATH`**: atomically installs `agstew` to `~/.local/bin/agstew`.
+2. **In-Pane PATH Shim**:
+   - The Daemon puts `~/.agstew/shims` first on the `PATH` only inside managed terminals (together with `~/.agstew/zdotdir`, which keeps `shims` first even after an interactive `zsh` has run the user's `~/.zshrc`); ordinary terminals on the host are completely unaffected.
+   - When the user types an agent command in a pane, `agstew shim <bin>` follows the matching `AgentAdapter`'s rules to append session-level system prompt arguments (or runtime config env vars) and `exec`s into the real process; `--help`, `--version`, and management subcommands such as `mcp` / `auth` are passed through unchanged.
+3. **Conditional `SessionStart` hook (for `agy`, which has no command-line system prompt flag)**:
+   - Interactive `agy` offers no command-line flag like `--append-system-prompt`, so `agstew install` non-destructively merges an `agstew-session-context` hook into `~/.gemini/config/hooks.json` that calls `agstew hook session-start`.
+   - When `agy` runs in a terminal outside `agstew`, `$AGSTEW_TASK_ID` is absent, so the hook just returns `{}` (zero context injected, zero tokens spent); when `agy` runs inside an `agstew` pane, the hook returns `injectSteps.systemMessage`, silently injecting the current identity and coordination conventions.
+
+---
+
+## 3. Built-In Adapter Matrix for 4 Mainstream Agents
+
+Run `agstew agents` to list all registered adapters along with local binary detection results:
+
+| Agent ID | Binary | Recommended Wakeup | Silent Context Injection |
+|---|---|---|---|
+| `claude` | `claude` | `Monitor` tool runs `agstew watch` as a background stream | Pane Shim appends `--append-system-prompt "<guide>"` |
+| `agy` | `agy` | Background Task (`WaitMsBeforeAsync: 500`) runs `agstew wait --any` | Conditional `SessionStart` hook injects a hidden `systemMessage` + pane Shim adds `--add-dir ~/.agstew` |
+| `codex` | `codex` | `agstew wait --any` / `agstew inbox` | Pane Shim appends `-c developer_instructions="<guide>"` |
+| `opencode` | `opencode` | `agstew wait --any` / `agstew inbox` | Pane Shim generates `~/.agstew/context/<task>-opencode.md` on the fly and non-destructively merges it into `"instructions"` in `OPENCODE_CONFIG_CONTENT` |
+
+---
+
+## 4. Two Ways to Add a New Agent
+
+### Option 1: Declarative JSON Extension (No Recompilation)
+Create a config file at `~/.agstew/agents/<id>.json`; the Daemon and CLI load it automatically and generate the corresponding pane `PATH` Shim:
+
+```json
+{
+  "id": "myagent",
+  "display_name": "My Custom Agent",
+  "binary": "myagent",
+  "aliases": ["ma"],
+  "system_prompt_flag": "--system-prompt",
+  "system_prompt_env": null,
+  "prompt_flag": "--prompt",
+  "submit_key": "enter",
+  "extra_args": [],
+  "passthrough_subcommands": ["auth", "config", "mcp"]
+}
+```
+
+Only `id` and `binary` are required; `submit_key` (e.g. `cmd+enter`, default `enter`) is the key `agstew send` uses to submit. Afterward, `agstew agents` shows `myagent [custom]`, and you can use `agstew spawn --agent myagent ...` or simply type `myagent` in a pane.
+
+### Option 2: Compile-Time Rust `AgentAdapter` Plugin
+1. Add `<vendor>.rs` under `crates/agstew-core/src/agents/` and implement the `AgentAdapter` trait (defining `id`, `display_name`, `binary_name`, `wakeup_strategy`, `injection_strategy`, `render_guide`, `build_direct_launch`, `prepare_shim_exec`, and optionally `aliases`, `passthrough_subcommands`, `resolve_submit_key`, `install_host_hooks` and `render_hook_output`).
+2. Register `Arc::new(<vendor>::VendorAdapter)` in `AgentRegistry::builtin_only()`.
+3. No changes are needed in the protocol layer (`agstew-proto`), TUI (`agstew-tui`), CLI (`agstew-cli`), or the Shim dispatch layer.

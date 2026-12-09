@@ -1,0 +1,98 @@
+# 主子协同协议与多厂商 Agent 扩展架构
+
+[English](./coordination-and-agents.md) | 简体中文
+
+本文档说明 `agstew` 的**纯文本事件信箱协议**、**单二进制动态上下文注入机制**、已内置的 4 家主流 Agent 适配器（`claude`、`agy`、`codex`、`opencode`），以及如何扩展接入新 Agent。
+
+---
+
+## 1. 纯文本事件信箱（Event Mailbox）
+
+子任务调用 `agstew report` 或子进程退出时，Daemon **绝不自动向主任务 PTY `stdin` 强塞字符**（避免打断用户打字或误触交互式 TUI 菜单），而是将结构化消息写入目标任务的**纯文本事件信箱**并广播到事件总线，由主任务按自身机制主动消费：
+
+- **流式单行唤醒 `agstew watch`（适配 Claude Code `Monitor`，生命周期与子任务严格绑定）**
+  - 每次有新汇报或子进程退出即向 `stdout` 输出单行纯文本并立即 `flush`，由 `Monitor` 异步中断唤醒主任务，平时不阻塞用户与主任务正常对话。
+  - **自动随子任务关闭而退出**：当工作组内被监听的子任务全部退出或在界面/命令行中被关闭（`Close` / `agstew kill`）时，Daemon 立即结束 `watch` 流，使 `agstew watch` 进程以 `exit 0` 立即退出，从而联动关闭 Claude Code 后台的 `Monitor`（不会残留 30 分钟超时等待；若需手动永久监听可传 `--persistent`）。子进程**自然退出**会推送 `exited` 事件；**用户主动关闭**子任务则不写信箱、不推送事件，避免主任务被唤醒后对"关闭"一事发表评论（只留下 `Monitor` 结束那一行）。
+- **`done` 汇报的输出落定（Settle）后再唤醒**：交互式 Agent（尤其 Claude Code）常在调用 `agstew report --status done` 工具后继续流式输出最终答复。为避免主任务在子任务最终输出完成前就开始总结，`watch` / `wait` 对 `status=done` 的汇报会先等待发送方 PTY 静默满一个空闲阈值（最长 60s，`DONE_SETTLE_MAX_MS`）再投递；`blocked`、普通汇报、`reply` 与 `exited` 事件仍立即投递。同时注入的协同提示词约定：子任务必须把 `report --status done "<完整最终结果>"` 作为**最后一步**且正文携带完整结果，进度更新只用 `agstew update`；主任务只有收到 `status=done` 或 `exited` 才视为子任务完成，总结前须用 `agstew status` 确认所有派发的子任务均已完成。
+- **单次退出唤醒 `agstew wait --any`（适配 Antigravity `agy` Background Task）**
+  - `agy` 通过 `run_command`（设 `WaitMsBeforeAsync: 500`）将 `agstew wait --any` 挂入后台任务栏并正常结束当前回合；任一事件到达时命令打印纯文本并 `exit 0`，直接触发 `agy` 的 **Reactive Wakeup** 自动唤醒（处理完后若仍有活跃子任务再续挂一条即可）。
+  - 子任务遇到阻塞需要请示主任务时，执行 `agstew report --status blocked "<问题>"` 后同样执行 `agstew wait` 挂起；主任务调用 `agstew reply <task-id> "<批复>"` 即通过纯信箱直接唤醒子任务。
+- **轻量纯文本巡检**
+  - 首选结构化状态：`agstew status` 与 `agstew inbox`（几十字节级纯文本）。
+  - 兜底尾部日志：`agstew logs <task-id> --tail 30`（读取剥离 ANSI 转义序列后的干净纯文本，适合不会主动调 `report` 的普通 Shell 构建/测试任务）。
+- **向下分发决策（`reply` 信箱批复 vs `send` 终端追派）**：
+  - `agstew status` 会显式输出每个子任务的 `alive`（进程是否存活）与 `waiting_mailbox`（是否正挂在 `agstew wait` 等批复，或已汇报 `blocked` 即将进入等待）：
+    1. **`waiting_mailbox=true`**：子任务正处于阻塞请示等待态，主任务应调用 `agstew reply <task-id> "<批复>"` 走纯信箱唤醒。对已汇报 `blocked` 的子任务，即使它还没进入 `agstew wait`，批复也一定进信箱，之后的 `wait` 会立即取到。
+    2. **`alive=true` 且 `waiting_mailbox=false`**：交互式子任务（如已完成上一轮任务停在输入提示符的 `agy` / `claude` / `codex` / `opencode`，或正在运行需要由子 Agent 自身机制决定 steer/排队的新指令），主任务应调用 `agstew send <task-id> "<新任务>"` 直接向其终端提交。
+       - **自适应发送键解析（适配用户自定义快捷键如 `cmd+enter`）**：`agstew` 不仅在窗格 Shim 启动 Agent 时自动登记该任务的活跃 `agent_id`（该 Agent 进程退出后登记自动失效，窗格恢复按普通 Shell 处理），还会在执行 `agstew send`（及 `reply` 自动兜底转发）时通过对应 `AgentAdapter` 自动读取本机快捷键配置（Claude Code `~/.claude/keybindings.json`、Codex `~/.codex/config.toml`、OpenCode `~/.config/opencode/tui.json`、Antigravity `~/.gemini/antigravity-cli/keybindings.json`，或环境变量 `$AGSTEW_SUBMIT_KEY_<AGENT>` / `~/.agstew/submit_keys.json`），将配置中的发送键（如 `cmd+enter` $\rightarrow$ Kitty CSI-u `\x1b[13;9u`、`ctrl+enter` $\rightarrow$ `\x1b[13;5u`、多步弦 `ctrl+x ctrl+s` 等）与正文分帧发送，也支持 `--submit-key <key>` 显式覆盖。
+    3. **`alive=false`**：一次性命令子进程已退出，需调用 `agstew spawn` 重新拉起新子任务。
+- **混合实时状态感知（协议上报 + PTY 输出流活跃度）**：
+  - 除显式 `agstew update` / `agstew report`（如 `blocked` / `done`）与进程退出码检测外，Daemon 实时追踪每个 PTY 的输出流活跃时间戳：无论主任务还是子任务，只要正在思考（刷新终端 Spinner）或执行命令持续产生输出，卡片状态即自动切换为 `RUNNING`；当终端静默超过阈值（默认 `1.8s`，可在 TUI `Settings` 菜单实时调节）后自动回落至 `IDLE`（或保持已上报的 `DONE` / `BLOCKED`）。
+
+### 注入托管终端的环境变量
+每个由 `agstew` 托管的 PTY 自动注入以下上下文变量（CLI 子命令会自动读取作为默认值）：
+- `AGSTEW_SOCKET`：当前 Daemon Unix Domain Socket 路径
+- `AGSTEW_GROUP_ID`：所属工作组 ID（如 `g1`）
+- `AGSTEW_TASK_ID`：当前任务 ID（如 `g1.t1`）
+- `AGSTEW_PARENT_ID`：父任务 ID（子任务具备）
+- `AGSTEW_ROLE`：`steward`（主任务管家）或 `worker`（子任务）
+
+**任务 ID 按工作组划分**：每个工作组的任务都从 `t1`（主任务）开始编号，完整 ID 为 `<组>.t<n>`（如 `g2.t3`），不同工作组之间不会串号。TUI 中只显示短编号（`t3`）。所有 CLI 命令与 RPC 也接受短编号：依次按命令自身的工作组、`$AGSTEW_GROUP_ID`（agstew 窗格内自动设置）、跨组唯一匹配进行补全；若短编号同时存在于多个工作组则报错，并提示使用完整 ID 或 `-g`。
+
+**派生子任务的 Pin 规则**：在任务内部拉起的子任务（Agent 执行 `agstew spawn`，即设置了 `$AGSTEW_TASK_ID`）默认**不 Pin**，不会挤占用户的会话区；它以卡片形式出现，点击即可临时预览。用户在外部终端执行 `agstew spawn` 创建的任务遵循 TUI 的「Pin New Tasks by Default」设置（默认开启）。`--pin` / `--no-pin` 可覆盖上述默认行为。
+
+---
+
+## 2. 单二进制动态上下文注入（无需外置 Skill）
+
+所有协同指令模板均直接编译在 `agstew` 二进制内部，随二进制升级自动同步，不生成任何外置静态 `SKILL.md` 文件（从而不污染全局 `/skills` 列表，也不存在文档与二进制版本脱节问题）。运行 `agstew install` 会完成以下配置：
+
+1. **安装至全局 `PATH`**：将 `agstew` 原子安装至 `~/.local/bin/agstew`。
+2. **窗格级 `PATH` 透明垫片（In-Pane PATH Shim）**：
+   - Daemon 仅在受控子终端内部将 `~/.agstew/shims` 置顶（并配合 `~/.agstew/zdotdir` 确保交互式 `zsh` 执行完用户 `~/.zshrc` 后依然保持 `shims` 优先，宿主机外部普通终端完全不受影响）。
+   - 用户在窗格内输入 Agent 命令时，`agstew shim <bin>` 自动按对应 `AgentAdapter` 的规则附加会话级系统提示词参数（或运行时配置环境变量）并 `exec` 替换为真身进程；遇到 `--help`、`--version` 或 `mcp` / `auth` 等管理子命令则原样透传。
+3. **条件触发的 `SessionStart` 启动钩子（针对无命令行系统提示词参数的 `agy`）**：
+   - `agy` 交互态不提供类似 `--append-system-prompt` 的命令行参数，因此 `agstew install` 会在 `~/.gemini/config/hooks.json` 中无损合并一条 `agstew-session-context` 钩子，调用 `agstew hook session-start`。
+   - 在 `agstew` 外部终端运行 `agy` 时，因不存在 `$AGSTEW_TASK_ID`，钩子直接返回 `{}`（零上下文注入、零 Token 消耗）；在 `agstew` 窗格内运行 `agy` 时，钩子自动返回 `injectSteps.systemMessage`，静默注入当前身份与协同规范。
+
+---
+
+## 3. 内置 4 家主流 Agent 适配矩阵
+
+可运行 `agstew agents` 查看所有已注册适配器及本机二进制检测结果：
+
+| Agent ID | 二进制 | 推荐唤醒方式 | 静默上下文注入实现 |
+|---|---|---|---|
+| `claude` | `claude` | `Monitor` 工具后台流式运行 `agstew watch` | 窗格 Shim 自动追加 `--append-system-prompt "<guide>"` |
+| `agy` | `agy` | Background Task (`WaitMsBeforeAsync: 500`) 运行 `agstew wait --any` | 条件 `SessionStart` 钩子注入隐藏 `systemMessage` + 窗格 Shim 补充 `--add-dir ~/.agstew` |
+| `codex` | `codex` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 自动追加 `-c developer_instructions="<guide>"` |
+| `opencode` | `opencode` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 动态生成 `~/.agstew/context/<task>-opencode.md` 并无损合并至 `OPENCODE_CONFIG_CONTENT` 的 `"instructions"` |
+
+---
+
+## 4. 扩展接入新 Agent 的两种方式
+
+### 方式一：免重新编译的声明式 JSON 扩展
+在 `~/.agstew/agents/<id>.json` 新建配置文件，Daemon 与 CLI 会自动加载并生成对应的窗格 `PATH` Shim：
+
+```json
+{
+  "id": "myagent",
+  "display_name": "My Custom Agent",
+  "binary": "myagent",
+  "aliases": ["ma"],
+  "system_prompt_flag": "--system-prompt",
+  "system_prompt_env": null,
+  "prompt_flag": "--prompt",
+  "submit_key": "enter",
+  "extra_args": [],
+  "passthrough_subcommands": ["auth", "config", "mcp"]
+}
+```
+
+其中只有 `id` 与 `binary` 必填；`submit_key`（如 `cmd+enter`，默认 `enter`）是 `agstew send` 提交消息时使用的发送键。创建后执行 `agstew agents` 即可看到 `myagent [custom]`，并可直接使用 `agstew spawn --agent myagent ...` 或在窗格内直接敲 `myagent`。
+
+### 方式二：Rust 编译期 `AgentAdapter` 插件扩展
+1. 在 `crates/agstew-core/src/agents/` 下新增 `<vendor>.rs` 并实现 `AgentAdapter` Trait（定义 `id`、`display_name`、`binary_name`、`wakeup_strategy`、`injection_strategy`、`render_guide`、`build_direct_launch`、`prepare_shim_exec`，以及可选的 `aliases`、`passthrough_subcommands`、`resolve_submit_key`、`install_host_hooks` 与 `render_hook_output`）。
+2. 在 `AgentRegistry::builtin_only()` 中注册 `Arc::new(<vendor>::VendorAdapter)`。
+3. 协议层（`agstew-proto`）、TUI（`agstew-tui`）、CLI（`agstew-cli`）与 Shim 分发层均无需修改。

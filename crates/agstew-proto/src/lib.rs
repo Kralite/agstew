@@ -1,0 +1,659 @@
+use serde::{Deserialize, Serialize};
+
+pub type GroupId = String;
+pub type TaskId = String;
+
+pub const ENV_SOCKET: &str = "AGSTEW_SOCKET";
+pub const ENV_GROUP_ID: &str = "AGSTEW_GROUP_ID";
+pub const ENV_TASK_ID: &str = "AGSTEW_TASK_ID";
+pub const ENV_PARENT_ID: &str = "AGSTEW_PARENT_ID";
+pub const ENV_ROLE: &str = "AGSTEW_ROLE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRole {
+    Steward,
+    Worker,
+}
+
+impl TaskRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Steward => "steward",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Running,
+    Idle,
+    Blocked,
+    Done,
+    Exited,
+}
+
+impl TaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Exited => "exited",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" | "working" | "active" => Some(Self::Running),
+            "idle" | "waiting" | "ready" => Some(Self::Idle),
+            "blocked" | "stuck" | "need_input" => Some(Self::Blocked),
+            "done" | "completed" | "finished" | "ok" => Some(Self::Done),
+            "exited" | "stopped" | "dead" => Some(Self::Exited),
+            _ => None,
+        }
+    }
+}
+
+/// Extensible agent identifier (e.g. "shell", "claude", "agy", "codex", "opencode", or any custom adapter id).
+pub type AgentId = String;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAdapterInfo {
+    pub id: AgentId,
+    pub display_name: String,
+    pub binary: String,
+    pub aliases: Vec<String>,
+    pub wakeup_strategy: String,
+    pub injection_strategy: String,
+    #[serde(default = "default_submit_key")]
+    pub submit_key: String,
+    pub builtin: bool,
+}
+
+fn default_submit_key() -> String {
+    "enter".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    pub id: TaskId,
+    pub group_id: GroupId,
+    pub parent_id: Option<TaskId>,
+    pub role: TaskRole,
+    pub title: String,
+    pub status: TaskStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    pub command: Vec<String>,
+    pub cwd: String,
+    pub worktree_name: Option<String>,
+    pub worktree_path: Option<String>,
+    pub pinned: bool,
+    pub unread_count: usize,
+    #[serde(default = "default_true")]
+    pub alive: bool,
+    #[serde(default)]
+    pub waiting_on_mailbox: bool,
+    pub exit_code: Option<i32>,
+    pub created_at_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardGridLayout {
+    pub rows: Vec<Vec<TaskId>>,
+    pub preferred_rows: usize,
+}
+
+impl Default for CardGridLayout {
+    fn default() -> Self {
+        Self {
+            rows: vec![Vec::new(), Vec::new()],
+            preferred_rows: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSlot {
+    pub task_id: TaskId,
+    pub weight: u16,
+}
+
+impl PaneSlot {
+    pub fn new(task_id: TaskId) -> Self {
+        Self {
+            task_id,
+            weight: 100,
+        }
+    }
+}
+
+fn default_layout_weight() -> u16 {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionColumn {
+    pub panes: Vec<PaneSlot>,
+    /// Relative width among the session columns of the same page (default 100; changed by
+    /// dragging column borders).
+    #[serde(default = "default_layout_weight")]
+    pub weight: u16,
+    /// 0-based page this column belongs to. The lower track shows one page at a time; columns
+    /// are kept sorted by page and page numbers are dense (`0..page_count`).
+    #[serde(default)]
+    pub page: u32,
+}
+
+impl SessionColumn {
+    pub fn new(panes: Vec<PaneSlot>) -> Self {
+        Self {
+            panes,
+            weight: default_layout_weight(),
+            page: 0,
+        }
+    }
+}
+
+impl Default for SessionColumn {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkGroupInfo {
+    pub id: GroupId,
+    pub name: String,
+    pub root_dir: String,
+    pub steward_id: TaskId,
+    pub tasks: Vec<TaskInfo>,
+    pub card_grid: CardGridLayout,
+    pub session_columns: Vec<SessionColumn>,
+    #[serde(default)]
+    pub preview_task_id: Option<TaskId>,
+    /// Relative width of the temporary preview column (same scale as `SessionColumn.weight`).
+    #[serde(default = "default_layout_weight")]
+    pub preview_weight: u16,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardMoveTarget {
+    /// Insert into existing row `row` at `index`, collapsing any empty rows afterward
+    /// and updating `preferred_rows` to the resulting row count.
+    ToRow { row: usize, index: usize },
+    /// Create a brand-new row at the bottom containing this card and update `preferred_rows`.
+    ToNewBottomRow,
+    /// Create a brand-new row at the top containing this card and update `preferred_rows`.
+    ToNewTopRow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionMoveTarget {
+    /// Insert task as a standalone full-height column before global column `col_index`
+    /// (joining that column's page; `col_index == len` appends to the last page).
+    InsertColumn { col_index: usize },
+    /// Insert task as a standalone column at position `index` within page `page`
+    /// (`page == page_count` creates a new last page).
+    InsertColumnInPage { page: usize, index: usize },
+    /// Stack task vertically inside `col_index` at `pane_index` (creating or reordering a vertical split).
+    SplitInColumn { col_index: usize, pane_index: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxKind {
+    Report,
+    Reply,
+    Exited,
+}
+
+impl MailboxKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Reply => "reply",
+            Self::Exited => "exited",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxMessage {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub group_id: GroupId,
+    pub from_task_id: TaskId,
+    pub from_title: String,
+    pub to_task_id: TaskId,
+    pub kind: MailboxKind,
+    pub status: TaskStatus,
+    pub body: String,
+    pub read: bool,
+}
+
+impl MailboxMessage {
+    pub fn format_plain_line(&self) -> String {
+        let clean_body = self.body.replace(['\r', '\n'], " ");
+        format!(
+            "[seq={}] event={} from={}({}) to={} status={} | {}",
+            self.seq,
+            self.kind.as_str(),
+            self.from_task_id,
+            self.from_title,
+            self.to_task_id,
+            self.status.as_str(),
+            clean_body.trim()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "t", content = "c", rename_all = "snake_case")]
+pub enum TermColor {
+    #[default]
+    Default,
+    Idx(u8),
+    Rgb(u8, u8, u8),
+}
+
+pub const CELL_BOLD: u8 = 1 << 0;
+pub const CELL_ITALIC: u8 = 1 << 1;
+pub const CELL_UNDERLINE: u8 = 1 << 2;
+pub const CELL_INVERSE: u8 = 1 << 3;
+pub const CELL_DIM: u8 = 1 << 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRun {
+    pub text: String,
+    pub width: u16,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSnapshot {
+    pub task_id: TaskId,
+    pub rows: u16,
+    pub cols: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub hide_cursor: bool,
+    #[serde(default)]
+    pub scrollback_offset: usize,
+    #[serde(default)]
+    pub alternate_screen: bool,
+    #[serde(default)]
+    pub mouse_protocol: bool,
+    pub lines: Vec<Vec<ScreenRun>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSettings {
+    pub idle_threshold_ms: u64,
+    /// TUI color theme id (`slate`, `ocean`, `violet`, `dusk`, `classic`, `mono`); shared by every TUI client.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Pin tasks the user creates (TUI, or `agstew spawn` from an outside terminal) by default.
+    /// Subtasks spawned from inside a task (agents) always default to unpinned.
+    #[serde(default = "default_true")]
+    pub pin_new_tasks: bool,
+}
+
+
+fn default_theme() -> String {
+    "slate".to_string()
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        Self {
+            idle_threshold_ms: 1800,
+            theme: default_theme(),
+            pin_new_tasks: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGroupParams {
+    pub name: String,
+    pub root_dir: String,
+    pub steward_title: Option<String>,
+    pub steward_agent: Option<AgentId>,
+    pub steward_command: Option<Vec<String>>,
+    pub rows: Option<u16>,
+    pub cols: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnTaskParams {
+    pub group_id: Option<GroupId>,
+    pub parent_id: Option<TaskId>,
+    pub title: String,
+    pub summary: Option<String>,
+    pub agent: Option<AgentId>,
+    pub prompt: Option<String>,
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    pub worktree: Option<String>,
+    pub pin: bool,
+    #[serde(default)]
+    pub placement: Option<SessionMoveTarget>,
+    pub rows: Option<u16>,
+    pub cols: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTaskParams {
+    pub task_id: TaskId,
+    pub title: Option<String>,
+    pub status: Option<TaskStatus>,
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    /// PID of the process that registered `agent_id` (sent by the in-pane shim, which `exec`s
+    /// into the agent so the PID is the agent's). Once that process is gone the registration
+    /// expires and the pane is treated as a plain shell again.
+    #[serde(default)]
+    pub agent_pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportTaskParams {
+    pub from_task_id: TaskId,
+    pub to_task_id: Option<TaskId>,
+    pub status: Option<TaskStatus>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTaskParams {
+    pub from_task_id: Option<TaskId>,
+    pub to_task_id: TaskId,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitEventsParams {
+    pub target_task_id: Option<TaskId>,
+    pub group_id: Option<GroupId>,
+    pub filter_from_task_id: Option<TaskId>,
+    pub wait_all_children: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "params", rename_all = "snake_case")]
+pub enum RpcRequest {
+    Ping,
+    GetState {
+        group_id: Option<GroupId>,
+    },
+    CreateGroup(CreateGroupParams),
+    RenameGroup {
+        group_id: GroupId,
+        name: String,
+    },
+    CloseGroup {
+        group_id: GroupId,
+    },
+    SpawnTask(SpawnTaskParams),
+    UpdateTask(UpdateTaskParams),
+    ReportTask(ReportTaskParams),
+    ReplyTask(ReplyTaskParams),
+    GetInbox {
+        task_id: TaskId,
+        mark_read: bool,
+    },
+    WaitEvents(WaitEventsParams),
+    WatchEvents {
+        group_id: Option<GroupId>,
+        target_task_id: Option<TaskId>,
+        #[serde(default)]
+        filter_from_task_id: Option<TaskId>,
+        #[serde(default)]
+        persistent: bool,
+    },
+    GetLogs {
+        task_id: TaskId,
+        tail: usize,
+    },
+    SendInput {
+        task_id: TaskId,
+        text: String,
+        press_enter: bool,
+        #[serde(default)]
+        submit_key_override: Option<String>,
+    },
+    WritePtyRaw {
+        task_id: TaskId,
+        data: Vec<u8>,
+    },
+    ResizePty {
+        task_id: TaskId,
+        rows: u16,
+        cols: u16,
+    },
+    ScrollPty {
+        task_id: TaskId,
+        delta_lines: i32,
+    },
+    GetScreens {
+        task_ids: Vec<TaskId>,
+    },
+    GetSettings,
+    UpdateSettings {
+        idle_threshold_ms: Option<u64>,
+        group_id: Option<GroupId>,
+        preferred_card_rows: Option<usize>,
+        /// New TUI theme id (see `DaemonSettings::theme`).
+        #[serde(default)]
+        theme: Option<String>,
+        /// See `DaemonSettings::pin_new_tasks`.
+        #[serde(default)]
+        pin_new_tasks: Option<bool>,
+    },
+    SetPin {
+        task_id: TaskId,
+        pinned: bool,
+    },
+    SetPreview {
+        group_id: GroupId,
+        task_id: Option<TaskId>,
+    },
+    MoveCard {
+        group_id: GroupId,
+        task_id: TaskId,
+        target: CardMoveTarget,
+    },
+    MoveSession {
+        group_id: GroupId,
+        task_id: TaskId,
+        target: SessionMoveTarget,
+    },
+    /// Set relative sizes in the lower session track: column widths when `col_index` is `None`,
+    /// otherwise the heights of the vertically split panes inside column `col_index`.
+    /// `weights` must have one entry per column / pane (each clamped to `1..=10000`); for column
+    /// widths, one extra trailing entry sets the temporary preview column's width.
+    SetSessionWeights {
+        group_id: GroupId,
+        col_index: Option<usize>,
+        weights: Vec<u16>,
+    },
+    KillTask {
+        task_id: TaskId,
+        cleanup_worktree: bool,
+    },
+    /// Live restart: the daemon re-`exec`s itself (optionally as `exe`, e.g. a freshly installed
+    /// binary) in the same process, keeping every PTY and all state. Answered with `Ok` first.
+    LiveRestart {
+        #[serde(default)]
+        exe: Option<String>,
+    },
+    /// Inspect a task's Git worktree before closing it (answered with `WorktreeStatus`).
+    WorktreeStatus {
+        task_id: TaskId,
+    },
+    Shutdown,
+}
+
+/// Task ids are group-scoped: `<group>.t<n>` (e.g. `g2.t1`), numbered from `t1` in every group.
+/// The part after the last `.` is the short id shown in the UI.
+pub fn short_task_id(id: &str) -> &str {
+    id.rsplit_once('.').map_or(id, |(_, short)| short)
+}
+
+impl RpcRequest {
+    /// Visit every task id carried by this request together with the request's own group (if
+    /// any), so clients/servers can expand short ids like `t3` into full ids like `g2.t3`.
+    pub fn for_each_task_id(
+        &mut self,
+        mut f: impl FnMut(&mut TaskId, Option<&str>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self {
+            Self::SpawnTask(p) => {
+                if let Some(pid) = p.parent_id.as_mut() {
+                    f(pid, p.group_id.as_deref())?;
+                }
+            }
+            Self::UpdateTask(p) => f(&mut p.task_id, None)?,
+            Self::ReportTask(p) => {
+                f(&mut p.from_task_id, None)?;
+                if let Some(t) = p.to_task_id.as_mut() {
+                    f(t, None)?;
+                }
+            }
+            Self::ReplyTask(p) => {
+                if let Some(t) = p.from_task_id.as_mut() {
+                    f(t, None)?;
+                }
+                f(&mut p.to_task_id, None)?;
+            }
+            Self::WaitEvents(p) => {
+                let g = p.group_id.clone();
+                if let Some(t) = p.target_task_id.as_mut() {
+                    f(t, g.as_deref())?;
+                }
+                if let Some(t) = p.filter_from_task_id.as_mut() {
+                    f(t, g.as_deref())?;
+                }
+            }
+            Self::WatchEvents {
+                group_id,
+                target_task_id,
+                filter_from_task_id,
+                ..
+            } => {
+                if let Some(t) = target_task_id.as_mut() {
+                    f(t, group_id.as_deref())?;
+                }
+                if let Some(t) = filter_from_task_id.as_mut() {
+                    f(t, group_id.as_deref())?;
+                }
+            }
+            Self::GetInbox { task_id, .. }
+            | Self::GetLogs { task_id, .. }
+            | Self::SendInput { task_id, .. }
+            | Self::WritePtyRaw { task_id, .. }
+            | Self::ResizePty { task_id, .. }
+            | Self::ScrollPty { task_id, .. }
+            | Self::SetPin { task_id, .. }
+            | Self::KillTask { task_id, .. }
+            | Self::WorktreeStatus { task_id } => f(task_id, None)?,
+            Self::SetPreview { group_id, task_id } => {
+                if let Some(t) = task_id.as_mut() {
+                    f(t, Some(group_id))?;
+                }
+            }
+            Self::MoveCard {
+                group_id, task_id, ..
+            }
+            | Self::MoveSession {
+                group_id, task_id, ..
+            } => f(task_id, Some(group_id))?,
+            Self::GetScreens { task_ids } => {
+                for t in task_ids {
+                    f(t, None)?;
+                }
+            }
+            Self::Ping
+            | Self::GetState { .. }
+            | Self::CreateGroup(_)
+            | Self::RenameGroup { .. }
+            | Self::CloseGroup { .. }
+            | Self::GetSettings
+            | Self::UpdateSettings { .. }
+            | Self::SetSessionWeights { .. }
+            | Self::LiveRestart { .. }
+            | Self::Shutdown => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum RpcResponse {
+    Pong,
+    State {
+        groups: Vec<WorkGroupInfo>,
+    },
+    GroupCreated {
+        group: WorkGroupInfo,
+    },
+    TaskSpawned {
+        task: TaskInfo,
+    },
+    TaskUpdated {
+        task: TaskInfo,
+    },
+    MessageDelivered {
+        message: MailboxMessage,
+    },
+    Inbox {
+        messages: Vec<MailboxMessage>,
+    },
+    Logs {
+        task_id: TaskId,
+        lines: Vec<String>,
+    },
+    Screens {
+        screens: Vec<ScreenSnapshot>,
+    },
+    Settings {
+        settings: DaemonSettings,
+    },
+    /// Final frame of a `watch` stream that ended normally (no watched subtask left). A stream
+    /// that closes without it was interrupted (e.g. by a live restart) and should reconnect.
+    WatchEnded,
+    WorktreeStatus {
+        /// `None` when the task has no worktree.
+        worktree_path: Option<String>,
+        /// Another open task uses the same worktree (it must be kept).
+        shared: bool,
+        /// Unsaved work (changed/untracked files, new commits); `None` = clean.
+        work: Option<String>,
+    },
+    WatchStarted,
+    WatchEvent {
+        message: MailboxMessage,
+    },
+    Ok,
+    Error {
+        message: String,
+    },
+}

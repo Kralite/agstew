@@ -1,0 +1,110 @@
+# TUI Two-Zone Dynamic Layout, Drag and Keybinding Spec
+
+English | [简体中文](./tui-and-layout_zh.md)
+
+This document describes the view zones of `agstew-tui`, the width-based wrapping card flow, top/bottom Split panes in the lower zone, drag-to-resize rules, and keyboard and mouse bindings.
+
+---
+
+## 1. Three-Layer UI Structure
+
+1. **Top bar (WorkGroup Tabs)**: a WorkGroup has **no fixed directory** — it follows its Main terminal's live working directory (`cd` in Main and new subtasks, worktrees and the status bar follow; cards show each task's live directory). Creating a group only asks for a name; its Main starts in the current group's Main directory. Shows one tab per work group (group name, blocked alerts `!N` and unread inbox `✉N`) plus a `[+]` button to create a new group; **the top-right corner holds an icon-only Detach button `⎋`** (solid background; a click is equivalent to `Ctrl-b q` and exits the TUI while background sessions keep running).
+   - **The bottom-right corner of the status bar** provides two solid-background buttons: **`? Shortcuts`** (shortcut `?` / `F1`) and **`⚙ Settings`** (shortcut `S` / `F2`; lets you switch the **color theme** — `Slate` (periwinkle blue · amber on slate gray, default), `Ocean` (blue · coral), `Violet` (purple · mint), `Dusk` (blue · orchid), `Classic` (cyan · magenta), `Mono`; each pairs a main hue with a contrasting accent, which recolors agstew's own borders, titles, buttons and popups — the idle threshold for the `RUN -> IDLE` activity status (`0.8s` / `1.8s` default / `3s` / `5s`), the mouse-wheel policy for TUI apps inside panes, the auto-copy-on-select toggle, **Pin New Tasks by Default**, and a *Clear Active Text Selection* action; `↑`/`↓` select a row, `←`/`→` or `Enter` change it. Theme, idle threshold and pin default are stored in the Daemon and shared by every TUI client; the wheel and copy toggles apply to the current TUI session). The button for the currently open panel is highlighted.
+   - **Dialogs and right-click menus are floating overlays**: their own dark background plus a bottom-right drop shadow; while a dialog is open the background is dimmed, so a popup in the center of the screen is obvious at a glance.
+2. **Upper zone (task card zone · `CardGridLayout`)**
+   - Card borders stay as clean, unobstructed lines. **The title sits on the first line inside the box, left-aligned** (`🏠 t1 · Main` or `t2 · worker`), and **the top-right of the box holds two buttons**:
+     1. **Pin status button**: shows a **dim dot `○`** when unpinned, a **magnifier `🔍`** while temporarily previewed, and a **pin `📌`** when pinned; a click toggles Pin / Unpin directly (the main task is marked by the `🏠` before its title);
+     2. **Close button `✕`**: a click opens a **confirmation dialog** (click `[ Confirm ]` / `[ Cancel ]`, or press `Enter/y` to confirm and `Esc/n` to cancel; closing the main task card asks you to confirm closing the entire work group).
+   - The second line inside the box shows **the task's working directory path** (`$HOME` is abbreviated to `~`; when very narrow, it is left-truncated to keep the trailing directory name; tasks with a dedicated worktree get a `⎇ <name>` marker). The third line shows run status, unread inbox `✉N` and the current execution `summary`.
+   - A **`＋ New Task` empty card** always sits at the end of the grid (left-click opens the new-task panel; right-click offers one-click quick creation of a Shell / Claude / Antigravity / Codex / OpenCode subtask).
+   - **Smart routing on card click (temporary preview vs. jump to pinned session)**:
+     - Clicking an **unpinned** task card shows its live terminal output in the lower zone's **temporary preview pane (`🔍 Preview`)** (subsequent clicks on other unpinned cards reuse the same preview pane instead of piling up columns; click the `Pin` button at the top right of the preview pane to turn it into a persistent pinned column, or `✕` to dismiss the preview).
+     - Clicking a **pinned** task card switches to its page and moves focus straight to that card's pinned session pane.
+   - **Single ordered card flow, wrapped by width**: all cards (including the trailing `＋ New Task`) form one ordered sequence, **1 row by default**. When a row is full, cards wrap to a 2nd row; at most 2 rows are visible at once, and further rows can be scrolled with `,` / `.` or the mouse wheel (the title shows `rows a-b/N ▲▼`). Manually dragging out new rows or remembering the row count is no longer supported.
+   - **Default title for new tasks**: `worker` (the agent name for quick creation, e.g. `claude`); no `-N` suffix is appended anymore (cards already carry IDs such as `t3`).
+   - **Drag to reorder**:
+     - Drag a card onto the left/right half of another card to insert it before/after that card; drop it on empty space in a row (including the `＋ New Task` position) to place it at the end of that row.
+     - You can drag a card from the upper zone straight into the lower zone to Pin it or merge it directly into a top/bottom Split pane.
+     - **Drop-target indicator line**: while dragging, a yellow vertical line (the insertion point) is drawn live at the expected drop position and disappears on release; the bottom status bar shows `DROP · <drop target description>` in sync.
+3. **Lower zone (session and temporary preview zone · `Vec<SessionColumn>` + `preview_task_id`)**
+   - Renders all **pinned** native PTY terminal columns, plus the single active **temporary preview pane** (`🔍 Preview`, its border drawn in the theme's preview accent color, italic when focused). Tasks **you create** (TUI new-task panel / right-click / `+`, or `agstew spawn` from an outside terminal) are pinned by default — from the TUI as the last column of the page being viewed, from the CLI on the last page — per the **"Pin New Tasks by Default"** setting (Settings, on by default, stored in the Daemon). Subtasks **spawned from inside a task** (an agent running `agstew spawn`, i.e. `$AGSTEW_TASK_ID` is set) stay **unpinned** and can be previewed by clicking their card. The new-task panel's Pin checkbox and `agstew spawn --pin` / `--no-pin` override per task; an explicit split position (`Split Right/Down`) always pins.
+   - **Pane title icons**: the main task session uses **`🏠`** (home), the temporary preview uses **`🔍 Preview`**, and other pinned sessions use **`📌`**.
+   - **Right-click context menus** (short labels, ordered by frequency of use, destructive actions last; actions a single click already performs, such as "open preview / focus session", are not repeated):
+     - **WorkGroup tab**: `New Task…`, `Rename…`, `Close Group`.
+     - **`＋ New Task` card**: `Claude`, `Codex`, `Antigravity`, `OpenCode`, `Shell` (one-click creation), `Custom…` (opens the full new-task panel).
+     - **Task card**: `Pin` / `Unpin`, `Rename…`, `Close` (`Close Group` for the main task).
+     - **Session pane**: `Copy` (shown first, only when the pane has selected text), `Split Right`, `Split Down` (create a new Shell subtask in a new column to the right of the current column / directly below the current pane, adding a matching card; on the preview pane, the preview is pinned first), `Pin` / `Unsplit` / `Unpin`, `Rename…`, `Close` (`Close Preview` for the preview pane).
+   - **Pane header buttons**: the preview pane shows `Pin` and `✕` (close preview); pinned panes show `Unpin` and `✕` (close the task after confirmation; for the main task, close the group).
+   - **Session pages (no horizontal scrolling)**: the lower zone shows one **page** at a time and every column of that page fills the width. Newly pinned sessions are appended to the page you are viewing. Switch pages with `[` / `]` or by clicking the page numbers in the `Sessions` title (shown when there is more than one page).
+   - **Page layout popup**: press `w` or click `▦ Layout` in the `Sessions` title. Every page is drawn as a box with its sessions as mini boxes to scale (task id and title in the middle), plus a dashed box on the right for a new page. Drag a mini box onto another one's top/bottom half to split with it, onto its left/right edge to insert a column, onto a page's empty space to append to that page, or onto the dashed box to create a new page; a highlight line previews the drop. Clicking the dashed box opens a fresh empty page — pinning a task or dropping a session there makes it a real page. Click a page (or a session) to open it. Borders can't be resized in the popup. CLI equivalent: `agstew layout move-session --page`.
+   - **In-column top/bottom Split and drag arrangement**:
+     - Any column may contain multiple vertically stacked panes (`panes.len() >= 2`), split by height, with each PTY's `rows x cols` synced automatically.
+     - Left-click and drag a pane by its **title bar (Header Bar)**:
+       - Dropping on the **left / right edge of a target column (about 20% of its width each)**: inserts it as a standalone full-height column or reorders columns left/right (if it was inside a Split, it is pulled out and restored to full height);
+       - Dropping on the **top / bottom half of a target pane**: merges it into that column as a **top/bottom Split pane**, or reorders panes vertically within a column of stacked panes.
+       - A **drop indicator line** is shown live while dragging: inserting a new column → a vertical line at the target column's left/right edge; top/bottom Split → a horizontal line on the target pane's top/bottom border; it disappears on release.
+   - **Drag borders to resize**: drag the vertical border between two adjacent columns (including the temporary preview column) left/right to adjust column width; drag the horizontal border between two Split panes in the same column up/down to adjust height (the title bar row is still used to drag the pane itself). Ratios are stored in the Daemon (`SessionColumn.weight` / `PaneSlot.weight`) and PTY sizes sync automatically; the CLI equivalent is `agstew layout resize`.
+
+---
+
+## 2. Dual-Mode Input and Keybinding Reference
+
+### `Normal` navigation/coordination mode (default)
+
+Commands that change layout or create / close / rename things sit behind the tmux-style **`Ctrl-b` prefix** (press `Ctrl-b`, release, then the key), so stray typing in `Normal` mode can't break anything; pressing such a key without the prefix only shows a `Use Ctrl-b …` hint. Prefix commands also work in `TerminalFocus` mode. Navigation keys stay single-key.
+
+| Key / Mouse | Action |
+|---|---|
+| `Tab` / `Shift+Tab` / `1..9` / click a tab | Switch the top WorkGroup tab |
+| `Ctrl-b g` / `Ctrl-b G` | Create a work group / rename the current work group |
+| `h` `j` `k` `l` or arrow keys | Move the selection in the upper-zone task card grid |
+| `Ctrl-b H` / `Ctrl-b L` | Move the selected card one position earlier / later in the card sequence |
+| `Ctrl-b K` / `Ctrl-b J` | Move the selected card one full row earlier / later (based on the current cards per row) |
+| `,` / `.` (or mouse wheel over the card zone) | Scroll the card zone up / down when there are more than 2 rows of cards |
+| `Ctrl-b p` | Pin / Unpin the selected task card to the lower zone |
+| `Ctrl-b r` | Rename the selected task card (opens a rename dialog) |
+| `Ctrl-b c` (or `Ctrl-b n`) | Open the new-subtask panel (title, agent, launch command / prompt, a **Git Worktree checkbox** — only when checked do you enter a name, prefilled from the title, which creates branch `agstew/<name>` in an isolated directory — and whether to Pin immediately) |
+| `Ctrl-b x` | Close the selected task after a confirmation dialog (for a task with a worktree, the dialog also offers to remove it); on the main task it asks to close the whole work group |
+| `[` / `]` (or click a page number) | Previous / next session page |
+| `w` (or click `▦ Layout`) | Open the page layout popup (drag sessions across pages; `←`/`→` switch page; `Esc` closes) |
+| `{` / `}` | Cycle focus between the session panes in the lower zone (pinned panes and the preview) |
+| `Ctrl-b s` / `Ctrl-b u` | Add the selected task as a lower Split pane of the focused column (pins it if there are no columns yet) / pull the current Split sub-pane out into a standalone full-height column |
+| `Ctrl-b <` / `Ctrl-b >` | Move the focused session column left / right |
+| `?` or `F1` / `S` or `F2` | Open the **Shortcuts** panel / open the **Settings** panel |
+| `PgUp` / `PgDn` / `End` (or mouse wheel inside a pane) | Scroll the current session's 5000-line scrollback buffer (if the pane is running a TUI app that enables mouse reporting, the wheel is forwarded to that app by default; hold `Shift+wheel` to force-scroll the outer scrollback) |
+| Left-click and drag inside a pane's content area | Native single-pane text selection; on mouse release it is copied to the system clipboard automatically (`pbcopy`, `wl-copy` or `xclip`, falling back to OSC 52; can be turned off in Settings) |
+| `Cmd+C` / `Ctrl+Shift+C` (when a selection exists) / right-click the selection → `Copy` | Copy the current selection to the system clipboard (also works in `TerminalFocus` mode; without a selection the keys pass through as usual, and plain `Ctrl+C` is never intercepted) |
+| `Enter` or `i` (or click the terminal content area) | Enter **`TerminalFocus` passthrough mode** for the focused pane |
+| `Ctrl-b` then `q` (or `d`) | Detach and exit the TUI (the background Daemon and all sessions keep running). tmux-style prefix, so a stray `q` never quits; works in `TerminalFocus` too. Any other key after `Ctrl-b` cancels |
+
+### `TerminalFocus` passthrough mode
+
+| Key | Action |
+|---|---|
+| `Ctrl-\` or `Ctrl-g` | Leave passthrough mode and return to `Normal` navigation/coordination mode |
+| `Ctrl-b` then a prefix key | Same prefix commands as in `Normal` mode, e.g. `q` / `d` detaches the TUI (`Ctrl-b Ctrl-b` sends a literal `Ctrl-b` to the terminal) |
+| `Shift+PgUp` / `Shift+PgDn` | Scroll the focused session's scrollback without leaving passthrough mode |
+| `Cmd+C` / `Ctrl+Shift+C` (when a selection exists) | Copy the selection instead of sending the key |
+| All other keys and key combinations | Encoded as standard xterm/VT100 plus Kitty CSI-u extended modifier sequences (supports passing through `Cmd+Enter`, `Ctrl+Enter`, `Shift+Enter`, `Alt+Enter`, etc.) and written directly to the focused task's PTY |
+
+### Terminal emulator `Cmd+C` notes
+
+The TUI enables mouse capture, so selections are drawn by `agstew` itself and the host terminal has no selection of its own. Most macOS terminals bind `Cmd+C` to "copy the terminal's own selection" by default and swallow the keystroke, so it never reaches `agstew`. Workarounds:
+
+- Copy-on-mouse-release and right-click selection → `Copy` are enabled by default; both work in any terminal.
+- **WezTerm**: in `wezterm.lua`, enable the kitty keyboard protocol and have `Cmd+C` pass through to the application when the host has no selection:
+
+  ```lua
+  config.enable_kitty_keyboard = true
+  config.keys = {
+    { key = 'c', mods = 'SUPER', action = wezterm.action_callback(function(window, pane)
+        if window:get_selection_text_for_pane(pane) ~= '' then
+          window:perform_action(wezterm.action.CopyTo 'Clipboard', pane)
+        else
+          window:perform_action(wezterm.action.SendKey { key = 'c', mods = 'SUPER' }, pane)
+        end
+      end) },
+  }
+  ```
+- **Ghostty**: `keybind = performable:cmd+c=copy_to_clipboard`; **kitty** passes it through by default.
+- Hold `Shift` (WezTerm / kitty) or `Option` (iTerm2) while dragging to bypass mouse capture and use the terminal's native selection.

@@ -1,0 +1,708 @@
+//! The real TUI (`agstew_tui::HeadlessTui` = the production `TuiApp` state machine + renderer
+//! drawing into an in-memory terminal) attached to a live daemon with fake agents. Covers what the
+//! user sees — tabs, badges, cards, session panes with live PTY content, modals, menus, status
+//! bar — and what the user does: keyboard, clicks, right-click menus, drags, focus pass-through,
+//! scrollback, resizing, detach / re-attach.
+
+use crate::support::{as_task, runner::Test, E2e};
+use agstew_proto::{RpcRequest, RpcResponse, TaskStatus};
+use agstew_server::UdsClient;
+use agstew_tui::render::{InputMode, PromptModal};
+use agstew_tui::HeadlessTui;
+use crossterm::event::{KeyCode, KeyModifiers};
+use std::time::{Duration, Instant};
+
+pub fn tests() -> Vec<Test> {
+    crate::e2e_tests![
+        "tui";
+        renders_tabs_badges_cards_and_live_agent_sessions,
+        click_preview_pin_split_unsplit_and_unpin,
+        terminal_focus_passes_keystrokes_and_modified_enter_to_agents,
+        modals_spawn_rename_settings_keybindings_and_confirm_close,
+        right_click_menus_quick_spawn_split_and_close,
+        drag_reorders_cards_splits_panes_and_resizes_columns,
+        detach_and_reattach_restore_the_same_workspace,
+        window_resize_scrollback_and_alternate_screen_apps,
+        pages_pane_buttons_theme_and_worktree_checkbox,
+        close_dialog_offers_worktree_removal_based_on_its_state,
+    ]
+}
+
+const W: u16 = 160;
+const H: u16 = 48;
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+async fn attach(e: &E2e) -> HeadlessTui {
+    let mut t = HeadlessTui::attach(&e.sock, &e.project.display().to_string(), W, H)
+        .await
+        .expect("attach headless TUI");
+    t.disable_auto_copy();
+    t
+}
+
+/// Keep ticking (refresh + redraw) until `cond` holds; dumps the screen on timeout.
+async fn until(t: &mut HeadlessTui, what: &str, mut cond: impl FnMut(&HeadlessTui) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        t.tick().await.unwrap();
+        if cond(t) {
+            return;
+        }
+        if Instant::now() > deadline {
+            panic!("TUI never showed: {what}\n----- screen -----\n{}\n------------------", t.text());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+async fn see(t: &mut HeadlessTui, needle: &str) {
+    until(t, needle, |t| t.contains(needle)).await;
+}
+
+async fn click_text(t: &mut HeadlessTui, needle: &str) {
+    let (x, y) = t.find(needle).unwrap_or_else(|| panic!("{needle:?} not on screen:\n{}", t.text()));
+    t.click(x, y).await.unwrap();
+}
+
+/// Pick a context-menu entry by label using the keyboard (exercises menu navigation).
+async fn choose(t: &mut HeadlessTui, label: &str) {
+    let menu = t.context_menu().unwrap_or_else(|| panic!("no context menu open:\n{}", t.text()));
+    let labels: Vec<String> = menu.items.iter().map(|i| i.label.clone()).collect();
+    let idx = labels.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label:?} not in {labels:?}"));
+    let steps = (idx + labels.len() - menu.selected) % labels.len();
+    for _ in 0..steps {
+        t.key(KeyCode::Down).await.unwrap();
+    }
+    t.key(KeyCode::Enter).await.unwrap();
+}
+
+/// Layout / lifecycle commands require the tmux-style `Ctrl-b` prefix.
+async fn prefixed(t: &mut HeadlessTui, ch: char) {
+    t.key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL).await.unwrap();
+    let mods = if ch.is_ascii_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+    t.key_mod(KeyCode::Char(ch), mods).await.unwrap();
+}
+
+/// The TUI displays group-scoped task ids in their short form (`g1.t2` → `t2`).
+fn sid(id: &str) -> &str {
+    agstew_proto::short_task_id(id)
+}
+
+fn menu_labels(t: &HeadlessTui) -> Vec<String> {
+    t.context_menu().map(|m| m.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default()
+}
+
+fn columns(e: &E2e, g: &str) -> Vec<Vec<String>> {
+    e.group(g).session_columns.iter().map(|c| c.panes.iter().map(|p| p.task_id.clone()).collect()).collect()
+}
+
+pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
+    let e = E2e::builder("tui-render").git_repo().build();
+    let (g, s) = e.group_new("alpha", Some("claude"), &[]);
+    let st = as_task(&g, &s, None);
+    let codex = e.spawn(Some(st), &["-t", "codex worker", "--agent", "codex", "--pin"]);
+    let agy = e.spawn(Some(st), &["-t", "agy worker", "--agent", "agy"]);
+    let oc = e.spawn(Some(st), &["-t", "oc worker", "--agent", "opencode", "--worktree", "feat-x"]);
+    e.wait_log(&codex.id, "[fake:codex] READY");
+    e.ok_as(Some(as_task(&g, &agy.id, Some(&s))), &["report", "--status", "blocked", "need creds"]);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Tab bar: name, task count, blocked + unread badges; buttons.
+        see(&mut t, "1:alpha !1 ✉1").await;
+        assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
+        // Cards: steward star, titles, worktree badge, status tags, unread badge, summary, + card.
+        for needle in [
+            format!("🏠 {} · Main", sid(&s)),
+            format!("{} · codex worker", sid(&codex.id)),
+            format!("{} · agy worker", sid(&agy.id)),
+            format!("{} · oc worker", sid(&oc.id)),
+            "⎇ feat-x".to_string(),
+            "▲ BLOCK".to_string(),
+            "need creds".to_string(),
+            "✉1".to_string(),
+            "New Task".to_string(),
+        ] {
+            assert!(t.contains(&needle), "missing {needle:?}:\n{}", t.text());
+        }
+        // Session panes: steward home column + pinned codex, both showing live PTY content.
+        assert!(t.contains(&format!("🏠 {} · Main", sid(&s))) && t.contains(&format!("📌 {} · codex worker", sid(&codex.id))), "{}", t.text());
+        see(&mut t, &format!("[fake:claude] READY task={s} role=steward")).await;
+        see(&mut t, &format!("[fake:codex] READY task={} role=worker", codex.id)).await;
+        assert!(t.contains(" NORMAL ") && t.contains("Ctrl-b q Detach"), "{}", t.text());
+        assert!(t.contains(&e.project.display().to_string()), "status bar shows group root");
+
+        // Every visible PTY is resized to exactly its pane's inner area.
+        let panes = t.hit_map().panes.clone();
+        assert_eq!(panes.len(), 2);
+        for p in &panes {
+            let scr = t.screen(&p.task_id).expect("screen snapshot");
+            assert_eq!((scr.rows, scr.cols), (p.inner_rect.height, p.inner_rect.width), "pane {}", p.task_id);
+        }
+
+        // Live state changes appear without any user input.
+        e.ok_as(Some(as_task(&g, &codex.id, Some(&s))), &["update", "--status", "done", "--summary", "all green"]);
+        e.ok(&["inbox", "--task", &s]);
+        until(&mut t, "done + cleared unread", |t| t.contains("✓ DONE") && t.contains("all green") && t.contains("1:alpha !1")).await;
+        assert!(!t.contains("✉1"), "{}", t.text());
+        e.send(&codex.id, "@print LIVE_PANE_UPDATE");
+        see(&mut t, "LIVE_PANE_UPDATE").await;
+    });
+}
+
+pub fn click_preview_pin_split_unsplit_and_unpin() {
+    let e = E2e::new("tui-preview");
+    let (g, s) = e.group_new("pv", None, &["/bin/sh"]);
+    let st = as_task(&g, &s, None);
+    let a = e.spawn(Some(st), &["-t", "alpha", "--", "/bin/sh", "-c", "echo PREVIEW_ALPHA; exec /bin/sh"]).id;
+    let b = e.spawn(Some(st), &["-t", "bravo", "--", "/bin/sh", "-c", "echo PREVIEW_BRAVO; exec /bin/sh"]).id;
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Clicking an unpinned card opens it in the single temporary preview pane.
+        click_text(&mut t, &format!("{} · alpha", sid(&a))).await;
+        see(&mut t, &format!("🔍 Preview {} · alpha", sid(&a))).await;
+        see(&mut t, "PREVIEW_ALPHA").await;
+        assert_eq!(e.group(&g).preview_task_id.as_deref(), Some(a.as_str()));
+        click_text(&mut t, &format!("{} · bravo", sid(&b))).await;
+        see(&mut t, &format!("🔍 Preview {} · bravo", sid(&b))).await;
+        assert!(!t.contains("🔍 Preview t2"), "preview pane is reused, not stacked");
+        assert_eq!(t.hit_map().panes.iter().filter(|p| p.is_preview).count(), 1);
+
+        // [Pin] on the preview header promotes it to a permanent column.
+        let pin = t.hit_map().panes.iter().find(|p| p.is_preview).and_then(|p| p.pin_btn_rect).expect("preview [Pin]");
+        t.click(pin.x + 1, pin.y).await.unwrap();
+        see(&mut t, &format!("📌 {} · bravo", sid(&b))).await;
+        assert_eq!(columns(&e, &g), vec![vec![s.clone()], vec![b.clone()]]);
+        assert!(e.group(&g).preview_task_id.is_none());
+
+        // Keyboard: select alpha, `p` pins it; clicking a pinned card focuses its pane.
+        click_text(&mut t, &format!("{} · alpha", sid(&a))).await;
+        prefixed(&mut t, 'p').await;
+        until(&mut t, "alpha pinned", |_| e.task(&a).pinned).await;
+        click_text(&mut t, &format!("{} · bravo", sid(&b))).await;
+        assert_eq!(t.focused_pane(), Some(b.as_str()));
+
+        // `s`: split the selected card (alpha) into the focused column (bravo's).
+        click_text(&mut t, &format!("{} · alpha", sid(&a))).await;
+        t.key(KeyCode::Char('}')).await.unwrap(); // move focus to a pane in another column
+        while t.focused_pane() != Some(b.as_str()) {
+            t.key(KeyCode::Char('}')).await.unwrap();
+        }
+        prefixed(&mut t, 's').await;
+        until(&mut t, "vertical split", |_| columns(&e, &g).iter().any(|c| c.len() == 2)).await;
+        see(&mut t, "[1/2]").await;
+        see(&mut t, "[2/2]").await;
+
+        // `u`: unsplit the focused pane back into its own column.
+        let split_col = columns(&e, &g).into_iter().find(|c| c.len() == 2).unwrap();
+        while t.focused_pane() != Some(split_col[1].as_str()) {
+            t.key(KeyCode::Char('}')).await.unwrap();
+        }
+        prefixed(&mut t, 'u').await;
+        until(&mut t, "unsplit", |_| columns(&e, &g).iter().all(|c| c.len() == 1)).await;
+        assert_eq!(columns(&e, &g).len(), 3);
+
+        // `p` on a pinned card unpins it.
+        click_text(&mut t, &format!("{} · alpha", sid(&a))).await;
+        prefixed(&mut t, 'p').await;
+        until(&mut t, "alpha unpinned", |_| !e.task(&a).pinned).await;
+        assert_eq!(columns(&e, &g).len(), 2);
+    });
+}
+
+pub fn terminal_focus_passes_keystrokes_and_modified_enter_to_agents() {
+    let e = E2e::new("tui-focus");
+    let (g, s) = e.group_new("focus", None, &["/bin/sh"]);
+    let codex = e.spawn(Some(as_task(&g, &s, None)), &["-t", "codex", "--agent", "codex", "--pin"]).id;
+    e.wait_log(&codex, "[fake:codex] READY");
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        click_text(&mut t, &format!("{} · codex", sid(&codex))).await;
+        assert_eq!(t.focused_pane(), Some(codex.as_str()));
+        t.key(KeyCode::Enter).await.unwrap();
+        assert_eq!(t.mode(), InputMode::TerminalFocus);
+        see(&mut t, " TERMINAL ").await;
+
+        // Plain Enter is only a composer newline for codex (configured submit = ctrl-enter)…
+        t.type_text("@print TYPED_IN_TUI").await.unwrap();
+        t.key(KeyCode::Enter).await.unwrap();
+        e.wait_log(&codex, "[fake:codex] NEWLINE");
+        assert!(!e.logs(&codex).contains("\nTYPED_IN_TUI"));
+        // …while Ctrl+Enter is encoded as CSI-u `\x1b[13;5u` and submits.
+        t.key_mod(KeyCode::Enter, KeyModifiers::CONTROL).await.unwrap();
+        e.wait_log(&codex, "\nTYPED_IN_TUI");
+        see(&mut t, "TYPED_IN_TUI").await;
+
+        // The shell steward pane gets plain keystrokes; Ctrl-\ leaves terminal focus.
+        t.key_mod(KeyCode::Char('\\'), KeyModifiers::CONTROL).await.unwrap();
+        assert_eq!(t.mode(), InputMode::Normal);
+        click_text(&mut t, &format!("🏠 {} · Main", sid(&s))).await;
+        t.key(KeyCode::Char('i')).await.unwrap();
+        assert_eq!((t.mode(), t.focused_pane()), (InputMode::TerminalFocus, Some(s.as_str())));
+        t.type_text("echo SHELL_$((6*7))").await.unwrap();
+        t.key(KeyCode::Enter).await.unwrap();
+        e.wait_log(&s, "\nSHELL_42");
+        see(&mut t, "SHELL_42").await;
+        t.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL).await.unwrap();
+        assert_eq!(t.mode(), InputMode::Normal);
+    });
+}
+
+pub fn modals_spawn_rename_settings_keybindings_and_confirm_close() {
+    let e = E2e::new("tui-modals");
+    let (g, s) = e.group_new("modals", None, &["/bin/sh"]);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+
+        // Bare layout keys only hint at the prefix; `Ctrl-b n` opens the New Task dialog.
+        t.key(KeyCode::Char('n')).await.unwrap();
+        assert!(t.modal().is_none());
+        assert!(t.status_notice().is_some_and(|n| n.contains("Ctrl-b")), "{:?}", t.status_notice());
+        prefixed(&mut t, 'n').await;
+        assert!(matches!(t.modal(), Some(PromptModal::SpawnTask { .. })));
+        see(&mut t, "Title:").await;
+        let prefilled = match t.modal() {
+            Some(PromptModal::SpawnTask { title, .. }) => title.chars().count(),
+            _ => 0,
+        };
+        for _ in 0..prefilled {
+            t.key(KeyCode::Backspace).await.unwrap();
+        }
+        t.type_text("tui spawned").await.unwrap();
+        t.key(KeyCode::Tab).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        see(&mut t, "Prompt:").await;
+        t.key(KeyCode::Tab).await.unwrap();
+        t.type_text("@print FROM_SPAWN_MODAL").await.unwrap();
+        t.key(KeyCode::Enter).await.unwrap();
+        assert!(t.modal().is_none());
+        let spawned = e
+            .group(&g)
+            .tasks
+            .into_iter()
+            .find(|x| x.title == "tui spawned")
+            .unwrap_or_else(|| panic!("not spawned from modal:\n{}\n{:#?}", t.text(), e.group(&g).tasks));
+        assert_eq!(spawned.agent_id.as_deref(), Some("agy"));
+        e.wait_log(&spawned.id, "\nFROM_SPAWN_MODAL");
+        see(&mut t, "FROM_SPAWN_MODAL").await; // new unpinned task opens in the preview pane
+
+        // `r` → rename the selected card.
+        assert_eq!(t.selected_task(), Some(spawned.id.as_str()));
+        prefixed(&mut t, 'r').await;
+        see(&mut t, &format!("Rename Task ({})", sid(&spawned.id))).await;
+        for _ in 0.."tui spawned".len() {
+            t.key(KeyCode::Backspace).await.unwrap();
+        }
+        t.type_text("Renamed Via TUI").await.unwrap();
+        t.key(KeyCode::Enter).await.unwrap();
+        see(&mut t, &format!("{} · Renamed Via TUI", sid(&spawned.id))).await;
+        assert_eq!(e.task(&spawned.id).title, "Renamed Via TUI");
+
+        // `?` keybindings and `S` settings (idle timeout is daemon-side state).
+        t.key(KeyCode::Char('?')).await.unwrap();
+        // The whole shortcuts popup fits: its footer is visible, nothing is clipped.
+        see(&mut t, "Esc, ? or Enter to close").await;
+        assert!(matches!(t.modal(), Some(PromptModal::Keybindings)));
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(t.modal().is_none());
+        let before = idle_ms(&e).await;
+        t.key(KeyCode::Char('S')).await.unwrap();
+        see(&mut t, "Activity Idle Timeout").await;
+        t.key(KeyCode::Down).await.unwrap(); // row 0 is Theme, row 1 the idle timeout
+        t.key(KeyCode::Right).await.unwrap();
+        let after = idle_ms(&e).await;
+        assert_ne!(before, after, "settings change must reach the daemon");
+        t.key(KeyCode::Esc).await.unwrap();
+
+        // `x` → confirm dialog; `n` cancels, `y` closes.
+        prefixed(&mut t, 'x').await;
+        see(&mut t, "Confirm Close Task").await;
+        prefixed(&mut t, 'n').await;
+        assert!(e.group(&g).tasks.iter().any(|x| x.id == spawned.id));
+        prefixed(&mut t, 'x').await;
+        t.key(KeyCode::Char('y')).await.unwrap();
+        until(&mut t, "task closed", |t| !t.contains("Renamed Via TUI")).await;
+        assert!(e.group(&g).tasks.iter().all(|x| x.id != spawned.id));
+
+        // Closing the steward asks to close the whole group.
+        click_text(&mut t, &format!("🏠 {} · Main", sid(&s))).await;
+        prefixed(&mut t, 'x').await;
+        see(&mut t, "Confirm Close WorkGroup").await;
+        t.key(KeyCode::Esc).await.unwrap();
+
+        // `G` rename group, `g` new group, Tab / digits switch tabs.
+        prefixed(&mut t, 'G').await;
+        for _ in 0.."modals".len() {
+            t.key(KeyCode::Backspace).await.unwrap();
+        }
+        t.type_text("main").await.unwrap();
+        t.key(KeyCode::Enter).await.unwrap();
+        see(&mut t, "1:main").await;
+        prefixed(&mut t, 'g').await;
+        assert!(matches!(t.modal(), Some(PromptModal::NewGroup { .. })), "{}", t.text());
+        t.key(KeyCode::Enter).await.unwrap();
+        see(&mut t, "2:group-2").await;
+        assert_eq!(t.active_group_idx(), 1);
+        t.key(KeyCode::Tab).await.unwrap();
+        assert_eq!(t.active_group_idx(), 0);
+        t.key(KeyCode::Char('2')).await.unwrap();
+        assert_eq!(t.active_group_idx(), 1);
+        assert_eq!(e.state().len(), 2);
+    });
+}
+
+async fn idle_ms(e: &E2e) -> u64 {
+    let mut c = UdsClient::connect(&e.sock).await.unwrap();
+    match c.request(&RpcRequest::GetSettings).await.unwrap() {
+        RpcResponse::Settings { settings } => settings.idle_threshold_ms,
+        other => panic!("{other:?}"),
+    }
+}
+
+pub fn right_click_menus_quick_spawn_split_and_close() {
+    let e = E2e::new("tui-menus");
+    let (g, s) = e.group_new("menus", None, &["/bin/sh"]);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Tab menu.
+        let (x, y) = t.find("1:menus").unwrap();
+        t.right_click(x, y).await.unwrap();
+        assert_eq!(menu_labels(&t), vec!["New Task…", "Rename…", "Close Group"]);
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(t.context_menu().is_none());
+
+        // `＋ New Task` card menu → one-click Codex.
+        let add = t.hit_map().add_task_card_rect.expect("+ card");
+        t.right_click(add.x + 2, add.y + 1).await.unwrap();
+        assert_eq!(menu_labels(&t), vec!["Claude", "Codex", "Antigravity", "OpenCode", "Shell", "Custom…"]);
+        choose(&mut t, "Codex").await;
+        let codex = e.group(&g).tasks.into_iter().find(|x| x.agent_id.as_deref() == Some("codex")).expect("quick codex");
+        see(&mut t, &format!("[fake:codex] READY task={}", codex.id)).await;
+
+        // TUI-created tasks are pinned by default ("Pin New Tasks by Default" = on).
+        assert!(e.task(&codex.id).pinned);
+        // Card menu → Unpin, then Pin again.
+        let (x, y) = t.find(&format!("{} · ", sid(&codex.id))).unwrap();
+        t.right_click(x, y).await.unwrap();
+        assert_eq!(menu_labels(&t), vec!["Unpin", "Rename…", "Close"]);
+        choose(&mut t, "Unpin").await;
+        until(&mut t, "codex unpinned", |_| !e.task(&codex.id).pinned).await;
+        let (x, y) = t.find(&format!("{} · ", sid(&codex.id))).unwrap();
+        t.right_click(x, y).await.unwrap();
+        assert_eq!(menu_labels(&t), vec!["Pin", "Rename…", "Close"]);
+        choose(&mut t, "Pin").await;
+        until(&mut t, "codex pinned", |_| e.task(&codex.id).pinned).await;
+
+        // Pane menu → Split Down creates a new task stacked in that column.
+        let pane = t.hit_map().panes.iter().find(|p| p.task_id == codex.id).cloned().unwrap();
+        t.right_click(pane.inner_rect.x + 2, pane.inner_rect.y + 1).await.unwrap();
+        let labels = menu_labels(&t);
+        assert!(labels.contains(&"Split Right".to_string()) && labels.contains(&"Split Down".to_string()), "{labels:?}");
+        let before = e.group(&g).tasks.len();
+        choose(&mut t, "Split Down").await;
+        until(&mut t, "split-down task", |_| e.group(&g).tasks.len() == before + 1).await;
+        // Split Down may open a picker or spawn directly; either way the column becomes a split.
+        if t.context_menu().is_some() {
+            choose(&mut t, "Shell").await;
+        }
+        if t.modal().is_some() {
+            t.key(KeyCode::Enter).await.unwrap();
+        }
+        until(&mut t, "codex column split", |_| columns(&e, &g).iter().any(|c| c.len() == 2 && c.contains(&codex.id))).await;
+        see(&mut t, "[2/2]").await;
+
+        // Card menu → Close → mouse click on [ Confirm ].
+        let (x, y) = t.find(&format!("{} · ", sid(&codex.id))).unwrap();
+        t.right_click(x, y).await.unwrap();
+        choose(&mut t, "Close").await;
+        see(&mut t, "Confirm Close Task").await;
+        let btn = t.hit_map().modal_confirm_btn_rect.expect("confirm button");
+        t.click(btn.x + 1, btn.y).await.unwrap();
+        until(&mut t, "codex closed", |_| e.group(&g).tasks.iter().all(|x| x.id != codex.id)).await;
+        assert!(e.group(&g).tasks.iter().any(|x| x.id == s));
+    });
+}
+
+pub fn drag_reorders_cards_splits_panes_and_resizes_columns() {
+    let e = E2e::new("tui-drag");
+    let (g, s) = e.group_new("drag", None, &["/bin/sh"]);
+    let st = as_task(&g, &s, None);
+    let a = e.spawn(Some(st), &["-t", "a", "--pin", "--", "/bin/sh"]).id;
+    let b = e.spawn(Some(st), &["-t", "b", "--pin", "--", "/bin/sh"]).id;
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Drag card b onto the steward card → b moves ahead of a.
+        let cb = t.hit_map().cards.iter().find(|c| c.task_id == b).unwrap().rect;
+        let cs = t.hit_map().cards.iter().find(|c| c.task_id == s).unwrap().rect;
+        t.drag((cb.x + cb.width / 2, cb.y + 1), (cs.x + 1, cs.y + 1)).await.unwrap();
+        until(&mut t, "card order changed", |_| {
+            let o = e.group(&g).card_grid.rows.concat();
+            o.iter().position(|x| x == &b) < o.iter().position(|x| x == &a)
+        })
+        .await;
+
+        // Drag b's pane header onto the lower half of a's pane → vertical split.
+        let pa = t.hit_map().panes.iter().find(|p| p.task_id == a).cloned().unwrap();
+        let pb = t.hit_map().panes.iter().find(|p| p.task_id == b).cloned().unwrap();
+        let target = (pa.outer_rect.x + pa.outer_rect.width / 2, pa.outer_rect.y + pa.outer_rect.height * 3 / 4);
+        t.drag((pb.header_rect.x + 4, pb.header_rect.y), target).await.unwrap();
+        until(&mut t, "b stacked under a", |_| columns(&e, &g).iter().any(|c| c == &vec![a.clone(), b.clone()])).await;
+
+        // Drag the border between the two remaining columns → column weights change.
+        let h = t.hit_map().resize_handles.first().cloned().expect("column resize handle");
+        let (hx, hy) = (h.rect.x + h.rect.width / 2, h.rect.y + h.rect.height / 2);
+        t.drag((hx, hy), (hx + 20, hy)).await.unwrap();
+        until(&mut t, "column weights changed", |_| {
+            let cols = e.group(&g).session_columns;
+            cols.len() == 2 && cols[0].weight != cols[1].weight
+        })
+        .await;
+        let cols = e.group(&g).session_columns;
+        assert!(cols[0].weight > cols[1].weight, "dragging right widens the left column");
+    });
+}
+
+pub fn detach_and_reattach_restore_the_same_workspace() {
+    let e = E2e::new("tui-detach");
+
+    e.ok(&["daemon", "start"]); // `agstew tui` runs ensure_daemon before attaching
+    block_on(async {
+        // Attaching to an empty daemon bootstraps a default group named after the directory.
+        let mut t = attach(&e).await;
+        see(&mut t, "1:project").await;
+        let g = e.state()[0].id.clone();
+        let s = e.state()[0].steward_id.clone();
+        let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "survivor", "--agent", "claude"]).id;
+        see(&mut t, &format!("{} · survivor", sid(&w))).await;
+        click_text(&mut t, &format!("{} · survivor", sid(&w))).await; // preview it
+        see(&mut t, "[fake:claude] READY").await;
+
+        // Bare `q` no longer detaches; Ctrl-b q does.
+        t.key(KeyCode::Char('q')).await.unwrap();
+        assert!(!t.should_quit());
+        t.key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL).await.unwrap();
+        t.key(KeyCode::Char('q')).await.unwrap();
+        assert!(t.should_quit());
+        drop(t);
+
+        // Sessions keep running while no client is attached.
+        e.send(&w, "@print WHILE_DETACHED");
+        e.wait_log(&w, "\nWHILE_DETACHED");
+
+        let mut t2 = attach(&e).await;
+        see(&mut t2, &format!("🔍 Preview {} · survivor", sid(&w))).await; // preview is daemon-side state
+        see(&mut t2, "WHILE_DETACHED").await;
+        assert_eq!(e.state().len(), 1, "re-attach must not create another group");
+        // The ⎋ button detaches too.
+        let d = t2.hit_map().detach_btn_rect.expect("detach button");
+        t2.click(d.x + 1, d.y).await.unwrap();
+        assert!(t2.should_quit());
+    });
+}
+
+pub fn window_resize_scrollback_and_alternate_screen_apps() {
+    let e = E2e::new("tui-resize");
+    let (g, s) = e.group_new("rs", None, &["/bin/sh"]);
+    let claude = e.spawn(Some(as_task(&g, &s, None)), &["-t", "tuiapp", "--agent", "claude", "--pin"]).id;
+    e.wait_log(&claude, "[fake:claude] READY");
+
+    block_on(async {
+        let mut t = HeadlessTui::attach(&e.sock, &e.project.display().to_string(), 24, 6).await.unwrap();
+        assert!(t.contains("Window too small"), "{}", t.text());
+        t.resize(120, 40).await.unwrap();
+        see(&mut t, &format!("🏠 {} · Main", sid(&s))).await;
+        until(&mut t, "PTYs follow the new pane sizes", |t| {
+            t.hit_map().panes.iter().all(|p| {
+                t.screen(&p.task_id).is_some_and(|scr| (scr.rows, scr.cols) == (p.inner_rect.height, p.inner_rect.width))
+            })
+        })
+        .await;
+
+        // Scrollback: PgUp shows the history marker, End snaps back to live.
+        e.send(&s, "for i in $(seq 1 120); do echo SCROLL_$i; done");
+        e.wait_log(&s, "SCROLL_120");
+        click_text(&mut t, &format!("🏠 {} · Main", sid(&s))).await;
+        t.key(KeyCode::PageUp).await.unwrap();
+        see(&mut t, "[↑12]").await;
+        assert_eq!(t.screen(&s).unwrap().scrollback_offset, 12);
+        t.key(KeyCode::End).await.unwrap();
+        until(&mut t, "back to live", |t| t.screen(&s).is_some_and(|x| x.scrollback_offset == 0)).await;
+        assert!(!t.contains("[↑"));
+
+        // Full-screen TUI apps: alternate screen + mouse reporting are tracked per pane.
+        e.send(&claude, "@altscreen ALT_SCREEN_APP_VIEW");
+        until(&mut t, "alternate screen", |t| t.screen(&claude).is_some_and(|x| x.alternate_screen && x.mouse_protocol)).await;
+        see(&mut t, ">> ALT_SCREEN_APP_VIEW").await;
+        e.send(&claude, "@mainscreen");
+        until(&mut t, "main screen", |t| t.screen(&claude).is_some_and(|x| !x.alternate_screen)).await;
+        assert!(!t.contains(">> ALT_SCREEN_APP_VIEW"), "main screen restored:\n{}", t.text());
+        assert_ne!(e.task(&claude).status, TaskStatus::Exited, "the TUI app survives screen switches");
+    });
+}
+
+async fn settings(e: &E2e) -> agstew_proto::DaemonSettings {
+    let mut c = UdsClient::connect(&e.sock).await.unwrap();
+    match c.request(&RpcRequest::GetSettings).await.unwrap() {
+        RpcResponse::Settings { settings } => settings,
+        other => panic!("{other:?}"),
+    }
+}
+
+pub fn pages_pane_buttons_theme_and_worktree_checkbox() {
+    let e = E2e::builder("tui-pages").git_repo().build();
+    let (g, s) = e.group_new("pages", None, &["/bin/sh"]);
+    let st = as_task(&g, &s, None);
+    let a = e.spawn(Some(st), &["-t", "alpha", "--pin", "--", "/bin/sh"]).id;
+    let b = e.spawn(Some(st), &["-t", "bravo", "--pin", "--", "/bin/sh"]).id;
+    e.ok(&["layout", "move-session", "-g", &g, &b, "--page", "1", "--col", "0"]);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Two session pages: only page 0 is rendered; `]` / `[` switch pages.
+        until(&mut t, "page tabs", |t| t.hit_map().session_page_count == 2).await;
+        assert_eq!(t.hit_map().session_active_page, 0);
+        assert!(t.contains(&format!("📌 {} · alpha", sid(&a))) && !t.contains(&format!("📌 {} · bravo", sid(&b))), "{}", t.text());
+        t.key(KeyCode::Char(']')).await.unwrap();
+        see(&mut t, &format!("📌 {} · bravo", sid(&b))).await;
+        assert_eq!(t.hit_map().session_active_page, 1);
+        assert!(!t.contains(&format!("📌 {} · alpha", sid(&a))));
+        t.key(KeyCode::Char('[')).await.unwrap();
+        see(&mut t, &format!("📌 {} · alpha", sid(&a))).await;
+
+        // Pinned panes carry Unpin + ✕ header buttons.
+        let pane = t.hit_map().panes.iter().find(|p| p.task_id == a).cloned().unwrap();
+        let unpin = pane.pin_btn_rect.expect("Unpin button on pinned pane");
+        t.click(unpin.x + 1, unpin.y).await.unwrap();
+        until(&mut t, "alpha unpinned", |_| !e.task(&a).pinned).await;
+        // Preview it again, pin it back through the preview header, then close it with ✕.
+        click_text(&mut t, &format!("{} · alpha", sid(&a))).await;
+        see(&mut t, &format!("🔍 Preview {} · alpha", sid(&a))).await;
+        let pin = t.hit_map().panes.iter().find(|p| p.is_preview).and_then(|p| p.pin_btn_rect).unwrap();
+        t.click(pin.x + 1, pin.y).await.unwrap();
+        until(&mut t, "alpha pinned again", |_| e.task(&a).pinned).await;
+        let close = t.hit_map().panes.iter().find(|p| p.task_id == a).and_then(|p| p.close_btn_rect).expect("✕");
+        t.click(close.x + 1, close.y).await.unwrap();
+        see(&mut t, "Confirm Close Task").await;
+        t.key(KeyCode::Char('y')).await.unwrap();
+        until(&mut t, "alpha closed", |_| e.group(&g).tasks.iter().all(|x| x.id != a)).await;
+
+        // Theme (Settings row 0) is daemon-side and shared by all clients.
+        let before = settings(&e).await.theme;
+        t.key(KeyCode::Char('S')).await.unwrap();
+        see(&mut t, "Theme").await;
+        t.key(KeyCode::Right).await.unwrap();
+        t.key(KeyCode::Esc).await.unwrap();
+        let after = settings(&e).await.theme;
+        assert_ne!(before, after, "theme change must reach the daemon");
+        let t2 = attach(&e).await;
+        drop(t2); // a second client attaches fine with the new theme
+
+        // "Pin New Tasks by Default" (row 4) off → a quick-spawned task opens in the preview pane.
+        assert!(settings(&e).await.pin_new_tasks);
+        t.key(KeyCode::Char('S')).await.unwrap();
+        see(&mut t, "Pin New Tasks by Default").await;
+        for _ in 0..4 {
+            t.key(KeyCode::Down).await.unwrap();
+        }
+        t.key(KeyCode::Right).await.unwrap();
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(!settings(&e).await.pin_new_tasks, "setting reaches the daemon");
+        let add = t.hit_map().add_task_card_rect.expect("+ card");
+        t.right_click(add.x + 2, add.y + 1).await.unwrap();
+        choose(&mut t, "Shell").await;
+        let quick = e.group(&g).tasks.into_iter().last().unwrap();
+        assert!(!quick.pinned, "unpinned when the setting is off");
+        see(&mut t, &format!("🔍 Preview {}", sid(&quick.id))).await;
+
+        // New Task dialog: the Git Worktree checkbox prefills a name from the title.
+        prefixed(&mut t, 'n').await;
+        let prefilled = match t.modal() {
+            Some(PromptModal::SpawnTask { title, .. }) => title.chars().count(),
+            _ => panic!("spawn dialog not open"),
+        };
+        for _ in 0..prefilled {
+            t.key(KeyCode::Backspace).await.unwrap();
+        }
+        t.type_text("wt task").await.unwrap();
+        for _ in 0..3 {
+            t.key(KeyCode::Tab).await.unwrap(); // title → agent → command → worktree checkbox
+        }
+        t.key(KeyCode::Char(' ')).await.unwrap();
+        assert!(matches!(t.modal(), Some(PromptModal::SpawnTask { use_worktree: true, .. })), "{}", t.text());
+        t.key(KeyCode::Enter).await.unwrap();
+        let wt = e
+            .group(&g)
+            .tasks
+            .into_iter()
+            .find(|x| x.title == "wt task")
+            .unwrap_or_else(|| panic!("not spawned:\n{}", t.text()));
+        let name = wt.worktree_name.clone().expect("worktree created from the checkbox");
+        assert!(wt.cwd.contains(".agstew/worktrees/"), "{}", wt.cwd);
+        see(&mut t, &format!("⎇ {name}")).await;
+    });
+}
+
+fn worktree_close(t: &HeadlessTui) -> agstew_tui::render::WorktreeClose {
+    match t.modal() {
+        Some(PromptModal::ConfirmClose {
+            target: agstew_tui::render::ConfirmCloseTarget::Task { worktree: Some(wt), .. },
+            ..
+        }) => wt.clone(),
+        other => panic!("expected a worktree close dialog, got {other:?}\n{}", t.text()),
+    }
+}
+
+/// Closing a task that owns a worktree: a clean one is removed by default, one with unsaved work
+/// is kept unless the user explicitly ticks removal (`r` or a click on the checkbox).
+pub fn close_dialog_offers_worktree_removal_based_on_its_state() {
+    let e = E2e::builder("tui-wt-close").git_repo().build();
+    let (g, s) = e.group_new("wt", None, &["/bin/sh"]);
+    let st = as_task(&g, &s, None);
+    let clean = e.spawn(Some(st), &["-t", "clean", "--worktree", "clean-wt", "--", "/bin/sh"]);
+    let dirty = e.spawn(Some(st), &["-t", "dirty", "--worktree", "dirty-wt", "--", "/bin/sh"]);
+    let clean_dir = std::path::PathBuf::from(clean.worktree_path.clone().unwrap());
+    let dirty_dir = std::path::PathBuf::from(dirty.worktree_path.clone().unwrap());
+    std::fs::write(dirty_dir.join("unsaved.txt"), "work in progress\n").unwrap();
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        // Clean worktree: removal pre-selected; confirming deletes the checkout.
+        click_text(&mut t, &format!("{} · clean", sid(&clean.id))).await;
+        prefixed(&mut t, 'x').await;
+        see(&mut t, "Worktree 'clean-wt' has no changes").await;
+        let wt = worktree_close(&t);
+        assert!(wt.work.is_none() && !wt.shared && wt.remove, "{wt:?}");
+        t.key(KeyCode::Char('y')).await.unwrap();
+        until(&mut t, "clean task closed", |_| e.group(&g).tasks.iter().all(|x| x.id != clean.id)).await;
+        assert!(!clean_dir.exists(), "clean worktree removed");
+
+        // Dirty worktree: kept by default; `r` toggles removal on and off.
+        click_text(&mut t, &format!("{} · dirty", sid(&dirty.id))).await;
+        prefixed(&mut t, 'x').await;
+        see(&mut t, "Also remove worktree").await;
+        let wt = worktree_close(&t);
+        assert!(wt.work.is_some() && !wt.remove, "unsaved work is detected: {wt:?}");
+        t.key(KeyCode::Char('r')).await.unwrap();
+        assert!(worktree_close(&t).remove);
+        let toggle = t.hit_map().modal_toggle_rect.expect("checkbox row");
+        t.click(toggle.x + 1, toggle.y).await.unwrap();
+        assert!(!worktree_close(&t).remove, "clicking the checkbox toggles it back");
+        t.key(KeyCode::Char('y')).await.unwrap();
+        until(&mut t, "dirty task closed", |_| e.group(&g).tasks.iter().all(|x| x.id != dirty.id)).await;
+        assert!(dirty_dir.join("unsaved.txt").exists(), "work must be kept");
+    });
+}

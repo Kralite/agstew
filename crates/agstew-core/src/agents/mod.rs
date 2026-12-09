@@ -1,0 +1,344 @@
+pub mod agy;
+pub mod claude;
+pub mod codex;
+pub mod custom;
+pub mod opencode;
+pub mod submit;
+
+use agstew_proto::{
+    AgentAdapterInfo, TaskRole, ENV_GROUP_ID, ENV_PARENT_ID, ENV_ROLE, ENV_SOCKET, ENV_TASK_ID,
+};
+use anyhow::{anyhow, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Runtime session context passed into an `AgentAdapter` when generating prompts,
+/// building direct launch plans, or transforming in-pane shim invocations.
+#[derive(Debug, Clone)]
+pub struct TaskSessionEnv {
+    pub group_id: String,
+    pub task_id: String,
+    pub parent_id: Option<String>,
+    pub role: TaskRole,
+    pub socket_path: Option<PathBuf>,
+}
+
+impl TaskSessionEnv {
+    pub fn from_process_env() -> Option<Self> {
+        let task_id = std::env::var(ENV_TASK_ID)
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
+        let group_id = std::env::var(ENV_GROUP_ID)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let parent_id = std::env::var(ENV_PARENT_ID)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let role = match std::env::var(ENV_ROLE).ok().as_deref() {
+            Some("steward") => TaskRole::Steward,
+            _ => TaskRole::Worker,
+        };
+        let socket_path = std::env::var(ENV_SOCKET)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        Some(Self {
+            group_id,
+            task_id,
+            parent_id,
+            role,
+            socket_path,
+        })
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.socket_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".agstew"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp/.agstew"))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchPlan {
+    pub command: Vec<String>,
+    pub extra_envs: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShimExecPlan {
+    pub args: Vec<String>,
+    pub extra_envs: Vec<(String, String)>,
+}
+
+/// Pluggable vendor/custom CLI Agent integration contract.
+/// Adding support for a new CLI agent requires only implementing this trait (or placing a
+/// declarative JSON spec in `~/.agstew/agents/<id>.json`) and registering it in `AgentRegistry`.
+pub trait AgentAdapter: Send + Sync {
+    /// Canonical lowercase identifier (e.g. "claude", "agy", "codex", "opencode").
+    fn id(&self) -> &str;
+
+    /// Human-readable display name.
+    fn display_name(&self) -> &str;
+
+    /// Underlying CLI binary name on `PATH`.
+    fn binary_name(&self) -> &str;
+
+    /// Accepted CLI `--agent` aliases (e.g. `["claudecode", "claude-code"]`).
+    fn aliases(&self) -> &[&str] {
+        &[]
+    }
+
+    fn matches_alias(&self, candidate: &str) -> bool {
+        self.aliases()
+            .iter()
+            .any(|al| al.eq_ignore_ascii_case(candidate))
+    }
+
+    /// Management subcommands that must bypass prompt/flag injection (`mcp`, `auth`, `models`, etc.).
+    fn passthrough_subcommands(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Whether `first_arg` is a management subcommand that must bypass injection and agent
+    /// registration. Adapters whose list is not `'static` (e.g. declarative JSON agents) override this.
+    fn is_passthrough_subcommand(&self, first_arg: &str) -> bool {
+        self.passthrough_subcommands().contains(&first_arg)
+    }
+
+    /// Short human-readable summary of how this agent wakes up on subtask events.
+    fn wakeup_strategy(&self) -> &str;
+
+    /// Short human-readable summary of how `agstew` silently injects coordination context.
+    fn injection_strategy(&self) -> &str;
+
+    /// Whether this adapter is compiled-in (`true`) or loaded from user config (`false`).
+    fn is_builtin(&self) -> bool {
+        true
+    }
+
+    /// Render the dynamic Steward / Worker coordination guide tailored to this agent.
+    fn render_guide(&self, ctx: &TaskSessionEnv) -> String;
+
+    /// Build command + extra env vars when `agstew` directly spawns this agent (`--agent <id>`).
+    fn build_direct_launch(&self, ctx: &TaskSessionEnv, prompt: Option<&str>) -> Result<LaunchPlan>;
+
+    /// Transform `(args, extra_envs)` when the user invokes `<binary>` inside an `agstew` shell pane.
+    fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan>;
+
+    /// Optional host-level hook registration executed during `agstew install` (e.g. `agy` `hooks.json`).
+    fn install_host_hooks(
+        &self,
+        _agstew_bin: &Path,
+        _home_dir: &Path,
+        _override_path: Option<&Path>,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Optional lifecycle hook payload emitter (`agstew hook <event>`).
+    fn render_hook_output(&self, _event: &str, _ctx: Option<&TaskSessionEnv>) -> Option<String> {
+        None
+    }
+
+    /// Resolve the active chat/prompt submit key or chord for this agent (e.g. `"enter"`,
+    /// `"cmd+enter"`, `"ctrl+enter"`, `"ctrl+x ctrl+s"`), inspecting local agent keybinding configs.
+    fn resolve_submit_key(&self, home_dir: &Path) -> String {
+        submit::check_user_submit_override(self.id(), home_dir)
+            .unwrap_or_else(|| "enter".to_string())
+    }
+
+    /// Resolve the exact PTY byte frame(s) that trigger message submission in this agent.
+    fn resolve_submit_frames(&self, home_dir: &Path) -> Vec<Vec<u8>> {
+        submit::encode_key_spec_to_frames(&self.resolve_submit_key(home_dir))
+    }
+
+    fn to_info(&self) -> AgentAdapterInfo {
+        let home = submit::default_home_dir();
+        AgentAdapterInfo {
+            id: self.id().to_string(),
+            display_name: self.display_name().to_string(),
+            binary: self.binary_name().to_string(),
+            aliases: self.aliases().iter().map(|s| (*s).to_string()).collect(),
+            wakeup_strategy: self.wakeup_strategy().to_string(),
+            injection_strategy: self.injection_strategy().to_string(),
+            submit_key: self.resolve_submit_key(&home),
+            builtin: self.is_builtin(),
+        }
+    }
+}
+
+pub fn has_help_or_version_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-h" | "--help" | "-V" | "--version" | "-v" | "help" | "version"
+        )
+    })
+}
+
+pub fn is_passthrough_invocation(adapter: &dyn AgentAdapter, args: &[String]) -> bool {
+    if has_help_or_version_flag(args) {
+        return true;
+    }
+    if let Some(first) = args.first() {
+        if adapter.is_passthrough_subcommand(first) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Shared registry of all built-in + user-defined (`~/.agstew/agents/*.json`) Agent adapters.
+#[derive(Clone)]
+pub struct AgentRegistry {
+    adapters: Vec<Arc<dyn AgentAdapter>>,
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        Self::with_default_dirs()
+    }
+}
+
+impl AgentRegistry {
+    pub fn builtin_only() -> Self {
+        let adapters: Vec<Arc<dyn AgentAdapter>> = vec![
+            Arc::new(claude::ClaudeAdapter),
+            Arc::new(agy::AgyAdapter),
+            Arc::new(codex::CodexAdapter),
+            Arc::new(opencode::OpenCodeAdapter),
+        ];
+        Self { adapters }
+    }
+
+    pub fn with_default_dirs() -> Self {
+        let mut reg = Self::builtin_only();
+        if let Ok(home) = std::env::var("HOME") {
+            let user_agents_dir = PathBuf::from(home).join(".agstew").join("agents");
+            let _ = reg.load_custom_dir(&user_agents_dir);
+        }
+        reg
+    }
+
+    pub fn with_runtime_dir(runtime_dir: &Path) -> Self {
+        let mut reg = Self::with_default_dirs();
+        let local_agents_dir = runtime_dir.join("agents");
+        let _ = reg.load_custom_dir(&local_agents_dir);
+        reg
+    }
+
+    pub fn load_custom_dir(&mut self, dir: &Path) -> Result<usize> {
+        if !dir.is_dir() {
+            return Ok(0);
+        }
+        let mut loaded = 0usize;
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            if let Ok(custom_adapter) = custom::DeclarativeAgentAdapter::from_file(&path) {
+                self.register(Arc::new(custom_adapter));
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn register(&mut self, adapter: Arc<dyn AgentAdapter>) {
+        // Replace existing adapter if same id so custom profiles can override built-ins if desired
+        self.adapters.retain(|a| a.id() != adapter.id());
+        self.adapters.push(adapter);
+    }
+
+    pub fn adapters(&self) -> &[Arc<dyn AgentAdapter>] {
+        &self.adapters
+    }
+
+    pub fn resolve(&self, name_or_alias: &str) -> Option<Arc<dyn AgentAdapter>> {
+        let needle = name_or_alias.trim().to_ascii_lowercase();
+        if needle.is_empty() || matches!(needle.as_str(), "shell" | "sh" | "bash" | "zsh") {
+            return None;
+        }
+        self.adapters
+            .iter()
+            .find(|a| {
+                a.id().eq_ignore_ascii_case(&needle)
+                    || a.binary_name().eq_ignore_ascii_case(&needle)
+                    || a.matches_alias(&needle)
+            })
+            .cloned()
+    }
+
+    pub fn find_by_binary(&self, binary_name: &str) -> Option<Arc<dyn AgentAdapter>> {
+        self.adapters
+            .iter()
+            .find(|a| a.binary_name() == binary_name)
+            .cloned()
+    }
+
+    pub fn validate_agent_choice(&self, raw: &str) -> Result<Option<Arc<dyn AgentAdapter>>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "shell" | "sh" | "bash" | "zsh"
+            )
+        {
+            return Ok(None);
+        }
+        self.resolve(trimmed).map(Some).ok_or_else(|| {
+            let known: Vec<&str> = std::iter::once("shell")
+                .chain(self.adapters.iter().map(|a| a.id()))
+                .collect();
+            anyhow!(
+                "unknown agent '{}'; registered agents: {}",
+                trimmed,
+                known.join(", ")
+            )
+        })
+    }
+}
+
+/// Steward-side completion rule shared by every adapter guide (prevents premature summaries).
+pub const STEWARD_COMPLETION_RULE: &str = "Completion rule: a subtask is finished ONLY after you receive `event=report status=done` or `event=exited` for it. `running`/`idle` status, progress lines and card summaries are NOT results. Before writing any final summary, run `agstew status` and confirm every subtask you dispatched is `done` or `alive=false`; if any is still running, keep waiting instead of summarizing. Then read full results via `agstew inbox` (and `agstew logs <id> --tail 80` if a report is too terse). When the user closes a subtask no event is sent; if `agstew watch` / `Monitor` ends for that reason, do not comment on it.";
+
+/// Worker-side completion rule shared by every adapter guide.
+pub const WORKER_DONE_RULE: &str = "Finish by running `agstew report --status done \"<complete final result>\"` as your very LAST action, after all work and final output are complete. The message must contain your full final result (key findings, numbers, files changed, conclusions) because it is all the steward sees; do not print anything after it. Use `agstew update --summary \"...\"` for progress (it does not wake the steward); never use `agstew report` for intermediate progress.";
+
+pub fn generic_coordination_guide(ctx: &TaskSessionEnv) -> String {
+    match ctx.role {
+        TaskRole::Steward => format!(
+            "[agstew steward] group={} task={}\n\
+             - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
+             - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
+             - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`\n\
+             - Dispatching to an existing subtask (check `agstew status` first):\n\
+               * `waiting_mailbox=true` (blocked inside `agstew wait`): use `agstew reply <id> \"...\"` (mailbox delivery).\n\
+               * `alive=true` & `waiting_mailbox=false` (interactive agent finished prior turn, idle at prompt, or running and you want to steer/queue a follow-up): use `agstew send <id> \"...\"`.\n\
+               * `alive=false` (one-shot process already exited): use `agstew spawn` to start a new subtask.\n\
+             - {STEWARD_COMPLETION_RULE}",
+            ctx.group_id, ctx.task_id
+        ),
+        TaskRole::Worker => {
+            let parent = ctx.parent_id.as_deref().unwrap_or("steward");
+            format!(
+                "[agstew worker] group={} task={} parent={parent}\n\
+                 - Update card progress: `agstew update --status working --summary \"...\"`\n\
+                 - {WORKER_DONE_RULE}\n\
+                 - Ask {parent} when blocked: `agstew report --status blocked \"...\"` then `agstew wait`",
+                ctx.group_id, ctx.task_id
+            )
+        }
+    }
+}

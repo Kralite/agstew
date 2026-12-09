@@ -1,0 +1,1837 @@
+use crate::agents::{
+    submit::{default_home_dir, encode_key_spec_to_frames},
+    AgentRegistry, TaskSessionEnv,
+};
+use crate::layout::{
+    init_card_grid, is_task_pinned, set_session_weights, move_card, move_session, pin_task_default, place_new_card,
+    remove_card_keep_preference, unpin_task,
+};
+use crate::logging::{append_log, LogFileKind};
+use crate::presets::resolve_launch_plan;
+use crate::pty::{PtyHandoff, PtySession};
+use serde::{Deserialize, Serialize};
+use crate::shims::{build_pty_path, ensure_shim_dir, ensure_zdotdir_proxy};
+use crate::worktree::{cleanup_worktree, ensure_worktree, worktree_work_summary};
+use agstew_proto::{
+    CardGridLayout, CardMoveTarget, CreateGroupParams, DaemonSettings, GroupId, MailboxKind,
+    MailboxMessage, ReplyTaskParams, ReportTaskParams, ScreenSnapshot, SessionColumn,
+    SessionMoveTarget, SpawnTaskParams, TaskId, TaskInfo, TaskRole, TaskStatus, UpdateTaskParams,
+    WaitEventsParams, WorkGroupInfo, ENV_GROUP_ID, ENV_PARENT_ID, ENV_ROLE, ENV_SOCKET,
+    ENV_TASK_ID,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, Notify};
+
+/// Upper bound for holding a `done` report wake-up while the sender is still printing.
+pub const DONE_SETTLE_MAX_MS: u64 = 60_000;
+
+const DEFAULT_LOG_CAPACITY: usize = 500;
+const DEFAULT_PTY_ROWS: u16 = 24;
+const DEFAULT_PTY_COLS: u16 = 80;
+
+struct WorkGroupRecord {
+    id: GroupId,
+    name: String,
+    root_dir: String,
+    steward_id: TaskId,
+    task_order: Vec<TaskId>,
+    card_grid: CardGridLayout,
+    session_columns: Vec<SessionColumn>,
+    preview_task_id: Option<TaskId>,
+    /// Width weight of the temporary preview column.
+    preview_weight: u16,
+    created_at_ms: u64,
+    /// Last per-group task number: ids are `<group>.t<n>`, starting at `t1` in every group.
+    task_seq: u64,
+}
+
+struct TaskRecord {
+    info: TaskInfo,
+    mailbox: Vec<MailboxMessage>,
+    mailbox_waiters: usize,
+    explicit_quiet_status_at_ms: u64,
+    pty: Option<Arc<PtySession>>,
+    /// Process that registered `info.agent_id` from inside the pane (in-pane shim). `None` for
+    /// agents launched directly as the task command, whose registration lives as long as the task.
+    agent_pid: Option<u32>,
+}
+
+impl TaskRecord {
+    /// The agent currently in the foreground of this task: a shim-registered agent stops counting
+    /// once its process has exited (the pane is back at a plain shell prompt).
+    /// Finished tasks keep their agent label for history.
+    fn active_agent_id(&self) -> Option<String> {
+        match self.agent_pid {
+            Some(pid) if self.info.exit_code.is_none() && !process_alive(pid) => None,
+            _ => self.info.agent_id.clone(),
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 performs only the existence / permission check, it delivers nothing.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Serialized daemon state for a live restart: the new binary is `exec`'d in the same process,
+/// inherits every PTY master descriptor and rebuilds the engine from this snapshot, so the
+/// shells / agents running in the panes never notice.
+#[derive(Serialize, Deserialize)]
+pub struct EngineHandoff {
+    version: u32,
+    next_group_num: u64,
+    next_seq: u64,
+    settings: DaemonSettings,
+    group_order: Vec<GroupId>,
+    groups: Vec<GroupHandoff>,
+    tasks: Vec<TaskHandoff>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GroupHandoff {
+    id: GroupId,
+    name: String,
+    root_dir: String,
+    steward_id: TaskId,
+    task_order: Vec<TaskId>,
+    card_grid: CardGridLayout,
+    session_columns: Vec<SessionColumn>,
+    preview_task_id: Option<TaskId>,
+    preview_weight: u16,
+    created_at_ms: u64,
+    task_seq: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TaskHandoff {
+    info: TaskInfo,
+    mailbox: Vec<MailboxMessage>,
+    explicit_quiet_status_at_ms: u64,
+    agent_pid: Option<u32>,
+    pty: Option<PtyHandoff>,
+}
+
+const HANDOFF_VERSION: u32 = 1;
+
+#[derive(Default)]
+struct EngineInner {
+    next_group_num: u64,
+    next_seq: u64,
+    settings: DaemonSettings,
+    group_order: Vec<GroupId>,
+    groups: HashMap<GroupId, WorkGroupRecord>,
+    tasks: HashMap<TaskId, TaskRecord>,
+}
+
+pub struct MailboxWaiterGuard {
+    engine: Arc<StewardEngine>,
+    task_id: TaskId,
+}
+
+impl Drop for MailboxWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.engine.inner.lock() {
+            if let Some(rec) = guard.tasks.get_mut(&self.task_id) {
+                rec.mailbox_waiters = rec.mailbox_waiters.saturating_sub(1);
+            }
+        }
+    }
+}
+
+pub struct StewardEngine {
+    socket_path: PathBuf,
+    inner: Mutex<EngineInner>,
+    event_tx: broadcast::Sender<MailboxMessage>,
+    notify: Notify,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl StewardEngine {
+    pub fn new(socket_path: PathBuf) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(1024);
+        Arc::new(Self {
+            socket_path,
+            inner: Mutex::new(EngineInner::default()),
+            event_tx,
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn acquire_mailbox_waiter(self: &Arc<Self>, task_id: &str) -> Option<MailboxWaiterGuard> {
+        let mut guard = self.inner.lock().ok()?;
+        let rec = guard.tasks.get_mut(task_id)?;
+        rec.mailbox_waiters += 1;
+        Some(MailboxWaiterGuard {
+            engine: Arc::clone(self),
+            task_id: task_id.to_string(),
+        })
+    }
+
+    fn base_pty_envs(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        parent_id: Option<&str>,
+        role: TaskRole,
+        guide: String,
+    ) -> Vec<(String, String)> {
+        let runtime_dir = self
+            .socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+        let current_exe = std::env::current_exe().ok();
+        let shims_dir = current_exe
+            .as_deref()
+            .and_then(|exe| ensure_shim_dir(runtime_dir, exe, &registry).ok());
+        let pty_path = build_pty_path(shims_dir.as_deref(), current_exe.as_deref());
+
+        let mut envs = vec![
+            (
+                ENV_SOCKET.to_string(),
+                self.socket_path.to_string_lossy().to_string(),
+            ),
+            (ENV_GROUP_ID.to_string(), group_id.to_string()),
+            (ENV_TASK_ID.to_string(), task_id.to_string()),
+            (ENV_ROLE.to_string(), role.as_str().to_string()),
+            ("AGSTEW_GUIDE".to_string(), guide),
+            ("PATH".to_string(), pty_path),
+        ];
+        if let Some(ref sd) = shims_dir {
+            envs.push((
+                "AGSTEW_SHIMS_DIR".to_string(),
+                sd.to_string_lossy().to_string(),
+            ));
+        }
+        if let Some(pid) = parent_id {
+            envs.push((ENV_PARENT_ID.to_string(), pid.to_string()));
+        }
+        envs
+    }
+
+    fn maybe_inject_zdotdir(cmd: &[String], socket_path: &Path, envs: &mut Vec<(String, String)>) {
+        let is_plain_zsh = cmd.len() == 1 && cmd[0].ends_with("zsh");
+        if !is_plain_zsh {
+            return;
+        }
+        let runtime_dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
+        if let Ok(zdir) = ensure_zdotdir_proxy(runtime_dir) {
+            let orig = std::env::var("ZDOTDIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("HOME").ok())
+                .unwrap_or_else(|| "/tmp".to_string());
+            envs.push(("AGSTEW_ORIG_ZDOTDIR".to_string(), orig));
+            envs.push(("ZDOTDIR".to_string(), zdir.to_string_lossy().to_string()));
+        }
+    }
+
+    /// Expand a short task id (`t3`) to its full group-scoped id (`g2.t3`): first within
+    /// `group_hint`, otherwise by a unique match across all groups. Full or unknown ids are
+    /// returned unchanged; a short id present in several groups is an error.
+    pub fn canonical_task_id(&self, raw: &str, group_hint: Option<&str>) -> Result<String, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.tasks.contains_key(raw) || raw.contains('.') {
+            return Ok(raw.to_string());
+        }
+        if let Some(g) = group_hint {
+            let full = format!("{g}.{raw}");
+            if guard.tasks.contains_key(&full) {
+                return Ok(full);
+            }
+        }
+        let suffix = format!(".{raw}");
+        let mut hits: Vec<&String> = guard.tasks.keys().filter(|k| k.ends_with(&suffix)).collect();
+        hits.sort();
+        match hits.len() {
+            0 => Ok(raw.to_string()),
+            1 => Ok(hits[0].clone()),
+            _ => Err(format!(
+                "task id '{raw}' is ambiguous ({}); pass the full id or a group (-g / $AGSTEW_GROUP_ID)",
+                hits.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MailboxMessage> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Resolve the active Agent ID for a task if explicitly set or inferable from `command[0]`.
+    fn infer_agent_id(
+        registry: &AgentRegistry,
+        explicit_agent: Option<&str>,
+        cmd: &[String],
+    ) -> Option<String> {
+        if let Some(raw) = explicit_agent {
+            if let Some(adapter) = registry.resolve(raw) {
+                return Some(adapter.id().to_string());
+            }
+        }
+        let first = cmd.first()?;
+        let bin_name = Path::new(first).file_name()?.to_str()?;
+        registry
+            .find_by_binary(bin_name)
+            .map(|a| a.id().to_string())
+    }
+
+    /// Resolve the PTY submit byte sequence(s) for a task based on its active `AgentAdapter`
+    /// (inspecting `~/.claude/keybindings.json`, `~/.codex/config.toml`, `~/.config/opencode/tui.json`,
+    /// `~/.gemini/antigravity-cli/keybindings.json`, etc.) or an explicit override.
+    fn resolve_task_submit_frames(
+        &self,
+        agent_id: Option<&str>,
+        cmd: &[String],
+        submit_key_override: Option<&str>,
+    ) -> Vec<Vec<u8>> {
+        if let Some(ov) = submit_key_override {
+            let trimmed = ov.trim();
+            if !trimmed.is_empty() {
+                return encode_key_spec_to_frames(trimmed);
+            }
+        }
+        let runtime_dir = self
+            .socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+        let resolved_id = Self::infer_agent_id(&registry, agent_id, cmd);
+        if let Some(id) = resolved_id {
+            if let Some(adapter) = registry.resolve(&id) {
+                let home = default_home_dir();
+                return adapter.resolve_submit_frames(&home);
+            }
+        }
+        vec![b"\r".to_vec()]
+    }
+
+    /// Determine whether a non-persistent `agstew watch` stream (such as Claude Code's `Monitor`)
+    /// should terminate cleanly (`exit 0`) because its watched subtask(s) or WorkGroup closed/exited.
+    pub fn check_watch_should_end(
+        &self,
+        group_id: Option<&str>,
+        target_task_id: Option<&str>,
+        filter_from_task_id: Option<&str>,
+        saw_live_worker: &mut bool,
+        flushed_initial_unread: bool,
+    ) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(from_id) = filter_from_task_id {
+            return match guard.tasks.get(from_id) {
+                None => true,
+                Some(rec) => rec.info.exit_code.is_some(),
+            };
+        }
+
+        if let Some(tid) = target_task_id {
+            let Some(rec) = guard.tasks.get(tid) else {
+                return true;
+            };
+            if rec.info.exit_code.is_some() {
+                return true;
+            }
+            if rec.info.role == TaskRole::Steward {
+                let gid = &rec.info.group_id;
+                if !guard.groups.contains_key(gid) {
+                    return true;
+                }
+                let live_workers = guard
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        &t.info.group_id == gid
+                            && t.info.role == TaskRole::Worker
+                            && t.info.exit_code.is_none()
+                    })
+                    .count();
+                if live_workers > 0 {
+                    *saw_live_worker = true;
+                    return false;
+                }
+                return *saw_live_worker || flushed_initial_unread;
+            }
+            return false;
+        }
+
+        if let Some(gid) = group_id {
+            if !guard.groups.contains_key(gid) {
+                return true;
+            }
+            let live_workers = guard
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.info.group_id == gid
+                        && t.info.role == TaskRole::Worker
+                        && t.info.exit_code.is_none()
+                })
+                .count();
+            if live_workers > 0 {
+                *saw_live_worker = true;
+                return false;
+            }
+            return *saw_live_worker || flushed_initial_unread;
+        }
+
+        false
+    }
+
+    pub fn get_settings(&self) -> DaemonSettings {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.settings.clone()
+    }
+
+    pub fn update_settings(
+        &self,
+        idle_threshold_ms: Option<u64>,
+        group_id: Option<&str>,
+        preferred_card_rows: Option<usize>,
+        theme: Option<String>,
+        pin_new_tasks: Option<bool>,
+    ) -> Result<DaemonSettings> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = theme {
+            guard.settings.theme = t;
+        }
+        if let Some(p) = pin_new_tasks {
+            guard.settings.pin_new_tasks = p;
+        }
+        if let Some(ms) = idle_threshold_ms {
+            guard.settings.idle_threshold_ms = ms.clamp(300, 30_000);
+        }
+        // Card rows now auto-wrap by terminal width in the TUI; the legacy per-group
+        // `preferred_card_rows` setting is accepted for wire compatibility but ignored.
+        let _ = (group_id, preferred_card_rows);
+        Ok(guard.settings.clone())
+    }
+
+    pub fn get_state(&self, filter_group: Option<&str>) -> Vec<WorkGroupInfo> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for gid in &guard.group_order {
+            if let Some(target) = filter_group {
+                if gid != target {
+                    continue;
+                }
+            }
+            if let Some(g) = guard.groups.get(gid) {
+                out.push(Self::snapshot_group(&guard, g));
+            }
+        }
+        out
+    }
+
+    /// Live working directory of a task's terminal process (follows `cd`), if still running.
+    fn live_dir(t: &TaskRecord) -> Option<String> {
+        t.pty
+            .as_ref()
+            .filter(|_| t.info.exit_code.is_none())
+            .and_then(|p| p.current_dir())
+            .map(|d| d.to_string_lossy().to_string())
+    }
+
+    /// A group's directory = its Main (steward) terminal's live cwd; the directory it was
+    /// created in is only the fallback.
+    fn group_dir(inner: &EngineInner, g: &WorkGroupRecord) -> String {
+        inner
+            .tasks
+            .get(&g.steward_id)
+            .and_then(Self::live_dir)
+            .unwrap_or_else(|| g.root_dir.clone())
+    }
+
+    fn snapshot_task_record(t: &TaskRecord, pinned: bool, idle_threshold_ms: u64) -> TaskInfo {
+        let mut info = t.info.clone();
+        if let Some(dir) = Self::live_dir(t) {
+            info.cwd = dir;
+        }
+        info.pinned = pinned;
+        info.unread_count = t.mailbox.iter().filter(|m| !m.read).count();
+        info.alive = info.exit_code.is_none();
+        info.agent_id = t.active_agent_id();
+        // A live task that reported `blocked` is awaiting a reply: `agstew reply` will queue it in
+        // its mailbox even before it reaches `agstew wait`, so report it as waiting on the mailbox.
+        info.waiting_on_mailbox = t.mailbox_waiters > 0
+            || (info.exit_code.is_none() && t.info.status == TaskStatus::Blocked);
+
+        if info.alive {
+            let quiet_cutoff = if matches!(info.status, TaskStatus::Done | TaskStatus::Blocked)
+                && t.explicit_quiet_status_at_ms > 0
+            {
+                t.explicit_quiet_status_at_ms.saturating_add(300)
+            } else {
+                t.explicit_quiet_status_at_ms
+            };
+            let pty_active = t
+                .pty
+                .as_ref()
+                .is_some_and(|p| p.is_actively_working_since(idle_threshold_ms, quiet_cutoff));
+            info.status = if info.status == TaskStatus::Blocked && !pty_active {
+                TaskStatus::Blocked
+            } else if pty_active {
+                TaskStatus::Running
+            } else if info.status == TaskStatus::Done {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Idle
+            };
+        }
+        info
+    }
+
+    fn snapshot_group(inner: &EngineInner, g: &WorkGroupRecord) -> WorkGroupInfo {
+        let mut tasks = Vec::with_capacity(g.task_order.len());
+        let threshold = inner.settings.idle_threshold_ms;
+        for tid in &g.task_order {
+            if let Some(t) = inner.tasks.get(tid) {
+                let pinned = is_task_pinned(&g.session_columns, tid);
+                tasks.push(Self::snapshot_task_record(t, pinned, threshold));
+            }
+        }
+        let preview_task_id = g
+            .preview_task_id
+            .as_ref()
+            .filter(|ptid| {
+                inner.tasks.contains_key(*ptid) && !is_task_pinned(&g.session_columns, ptid)
+            })
+            .cloned();
+        WorkGroupInfo {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            // A group has no fixed directory: it follows its Main (steward) terminal's live cwd.
+            root_dir: Self::group_dir(inner, g),
+            steward_id: g.steward_id.clone(),
+            tasks,
+            card_grid: g.card_grid.clone(),
+            session_columns: g.session_columns.clone(),
+            preview_task_id,
+            preview_weight: g.preview_weight,
+            created_at_ms: g.created_at_ms,
+        }
+    }
+
+    pub fn create_group(self: &Arc<Self>, params: CreateGroupParams) -> Result<WorkGroupInfo> {
+        let root_path = PathBuf::from(&params.root_dir);
+        if !root_path.exists() {
+            bail!("root_dir does not exist: {}", params.root_dir);
+        }
+        let canonical_root = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.clone())
+            .to_string_lossy()
+            .to_string();
+
+        let (group_id, steward_id, created_at) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.next_group_num += 1;
+            let gid = format!("g{}", guard.next_group_num);
+            let steward = format!("{gid}.t1");
+            (gid, steward, now_ms())
+        };
+
+        let steward_title = params
+            .steward_title
+            .unwrap_or_else(|| "Main".to_string());
+        let runtime_dir = self
+            .socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+        let session_ctx = TaskSessionEnv {
+            group_id: group_id.clone(),
+            task_id: steward_id.clone(),
+            parent_id: None,
+            role: TaskRole::Steward,
+            socket_path: Some(self.socket_path.clone()),
+        };
+        let (launch_plan, guide) = resolve_launch_plan(
+            &registry,
+            params.steward_agent.as_deref(),
+            params.steward_command.as_deref().unwrap_or(&[]),
+            None,
+            &session_ctx,
+        )?;
+        let cmd = launch_plan.command;
+
+        let mut envs = self.base_pty_envs(&group_id, &steward_id, None, TaskRole::Steward, guide);
+        envs.extend(launch_plan.extra_envs);
+        Self::maybe_inject_zdotdir(&cmd, &self.socket_path, &mut envs);
+
+        let rows = params.rows.unwrap_or(DEFAULT_PTY_ROWS);
+        let cols = params.cols.unwrap_or(DEFAULT_PTY_COLS);
+        let engine_weak = Arc::downgrade(self);
+        let exit_tid = steward_id.clone();
+
+        let pty = PtySession::spawn(
+            steward_id.clone(),
+            &cmd,
+            Path::new(&canonical_root),
+            &envs,
+            rows,
+            cols,
+            DEFAULT_LOG_CAPACITY,
+            true,
+            move |code| {
+                if let Some(eng) = engine_weak.upgrade() {
+                    eng.on_task_process_exit(&exit_tid, code);
+                }
+            },
+        )?;
+
+        let steward_agent_id =
+            Self::infer_agent_id(&registry, params.steward_agent.as_deref(), &cmd);
+        let steward_info = TaskInfo {
+            id: steward_id.clone(),
+            group_id: group_id.clone(),
+            parent_id: None,
+            role: TaskRole::Steward,
+            title: steward_title,
+            status: TaskStatus::Idle,
+            summary: "Ready".to_string(),
+            agent_id: steward_agent_id,
+            command: cmd,
+            cwd: canonical_root.clone(),
+            worktree_name: None,
+            worktree_path: None,
+            pinned: true,
+            unread_count: 0,
+            alive: true,
+            waiting_on_mailbox: false,
+            exit_code: None,
+            created_at_ms: created_at,
+        };
+
+        let mut session_columns = Vec::new();
+        pin_task_default(&mut session_columns, steward_id.clone());
+        let card_grid = init_card_grid(steward_id.clone());
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let group_record = WorkGroupRecord {
+            id: group_id.clone(),
+            name: params.name,
+            root_dir: canonical_root,
+            steward_id: steward_id.clone(),
+            task_order: vec![steward_id.clone()],
+            card_grid,
+            session_columns,
+            preview_task_id: None,
+            preview_weight: 100,
+            created_at_ms: created_at,
+            task_seq: 1,
+        };
+        guard.tasks.insert(
+            steward_id.clone(),
+            TaskRecord {
+                info: steward_info,
+                mailbox: Vec::new(),
+                mailbox_waiters: 0,
+                explicit_quiet_status_at_ms: 0,
+                pty: Some(pty),
+                agent_pid: None,
+            },
+        );
+        guard.group_order.push(group_id.clone());
+        guard.groups.insert(group_id.clone(), group_record);
+
+        append_log(
+            &self.socket_path,
+            LogFileKind::Daemon,
+            "INFO",
+            &format!("created workgroup id={group_id} steward={steward_id}"),
+        );
+
+        let snap = Self::snapshot_group(&guard, guard.groups.get(&group_id).unwrap());
+        Ok(snap)
+    }
+
+    pub fn rename_group(&self, group_id: &str, name: String) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = guard
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+        g.name = name;
+        Ok(())
+    }
+
+    pub fn close_group(&self, group_id: &str) -> Result<()> {
+        let ptys = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let g = guard
+                .groups
+                .remove(group_id)
+                .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+            guard.group_order.retain(|id| id != group_id);
+            let mut collected = Vec::new();
+            for tid in g.task_order {
+                if let Some(mut rec) = guard.tasks.remove(&tid) {
+                    if let Some(pty) = rec.pty.take() {
+                        collected.push(pty);
+                    }
+                }
+            }
+            collected
+        };
+        for pty in ptys {
+            let _ = pty.kill();
+        }
+        append_log(
+            &self.socket_path,
+            LogFileKind::Daemon,
+            "INFO",
+            &format!("closed workgroup id={group_id}"),
+        );
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn spawn_task(self: &Arc<Self>, params: SpawnTaskParams) -> Result<TaskInfo> {
+        let (group_id, group_root, steward_id, task_id, created_at) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let resolved_gid = match params.group_id.clone() {
+                Some(gid) => gid,
+                None => {
+                    if let Some(ref pid) = params.parent_id {
+                        guard
+                            .tasks
+                            .get(pid)
+                            .map(|t| t.info.group_id.clone())
+                            .ok_or_else(|| anyhow!("parent task not found: {pid}"))?
+                    } else {
+                        guard
+                            .group_order
+                            .first()
+                            .cloned()
+                            .ok_or_else(|| anyhow!("no workgroup exists yet; create a group first"))?
+                    }
+                }
+            };
+            let g = guard
+                .groups
+                .get(&resolved_gid)
+                .ok_or_else(|| anyhow!("workgroup not found: {resolved_gid}"))?;
+            let root = Self::group_dir(&guard, g);
+            let st_id = g.steward_id.clone();
+            let g = guard
+                .groups
+                .get_mut(&resolved_gid)
+                .ok_or_else(|| anyhow!("workgroup not found: {resolved_gid}"))?;
+            g.task_seq += 1;
+            let tid = format!("{resolved_gid}.t{}", g.task_seq);
+            (resolved_gid, root, st_id, tid, now_ms())
+        };
+
+        let parent_id = params.parent_id.or_else(|| Some(steward_id.clone()));
+
+        let (wt_name, wt_path, effective_cwd) = if let Some(ref wt_req) = params.worktree {
+            let base = params.cwd.as_deref().unwrap_or(&group_root);
+            let (slug, path) = ensure_worktree(Path::new(base), wt_req)?;
+            let path_str = path.to_string_lossy().to_string();
+            (Some(slug), Some(path_str.clone()), path_str)
+        } else {
+            let dir = params.cwd.unwrap_or_else(|| group_root.clone());
+            (None, None, dir)
+        };
+
+        let runtime_dir = self
+            .socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+        let session_ctx = TaskSessionEnv {
+            group_id: group_id.clone(),
+            task_id: task_id.clone(),
+            parent_id: parent_id.clone(),
+            role: TaskRole::Worker,
+            socket_path: Some(self.socket_path.clone()),
+        };
+        let (launch_plan, guide) = resolve_launch_plan(
+            &registry,
+            params.agent.as_deref(),
+            &params.command,
+            params.prompt.as_deref(),
+            &session_ctx,
+        )?;
+        let cmd = launch_plan.command;
+
+        let mut envs =
+            self.base_pty_envs(&group_id, &task_id, parent_id.as_deref(), TaskRole::Worker, guide);
+        envs.extend(launch_plan.extra_envs);
+        Self::maybe_inject_zdotdir(&cmd, &self.socket_path, &mut envs);
+
+        let rows = params.rows.unwrap_or(DEFAULT_PTY_ROWS);
+        let cols = params.cols.unwrap_or(DEFAULT_PTY_COLS);
+        let engine_weak = Arc::downgrade(self);
+        let exit_tid = task_id.clone();
+
+        let pty = PtySession::spawn(
+            task_id.clone(),
+            &cmd,
+            Path::new(&effective_cwd),
+            &envs,
+            rows,
+            cols,
+            DEFAULT_LOG_CAPACITY,
+            false,
+            move |code| {
+                if let Some(eng) = engine_weak.upgrade() {
+                    eng.on_task_process_exit(&exit_tid, code);
+                }
+            },
+        )?;
+
+        let summary = params
+            .summary
+            .unwrap_or_else(|| cmd.join(" "));
+
+        let worker_agent_id = Self::infer_agent_id(&registry, params.agent.as_deref(), &cmd);
+        let will_pin = params.pin || params.placement.is_some();
+        let mut task_info = TaskInfo {
+            id: task_id.clone(),
+            group_id: group_id.clone(),
+            parent_id,
+            role: TaskRole::Worker,
+            title: params.title,
+            status: TaskStatus::Running,
+            summary,
+            agent_id: worker_agent_id,
+            command: cmd,
+            cwd: effective_cwd,
+            worktree_name: wt_name,
+            worktree_path: wt_path,
+            pinned: will_pin,
+            unread_count: 0,
+            alive: true,
+            waiting_on_mailbox: false,
+            exit_code: None,
+            created_at_ms: created_at,
+        };
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = guard
+            .groups
+            .get_mut(&group_id)
+            .ok_or_else(|| anyhow!("workgroup disappeared: {group_id}"))?;
+        g.task_order.push(task_id.clone());
+        place_new_card(&mut g.card_grid, task_id.clone());
+        if let Some(target_placement) = params.placement {
+            move_session(&mut g.session_columns, task_id.clone(), target_placement);
+        } else if params.pin {
+            pin_task_default(&mut g.session_columns, task_id.clone());
+        }
+        task_info.pinned = is_task_pinned(&g.session_columns, &task_id);
+
+        guard.tasks.insert(
+            task_id,
+            TaskRecord {
+                info: task_info.clone(),
+                mailbox: Vec::new(),
+                mailbox_waiters: 0,
+                explicit_quiet_status_at_ms: 0,
+                pty: Some(pty),
+                agent_pid: None,
+            },
+        );
+        append_log(
+            &self.socket_path,
+            LogFileKind::Daemon,
+            "INFO",
+            &format!(
+                "spawned task id={} group={} title=\"{}\" pinned={}",
+                task_info.id, task_info.group_id, task_info.title, task_info.pinned
+            ),
+        );
+        self.notify.notify_waiters();
+        Ok(task_info)
+    }
+
+    pub fn update_task(&self, params: UpdateTaskParams) -> Result<TaskInfo> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let threshold = guard.settings.idle_threshold_ms;
+        let rec = guard
+            .tasks
+            .get_mut(&params.task_id)
+            .ok_or_else(|| anyhow!("task not found: {}", params.task_id))?;
+        if let Some(title) = params.title {
+            rec.info.title = title;
+        }
+        if let Some(status) = params.status {
+            rec.info.status = status;
+            if status == TaskStatus::Running {
+                rec.explicit_quiet_status_at_ms = 0;
+                if let Some(ref p) = rec.pty {
+                    p.touch_activity();
+                }
+            } else {
+                rec.explicit_quiet_status_at_ms = now_ms();
+            }
+        }
+        if let Some(summary) = params.summary {
+            rec.info.summary = summary;
+        }
+        if let Some(agent_id) = params.agent_id {
+            let trimmed = agent_id.trim();
+            rec.info.agent_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+            rec.agent_pid = params.agent_pid;
+        }
+        let gid = rec.info.group_id.clone();
+        let pinned = guard
+            .groups
+            .get(&gid)
+            .map(|g| is_task_pinned(&g.session_columns, &params.task_id))
+            .unwrap_or(false);
+        let snap = Self::snapshot_task_record(&guard.tasks[&params.task_id], pinned, threshold);
+        self.notify.notify_waiters();
+        Ok(snap)
+    }
+
+    /// Nearest *live* task walking up the parent chain from `start` (inclusive). Missing or
+    /// exited ancestors are skipped; the group's steward is always the final fallback, so reports
+    /// and exit events of orphaned subtasks are never lost.
+    fn nearest_live_ancestor(inner: &EngineInner, group_id: &str, start: Option<&str>) -> Option<TaskId> {
+        let steward = inner.groups.get(group_id).map(|g| g.steward_id.clone());
+        let mut cur = start.map(str::to_string);
+        for _ in 0..64 {
+            let Some(id) = cur.take() else { break };
+            match inner.tasks.get(&id) {
+                Some(t) if t.info.exit_code.is_none() => return Some(id),
+                Some(t) => cur = t.info.parent_id.clone(),
+                None => break,
+            }
+        }
+        steward
+    }
+
+    pub fn report_task(&self, params: ReportTaskParams) -> Result<MailboxMessage> {
+        let msg = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (group_id, from_title, default_recipient, current_status) = {
+                let from_rec = guard
+                    .tasks
+                    .get_mut(&params.from_task_id)
+                    .ok_or_else(|| anyhow!("sender task not found: {}", params.from_task_id))?;
+                if let Some(st) = params.status {
+                    from_rec.info.status = st;
+                    if st == TaskStatus::Running {
+                        from_rec.explicit_quiet_status_at_ms = 0;
+                        if let Some(ref p) = from_rec.pty {
+                            p.touch_activity();
+                        }
+                    } else {
+                        from_rec.explicit_quiet_status_at_ms = now_ms();
+                    }
+                }
+                from_rec.info.summary = params.message.clone();
+                let gid = from_rec.info.group_id.clone();
+                let title = from_rec.info.title.clone();
+                let st = from_rec.info.status;
+                let parent = from_rec.info.parent_id.clone();
+                (gid, title, parent, st)
+            };
+
+            let steward_fallback = guard
+                .groups
+                .get(&group_id)
+                .map(|g| g.steward_id.clone())
+                .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+
+            let to_task_id = params.to_task_id.unwrap_or_else(|| {
+                Self::nearest_live_ancestor(&guard, &group_id, default_recipient.as_deref())
+                    .unwrap_or(steward_fallback)
+            });
+
+            guard.next_seq += 1;
+            let message = MailboxMessage {
+                seq: guard.next_seq,
+                timestamp_ms: now_ms(),
+                group_id,
+                from_task_id: params.from_task_id,
+                from_title,
+                to_task_id: to_task_id.clone(),
+                kind: MailboxKind::Report,
+                status: current_status,
+                body: params.message,
+                read: false,
+            };
+
+            let target = guard
+                .tasks
+                .get_mut(&to_task_id)
+                .ok_or_else(|| anyhow!("recipient task not found: {to_task_id}"))?;
+            target.mailbox.push(message.clone());
+            target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
+            message
+        };
+
+        let _ = self.event_tx.send(msg.clone());
+        self.notify.notify_waiters();
+        Ok(msg)
+    }
+
+    pub fn reply_task(&self, params: ReplyTaskParams) -> Result<MailboxMessage> {
+        let raw_text = params.message.clone();
+        let (msg, fallback_pty, fallback_agent_meta) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let group_id = {
+                let target_check = guard
+                    .tasks
+                    .get(&params.to_task_id)
+                    .ok_or_else(|| anyhow!("recipient task not found: {}", params.to_task_id))?;
+                if let Some(code) = target_check.info.exit_code {
+                    bail!(
+                        "task {} process has already exited (code {code}); use `agstew spawn` to launch a new subtask",
+                        params.to_task_id
+                    );
+                }
+                target_check.info.group_id.clone()
+            };
+
+            let steward_id = guard
+                .groups
+                .get(&group_id)
+                .map(|g| g.steward_id.clone())
+                .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+
+            let from_id = params.from_task_id.unwrap_or(steward_id);
+            let (from_title, from_status) = guard
+                .tasks
+                .get(&from_id)
+                .map(|t| (t.info.title.clone(), t.info.status))
+                .unwrap_or_else(|| ("steward".to_string(), TaskStatus::Running));
+
+            guard.next_seq += 1;
+            let seq = guard.next_seq;
+
+            let target = guard
+                .tasks
+                .get_mut(&params.to_task_id)
+                .ok_or_else(|| anyhow!("recipient task not found: {}", params.to_task_id))?;
+
+            // Mailbox delivery when someone is waiting on it, or when the task reported `blocked`
+            // (it is about to run `agstew wait`; typing the answer into its PTY would strand it).
+            let has_mailbox_waiter = target.mailbox_waiters > 0
+                || (target.info.status == TaskStatus::Blocked && target.info.exit_code.is_none());
+            target.info.status = TaskStatus::Running;
+            target.explicit_quiet_status_at_ms = 0;
+
+            let (message, direct_pty, agent_meta) = if has_mailbox_waiter {
+                let msg = MailboxMessage {
+                    seq,
+                    timestamp_ms: now_ms(),
+                    group_id,
+                    from_task_id: from_id,
+                    from_title,
+                    to_task_id: params.to_task_id.clone(),
+                    kind: MailboxKind::Reply,
+                    status: from_status,
+                    body: params.message,
+                    read: false,
+                };
+                target.mailbox.push(msg.clone());
+                (msg, None, None)
+            } else {
+                // Subtask is alive at its interactive Agent/Shell prompt and NOT waiting on mailbox:
+                // automatically forward directly to its PTY using its Agent's configured submit key.
+                target.info.summary = params.message.clone();
+                let agent_meta = (target.active_agent_id(), target.info.command.clone());
+                let msg = MailboxMessage {
+                    seq,
+                    timestamp_ms: now_ms(),
+                    group_id,
+                    from_task_id: from_id,
+                    from_title,
+                    to_task_id: params.to_task_id.clone(),
+                    kind: MailboxKind::Reply,
+                    status: from_status,
+                    body: format!(
+                        "{} [auto-delivered to PTY stdin: task had no active mailbox waiter; prefer `agstew send` for follow-up tasks]",
+                        params.message
+                    ),
+                    read: true,
+                };
+                target.mailbox.push(msg.clone());
+                (msg, target.pty.clone(), Some(agent_meta))
+            };
+
+            target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
+            (message, direct_pty, agent_meta)
+        };
+
+        if let Some(pty) = fallback_pty {
+            let (aid, cmd) = fallback_agent_meta.unwrap_or((None, Vec::new()));
+            let submit_frames = self.resolve_task_submit_frames(aid.as_deref(), &cmd, None);
+            pty.send_text_with_submit(&raw_text, &submit_frames)?;
+        } else {
+            let _ = self.event_tx.send(msg.clone());
+        }
+        self.notify.notify_waiters();
+        Ok(msg)
+    }
+
+    fn on_task_process_exit(&self, task_id: &str, exit_code: i32) {
+        let maybe_msg = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(task_rec) = guard.tasks.get_mut(task_id) else {
+                return;
+            };
+            task_rec.info.exit_code = Some(exit_code);
+            task_rec.info.alive = false;
+            let final_status = if task_rec.info.status == TaskStatus::Done || exit_code == 0 {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Exited
+            };
+            task_rec.info.status = final_status;
+            task_rec.info.summary = format!("Exited (code {exit_code})");
+
+            let gid = task_rec.info.group_id.clone();
+            let from_title = task_rec.info.title.clone();
+            let parent = task_rec.info.parent_id.clone();
+            let is_steward = task_rec.info.role == TaskRole::Steward;
+
+            if is_steward {
+                None
+            } else {
+                let recipient = Self::nearest_live_ancestor(&guard, &gid, parent.as_deref());
+                if let Some(to_id) = recipient {
+                    guard.next_seq += 1;
+                    let msg = MailboxMessage {
+                        seq: guard.next_seq,
+                        timestamp_ms: now_ms(),
+                        group_id: gid,
+                        from_task_id: task_id.to_string(),
+                        from_title,
+                        to_task_id: to_id.clone(),
+                        kind: MailboxKind::Exited,
+                        status: final_status,
+                        body: format!("Process exited with code {exit_code}"),
+                        read: false,
+                    };
+                    if let Some(target_rec) = guard.tasks.get_mut(&to_id) {
+                        target_rec.mailbox.push(msg.clone());
+                        target_rec.info.unread_count =
+                            target_rec.mailbox.iter().filter(|m| !m.read).count();
+                    }
+                    Some(msg)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(msg) = maybe_msg {
+            let _ = self.event_tx.send(msg);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn get_inbox(&self, task_id: &str, mark_read: bool) -> Result<Vec<MailboxMessage>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = guard
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+        let mut out = Vec::new();
+        for m in &mut rec.mailbox {
+            if !m.read {
+                out.push(m.clone());
+                if mark_read {
+                    m.read = true;
+                }
+            }
+        }
+        rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
+        Ok(out)
+    }
+
+    pub fn mark_message_read(&self, task_id: &str, seq: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.tasks.get_mut(task_id) {
+            for m in &mut rec.mailbox {
+                if m.seq == seq {
+                    m.read = true;
+                }
+            }
+            rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
+        }
+    }
+
+    pub fn resolve_default_recipient(
+        &self,
+        target_task: Option<&str>,
+        group_id: Option<&str>,
+    ) -> Result<TaskId> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tid) = target_task {
+            if guard.tasks.contains_key(tid) {
+                return Ok(tid.to_string());
+            }
+            bail!("task not found: {tid}");
+        }
+        let gid = match group_id {
+            Some(g) => g.to_string(),
+            None => guard
+                .group_order
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow!("no workgroup available"))?,
+        };
+        let g = guard
+            .groups
+            .get(&gid)
+            .ok_or_else(|| anyhow!("workgroup not found: {gid}"))?;
+        Ok(g.steward_id.clone())
+    }
+
+    /// Whether the task's PTY is still streaming output (snapshot status `Running`).
+    fn task_output_still_flowing(&self, task_id: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = guard.tasks.get(task_id) else {
+            return false;
+        };
+        if t.info.exit_code.is_some() {
+            return false;
+        }
+        let threshold = guard.settings.idle_threshold_ms;
+        Self::snapshot_task_record(t, false, threshold).status == TaskStatus::Running
+    }
+
+    /// Hold back a `status=done` report wake-up until the sender's terminal has settled.
+    ///
+    /// Interactive agents (notably Claude Code) usually call `agstew report --status done` as a
+    /// tool call and then keep streaming their final answer. Waking the steward immediately makes
+    /// it summarize before the subtask's final output exists, so `watch` / `wait` deliver the event
+    /// only once the sender's PTY has been quiet for the idle threshold (capped at
+    /// [`DONE_SETTLE_MAX_MS`]). Other events are delivered immediately.
+    pub async fn settle_before_delivery(&self, msg: &MailboxMessage) {
+        if msg.kind != MailboxKind::Report || msg.status != TaskStatus::Done {
+            return;
+        }
+        let threshold = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.idle_threshold_ms
+        };
+        let start = tokio::time::Instant::now();
+        let max = Duration::from_millis(DONE_SETTLE_MAX_MS);
+        // A full quiet window lets the sender start printing its trailing output first.
+        tokio::time::sleep(Duration::from_millis(threshold + 500).min(max)).await;
+        while start.elapsed() < max && self.task_output_still_flowing(&msg.from_task_id) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    pub async fn wait_events(
+        self: &Arc<Self>,
+        params: WaitEventsParams,
+    ) -> Result<Vec<MailboxMessage>> {
+        let target_id = self.resolve_default_recipient(
+            params.target_task_id.as_deref(),
+            params.group_id.as_deref(),
+        )?;
+        let _waiter_guard = self.acquire_mailbox_waiter(&target_id);
+
+        let deadline = params
+            .timeout_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+
+        loop {
+            let notified = self.notify.notified();
+            let ready: Option<Vec<MailboxMessage>> = 'scan: {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if params.wait_all_children {
+                    let group_id = guard
+                        .tasks
+                        .get(&target_id)
+                        .map(|t| t.info.group_id.clone())
+                        .ok_or_else(|| anyhow!("task not found: {target_id}"))?;
+
+                    let children: Vec<&TaskRecord> = guard
+                        .tasks
+                        .values()
+                        .filter(|t| {
+                            t.info.group_id == group_id
+                                && t.info.id != target_id
+                                && (t.info.parent_id.as_deref() == Some(target_id.as_str())
+                                    || params.target_task_id.is_none())
+                        })
+                        .collect();
+
+                    let any_blocked = children.iter().any(|c| c.info.status == TaskStatus::Blocked);
+                    let all_finished = children.iter().all(|c| {
+                        c.info.exit_code.is_some()
+                            || matches!(c.info.status, TaskStatus::Done | TaskStatus::Exited)
+                    });
+
+                    if children.is_empty() || any_blocked || all_finished {
+                        let rec = guard.tasks.get_mut(&target_id).unwrap();
+                        let mut drained = Vec::new();
+                        for m in &mut rec.mailbox {
+                            if !m.read {
+                                if let Some(ref filter_from) = params.filter_from_task_id {
+                                    if &m.from_task_id != filter_from {
+                                        continue;
+                                    }
+                                }
+                                m.read = true;
+                                drained.push(m.clone());
+                            }
+                        }
+                        rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
+                        break 'scan Some(drained);
+                    }
+                } else {
+                    let rec = guard
+                        .tasks
+                        .get_mut(&target_id)
+                        .ok_or_else(|| anyhow!("task not found: {target_id}"))?;
+                    let mut matched = Vec::new();
+                    for m in &mut rec.mailbox {
+                        if !m.read {
+                            if let Some(ref filter_from) = params.filter_from_task_id {
+                                if &m.from_task_id != filter_from {
+                                    continue;
+                                }
+                            }
+                            m.read = true;
+                            matched.push(m.clone());
+                        }
+                    }
+                    rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
+                    if !matched.is_empty() {
+                        break 'scan Some(matched);
+                    }
+                }
+                None
+            };
+            if let Some(msgs) = ready {
+                for m in &msgs {
+                    self.settle_before_delivery(m).await;
+                }
+                return Ok(msgs);
+            }
+
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    return Ok(Vec::new());
+                }
+                if tokio::time::timeout_at(dl, notified).await.is_err() {
+                    return Ok(Vec::new());
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    pub fn get_logs(&self, task_id: &str, tail: usize) -> Result<Vec<String>> {
+        let pty = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            rec.pty
+                .clone()
+                .ok_or_else(|| anyhow!("task has no active terminal buffer: {task_id}"))?
+        };
+        Ok(pty.log_tail(tail))
+    }
+
+    pub fn send_input(
+        &self,
+        task_id: &str,
+        text: &str,
+        press_enter: bool,
+        submit_key_override: Option<&str>,
+    ) -> Result<()> {
+        let (pty, agent_id, cmd) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get_mut(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            if let Some(code) = rec.info.exit_code {
+                bail!("task {task_id} process has already exited (code {code}); cannot send input");
+            }
+            if press_enter {
+                rec.info.status = TaskStatus::Running;
+                rec.explicit_quiet_status_at_ms = 0;
+                if !text.trim().is_empty() {
+                    rec.info.summary = text.trim().to_string();
+                }
+            }
+            let pty = rec
+                .pty
+                .clone()
+                .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?;
+            (pty, rec.active_agent_id(), rec.info.command.clone())
+        };
+        if press_enter {
+            let submit_frames =
+                self.resolve_task_submit_frames(agent_id.as_deref(), &cmd, submit_key_override);
+            pty.send_text_with_submit(text, &submit_frames)
+        } else {
+            pty.send_text_with_submit(text, &[])
+        }
+    }
+
+    pub fn write_pty_raw(&self, task_id: &str, data: &[u8]) -> Result<()> {
+        let pty = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get_mut(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            if rec.info.exit_code.is_none() && (data.contains(&b'\r') || data.contains(&b'\n')) {
+                rec.explicit_quiet_status_at_ms = 0;
+                if matches!(rec.info.status, TaskStatus::Done | TaskStatus::Blocked) {
+                    rec.info.status = TaskStatus::Running;
+                }
+            }
+            rec.pty
+                .clone()
+                .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?
+        };
+        pty.write_bytes(data)
+    }
+
+    pub fn resize_pty(&self, task_id: &str, rows: u16, cols: u16) -> Result<()> {
+        let pty = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            rec.pty
+                .clone()
+                .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?
+        };
+        pty.resize(rows, cols)
+    }
+
+    pub fn scroll_pty(&self, task_id: &str, delta_lines: i32) -> Result<()> {
+        let pty = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            rec.pty
+                .clone()
+                .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?
+        };
+        let _ = pty.scroll(delta_lines);
+        Ok(())
+    }
+
+    pub fn get_screens(&self, task_ids: &[TaskId]) -> Vec<ScreenSnapshot> {
+        let ptys: Vec<Arc<PtySession>> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            task_ids
+                .iter()
+                .filter_map(|id| guard.tasks.get(id).and_then(|r| r.pty.clone()))
+                .collect()
+        };
+        ptys.into_iter().map(|p| p.screen_snapshot()).collect()
+    }
+
+    pub fn set_pin(&self, task_id: &str, pinned: bool) -> Result<TaskInfo> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let threshold = guard.settings.idle_threshold_ms;
+        let gid = guard
+            .tasks
+            .get(task_id)
+            .map(|t| t.info.group_id.clone())
+            .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+        {
+            let g = guard
+                .groups
+                .get_mut(&gid)
+                .ok_or_else(|| anyhow!("workgroup not found: {gid}"))?;
+            if pinned {
+                pin_task_default(&mut g.session_columns, task_id.to_string());
+                if g.preview_task_id.as_deref() == Some(task_id) {
+                    g.preview_task_id = None;
+                }
+            } else {
+                unpin_task(&mut g.session_columns, task_id);
+            }
+        }
+        let is_pinned = guard
+            .groups
+            .get(&gid)
+            .map(|g| is_task_pinned(&g.session_columns, task_id))
+            .unwrap_or(false);
+        guard.tasks.get_mut(task_id).unwrap().info.pinned = is_pinned;
+        Ok(Self::snapshot_task_record(
+            &guard.tasks[task_id],
+            is_pinned,
+            threshold,
+        ))
+    }
+
+    pub fn set_preview(&self, group_id: &str, task_id: Option<&str>) -> Result<WorkGroupInfo> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tid) = task_id {
+            let belongs = guard
+                .tasks
+                .get(tid)
+                .map(|t| t.info.group_id == group_id)
+                .unwrap_or(false);
+            if !belongs {
+                bail!("task {tid} does not belong to workgroup {group_id}");
+            }
+        }
+        {
+            let g = guard
+                .groups
+                .get_mut(group_id)
+                .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+            match task_id {
+                Some(tid) if !is_task_pinned(&g.session_columns, tid) => {
+                    g.preview_task_id = Some(tid.to_string());
+                }
+                _ => {
+                    g.preview_task_id = None;
+                }
+            }
+        }
+        Ok(Self::snapshot_group(&guard, guard.groups.get(group_id).unwrap()))
+    }
+
+    pub fn move_card(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        target: CardMoveTarget,
+    ) -> Result<WorkGroupInfo> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.tasks.contains_key(task_id) {
+            bail!("task not found: {task_id}");
+        }
+        let g = guard
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+        if !g.task_order.iter().any(|t| t == task_id) {
+            bail!("task {task_id} does not belong to workgroup {group_id}");
+        }
+        move_card(&mut g.card_grid, task_id.to_string(), target);
+        Ok(Self::snapshot_group(&guard, guard.groups.get(group_id).unwrap()))
+    }
+
+    pub fn set_session_weights(
+        &self,
+        group_id: &str,
+        col_index: Option<usize>,
+        weights: &[u16],
+    ) -> Result<WorkGroupInfo> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = guard
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+        let col_weights = if col_index.is_none() && weights.len() == g.session_columns.len() + 1 {
+            // Trailing entry = temporary preview column.
+            g.preview_weight = weights[weights.len() - 1].clamp(1, 10_000);
+            &weights[..weights.len() - 1]
+        } else {
+            weights
+        };
+        set_session_weights(&mut g.session_columns, col_index, col_weights).map_err(|e| anyhow!(e))?;
+        Ok(Self::snapshot_group(&guard, guard.groups.get(group_id).unwrap()))
+    }
+
+    pub fn move_session(
+        &self,
+        group_id: &str,
+        task_id: &str,
+        target: SessionMoveTarget,
+    ) -> Result<WorkGroupInfo> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.tasks.contains_key(task_id) {
+            bail!("task not found: {task_id}");
+        }
+        {
+            let g = guard
+                .groups
+                .get_mut(group_id)
+                .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+            if !g.task_order.iter().any(|t| t == task_id) {
+                bail!("task {task_id} does not belong to workgroup {group_id}");
+            }
+            move_session(&mut g.session_columns, task_id.to_string(), target);
+            if g.preview_task_id.as_deref() == Some(task_id) {
+                g.preview_task_id = None;
+            }
+        }
+        if let Some(rec) = guard.tasks.get_mut(task_id) {
+            rec.info.pinned = true;
+        }
+        Ok(Self::snapshot_group(&guard, guard.groups.get(group_id).unwrap()))
+    }
+
+    /// `(worktree_path, shared_with_another_task, unsaved_work)` for a task's worktree.
+    pub fn worktree_status(&self, task_id: &str) -> Result<(Option<String>, bool, Option<String>)> {
+        let (path, shared) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            let Some(path) = rec.info.worktree_path.clone() else {
+                return Ok((None, false, None));
+            };
+            let shared = guard
+                .tasks
+                .values()
+                .any(|t| t.info.id != task_id && t.info.worktree_path.as_deref() == Some(&path));
+            (path, shared)
+        };
+        let work = worktree_work_summary(Path::new(&path));
+        Ok((Some(path), shared, work))
+    }
+
+    pub fn kill_task(&self, task_id: &str, remove_worktree: bool) -> Result<()> {
+        let (pty, wt_cleanup) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
+            if rec.info.role == TaskRole::Steward {
+                bail!(
+                    "cannot remove the primary steward task {task_id}; close the workgroup instead"
+                );
+            }
+            let gid = rec.info.group_id.clone();
+            let rec = guard.tasks.remove(task_id).unwrap();
+            // Re-parent the closed task's direct children to its nearest live ancestor (the
+            // steward at the latest) so their reports, exit events and `wait --all` keep working.
+            let adoptive = Self::nearest_live_ancestor(&guard, &gid, rec.info.parent_id.as_deref());
+            for t in guard.tasks.values_mut() {
+                if t.info.group_id == gid && t.info.parent_id.as_deref() == Some(task_id) {
+                    t.info.parent_id = adoptive.clone();
+                }
+            }
+            let mut wt_info = None;
+            if let Some(g) = guard.groups.get_mut(&gid) {
+                g.task_order.retain(|id| id != task_id);
+                remove_card_keep_preference(&mut g.card_grid, task_id);
+                unpin_task(&mut g.session_columns, task_id);
+                if g.preview_task_id.as_deref() == Some(task_id) {
+                    g.preview_task_id = None;
+                }
+                if remove_worktree {
+                    if let Some(wt_path) = rec.info.worktree_path.clone() {
+                        // `<repo>/.agstew/worktrees/<slug>` → its repo, independent of where the
+                        // group (Main) is now.
+                        let wt = PathBuf::from(wt_path);
+                        let repo = wt
+                            .ancestors()
+                            .nth(3)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from(g.root_dir.clone()));
+                        wt_info = Some((repo, wt));
+                    }
+                }
+            }
+            // Never remove a worktree another open task still works in.
+            if let Some(ref wt) = rec.info.worktree_path {
+                if guard
+                    .tasks
+                    .values()
+                    .any(|t| t.info.worktree_path.as_deref() == Some(wt.as_str()))
+                {
+                    wt_info = None;
+                }
+            }
+
+            // A user-initiated close (TUI `Close` / `agstew kill`) is deliberately NOT turned into a
+            // mailbox event: the steward must not be woken to comment on it. Waking waiters below
+            // still lets `agstew watch` exit once no watched subtask remains ("Monitor ended").
+
+            (rec.pty, wt_info)
+        };
+
+        if let Some(pty) = pty {
+            let _ = pty.kill();
+        }
+        if let Some((base, wt_path)) = wt_cleanup {
+            cleanup_worktree(&base, &wt_path).context("failed cleaning up git worktree")?;
+        }
+        append_log(
+            &self.socket_path,
+            LogFileKind::Daemon,
+            "INFO",
+            &format!("killed task id={task_id} remove_worktree={remove_worktree}"),
+        );
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    /// Snapshot everything for a live restart. PTY masters stay open (CLOEXEC cleared) so they
+    /// survive the coming `exec`; after this call the process must exec or exit.
+    pub fn export_handoff(&self) -> EngineHandoff {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let groups = guard
+            .group_order
+            .iter()
+            .filter_map(|gid| guard.groups.get(gid))
+            .map(|g| GroupHandoff {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                root_dir: g.root_dir.clone(),
+                steward_id: g.steward_id.clone(),
+                task_order: g.task_order.clone(),
+                card_grid: g.card_grid.clone(),
+                session_columns: g.session_columns.clone(),
+                preview_task_id: g.preview_task_id.clone(),
+                preview_weight: g.preview_weight,
+                created_at_ms: g.created_at_ms,
+                task_seq: g.task_seq,
+            })
+            .collect();
+        let tasks = guard
+            .tasks
+            .values()
+            .map(|t| TaskHandoff {
+                info: t.info.clone(),
+                mailbox: t.mailbox.clone(),
+                explicit_quiet_status_at_ms: t.explicit_quiet_status_at_ms,
+                agent_pid: t.agent_pid,
+                pty: t
+                    .pty
+                    .as_ref()
+                    .filter(|_| t.info.exit_code.is_none())
+                    .map(|p| p.handoff()),
+            })
+            .collect();
+        EngineHandoff {
+            version: HANDOFF_VERSION,
+            next_group_num: guard.next_group_num,
+            next_seq: guard.next_seq,
+            settings: guard.settings.clone(),
+            group_order: guard.group_order.clone(),
+            groups,
+            tasks,
+        }
+    }
+
+    /// Rebuild a freshly started engine from a hand-off, re-attaching every live PTY.
+    pub fn import_handoff(self: &Arc<Self>, h: EngineHandoff) -> Result<()> {
+        if h.version != HANDOFF_VERSION {
+            bail!("unsupported hand-off version {}", h.version);
+        }
+        let mut tasks = HashMap::new();
+        for t in h.tasks {
+            let tid = t.info.id.clone();
+            let pty = match t.pty {
+                Some(ph) => {
+                    let engine_weak = Arc::downgrade(self);
+                    let exit_tid = tid.clone();
+                    match PtySession::resume(tid.clone(), ph, DEFAULT_LOG_CAPACITY, move |code| {
+                        if let Some(eng) = engine_weak.upgrade() {
+                            eng.on_task_process_exit(&exit_tid, code);
+                        }
+                    }) {
+                        Ok(p) => Some(p),
+                        Err(err) => {
+                            append_log(
+                                &self.socket_path,
+                                LogFileKind::Daemon,
+                                "WARN",
+                                &format!("could not re-attach PTY of {tid}: {err:#}"),
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            tasks.insert(
+                tid,
+                TaskRecord {
+                    info: t.info,
+                    mailbox: t.mailbox,
+                    mailbox_waiters: 0,
+                    explicit_quiet_status_at_ms: t.explicit_quiet_status_at_ms,
+                    pty,
+                    agent_pid: t.agent_pid,
+                },
+            );
+        }
+        let groups = h
+            .groups
+            .into_iter()
+            .map(|g| {
+                (
+                    g.id.clone(),
+                    WorkGroupRecord {
+                        id: g.id,
+                        name: g.name,
+                        root_dir: g.root_dir,
+                        steward_id: g.steward_id,
+                        task_order: g.task_order,
+                        card_grid: g.card_grid,
+                        session_columns: g.session_columns,
+                        preview_task_id: g.preview_task_id,
+                        preview_weight: g.preview_weight,
+                        created_at_ms: g.created_at_ms,
+                        task_seq: g.task_seq,
+                    },
+                )
+            })
+            .collect();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next_group_num = h.next_group_num;
+        guard.next_seq = h.next_seq;
+        guard.settings = h.settings;
+        guard.group_order = h.group_order;
+        guard.groups = groups;
+        guard.tasks = tasks;
+        Ok(())
+    }
+
+    pub fn shutdown_all(&self) {
+        let ptys: Vec<Arc<PtySession>> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .tasks
+                .values_mut()
+                .filter_map(|t| t.pty.take())
+                .collect()
+        };
+        for p in ptys {
+            let _ = p.kill();
+        }
+        self.notify.notify_waiters();
+    }
+}

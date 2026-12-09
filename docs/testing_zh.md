@@ -1,0 +1,114 @@
+# 端到端测试体系 (`agstew`)
+
+[English](./testing.md) | 简体中文
+
+本文档说明 `agstew` 的端到端测试方式：每个用例独立的隔离环境、四家内置 CLI Agent 的脚本化替身、跨 Agent 唤醒矩阵，以及真实 TUI 的无头驱动器。
+
+---
+
+## 1. 测试分层
+
+| 层级 | 位置 | 验证内容 |
+|---|---|---|
+| 单元测试 | `crates/*/src/**`（`#[cfg(test)]`） | 纯逻辑：布局计算、ANSI 剥离、按键编码、配置解析、固定状态的渲染 |
+| 协议 e2e | `crates/agstew-server/tests/e2e_coordination.rs` | 进程内 Daemon + `UdsClient`：不经 CLI 的 RPC 语义 |
+| **系统 e2e** | `crates/agstew-cli/tests/e2e/` | 真实 `agstew` 二进制、真实后台 Daemon、真实 PTY、模拟 Agent 与真实 TUI |
+
+按 `AGENTS.md` 的标准验证命令运行全部测试，或仅运行系统套件：
+
+```bash
+cargo test -p agstew-cli --test e2e                     # 全部系统 e2e
+cargo test -p agstew-cli --test e2e -- wakeup           # 子串过滤
+cargo test -p agstew-cli --test e2e -- --exact tui::detach_and_reattach_restore_the_same_workspace
+cargo test -p agstew-cli --test e2e -- --list
+cargo test -p agstew-cli --test e2e -- --test-threads 1 # 串行（也支持 $RUST_TEST_THREADS）
+```
+
+完整套件约 15 秒。
+
+---
+
+## 2. 隔离环境（`support/env.rs`）
+
+每个用例都会构建独立的 `E2e` 环境：
+
+- **独立 `$HOME`**：位于 `/tmp/agstew-e2e-<pid>-<n>/home`。Daemon 因此使用*默认*运行时布局（`~/.agstew/agstew.sock`、`shims/`、`logs/`、`context/`、`agents/`），开发者本机真实的 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.config/opencode` 不会产生任何影响。
+- **清洗过的进程环境**（`env_clear`）：`SHELL=/bin/sh`、最小 `PATH`，不继承任何 `AGSTEW_*`，因此即使在 agstew 窗格内运行套件，结果也完全一致。
+- **`PATH` 上的模拟 Agent**：使用真实名称 `claude`、`agy`、`codex`、`opencode`，以及通过 `~/.agstew/agents/mybot.json` 注册的自定义 Agent `mybot`。
+- **按 Agent 区分的发送键配置**：写入隔离 home，让每个 Agent 使用不同的非默认发送键，`agstew send` / `reply` 必须逐一识别：
+
+  | Agent | 配置文件 | 发送键 | 期望的 PTY 字节 |
+  |---|---|---|---|
+  | `claude` | `~/.claude/keybindings.json` | `cmd+enter` | `ESC [13;9u` |
+  | `codex` | `~/.codex/config.toml` | `ctrl-enter` | `ESC [13;5u` |
+  | `agy` | `~/.gemini/antigravity-cli/keybindings.json` | `meta+enter` | `ESC [13;3u` |
+  | `opencode` | `~/.config/opencode/tui.json` | `ctrl+x ctrl+s`（组合弦） | `0x18 0x13` |
+  | `mybot` | — | `enter` | `\r` |
+
+  期望字节直接硬编码在测试框架中，而非调用 agstew 自身的编码器计算，从而独立验证"配置发现 + 按键编码"整条链路。
+- 辅助方法：以窗格身份调用 CLI（`ok_as(as_task(g, t, parent), ...)`）、后台运行 `watch` / `wait`（`spawn_bg`）、JSON 状态查询（`state`、`task`、`peek`）、日志轮询（`wait_log`）以及 Agent 启动记录（`invocations`）。
+- **失败诊断**：用例 panic 时，`Drop` 会打印 `agstew status`、每个任务的未读信箱与终端尾部输出以及 Daemon 日志，并保留临时目录供排查；成功时停止 Daemon 并删除目录。
+
+---
+
+## 3. 模拟 Agent（`support/fake_agent.rs`）
+
+e2e 二进制使用 `harness = false`，并以 `<test-exe> --agstew-fake-agent <id> ...` 的方式重新执行自身充当模拟 Agent，因此不需要 Python、Node 或真实 Agent CLI。模拟 Agent 复现了各 Agent 与 agstew 之间可观察的契约：
+
+- **启动记录**：每次启动都会把 argv 及相关环境变量（`OPENCODE_CONFIG_CONTENT`、`AGSTEW_SHIM_INJECTED_*`、`AGSTEW_*`）写成 JSON，用于断言上下文注入。
+- **输入框（Composer）**：stdin 切换为逐字节模式，只有收到该 Agent 配置的发送键字节才会提交消息；非发送键的裸 Enter 只是输入框换行（`[fake:<id>] NEWLINE`）。
+- **脚本化回合**：提交的消息（或初始 `--prompt`）即一个回合。每一行（或以 ` ;; ` 分隔的每一段）要么是 Shell 命令（工具调用，输出出现在 PTY 中），要么是指令：
+
+  | 指令 | 模拟对象 |
+  |---|---|
+  | `@monitor <cmd>` | Claude Code `Monitor`：`<cmd>`（如 `agstew watch`）每输出一行即唤醒 Agent |
+  | `@background <cmd>` | Antigravity Background Task：`<cmd>`（如 `agstew wait --any`）退出时唤醒一次 |
+  | `@block <cmd>` | Codex / OpenCode 阻塞式工具调用：输出在当前回合内作为一次唤醒处理 |
+  | `@on-wake <cmd>` | Agent 的"思考"：携带 `$AGSTEW_E2E_EVENT` 运行 `<cmd>`，其输出中以 `@` 开头的行作为指令执行（如重新挂载等待） |
+  | `@altscreen <t>` / `@mainscreen` | 全屏 TUI 应用（备用屏幕 + 鼠标上报） |
+  | `@spam <n>`、`@print <t>`、`@sleep <ms>`、`@exit <code>` | 输出量、标记、时序、退出 |
+
+- 每一步都会打印 `[fake:<id>] ...` 标记（`READY`、`SUBMIT:`、`TURN n BEGIN/END`、`WAKE via=...`、`MONITOR_CLOSED`、`EXIT`），测试通过 `agstew logs` 读取。
+
+---
+
+## 4. 套件与覆盖范围
+
+| 套件 | 覆盖内容 |
+|---|---|
+| `lifecycle` | Daemon 自动拉起、`start`、`daemon status`、`stop`、`restart`（清空状态）；**热重载 `reload`** 后任务进程不变、PTY 输出继续、按各 Agent 发送键输入仍可用、信箱与布局保留、重载前启动的 `watch` 继续推送、退出码照常送达；Detach 后状态保持；工作组新建/列表/重命名/关闭；错误路径（未知 Agent、非法状态、关闭主任务、向已退出任务写入）；每个子命令的 `--help` 契约（AGENTS.md 第 6 条）；在隔离 home 中执行 `install`（二进制、`.zshrc`、无损且幂等的 `hooks.json` 合并、Shim、zdotdir）；窗格环境（`AGSTEW_*`、Shim 位于 `PATH` 首位）、窗格内外的 `hook session-start` 与 `context`；诊断日志 |
+| `mailbox` | `report` 路由到父任务或 `--to`、未读计数、`inbox` 预览与已读；`wait --any / --from / --all / --timeout`；`watch` 流式输出、启动时冲刷未读、随最后一个子任务自动退出、`--from`、`--persistent`、`--json`；`waiting_mailbox=true` 时 `reply` 走信箱，否则自动转发进 PTY；`send` 的 `--no-enter` / `--submit-key`；退出事件（done 与 exited、用户主动关闭不产生事件）；ANSI 剥离日志；RUN → IDLE 活跃度检测与 `blocked` / `done` 粘滞 |
+| `agents` | 针对 `claude`、`agy`、`codex`、`opencode` 与自定义 Agent：直接启动（`--agent --prompt`）与窗格内 Shim 启动均**恰好注入一次**上下文且角色与父任务正确；主任务获得主任务指南；Shim 登记前台 Agent，后续 `send` 自动切换为其发送键；管理子命令原样透传且不登记；从各配置文件、`$AGSTEW_SUBMIT_KEY_<AGENT>`、`~/.agstew/submit_keys.json` 识别发送键；安装 SessionStart 钩子后 `agy` 的 prompt 不再内嵌指南 |
+| `wakeup` | **跨 Agent 委派环**：claude → agy（Monitor + `watch`）、agy → codex（Background Task `wait --any`，循环重挂）、codex → opencode 与 opencode → claude（阻塞式 `wait` 循环）。每个主任务派生另一种 Agent 的子任务，在其 `blocked` 汇报时被唤醒，检查 `waiting_mailbox` 后经信箱 `reply`；在 `done` 时再次被唤醒，用**子任务的**发送键 `send` 追派任务；最后在退出事件时被唤醒，Claude 的 Monitor 会自行关闭。另含**全网状直送**（每个 Agent 并发向其他所有 Agent `send`）以及使用目标发送键的 `reply` 自动转发 |
+| `nested` | 三级链（claude → codex → opencode）：孙任务的问题由子任务回答，所有事件只发往直接父任务，孙任务的任何消息都不会到达主任务；兄弟任务互相唤醒（`--to` 信箱消息唤醒已挂载的 Background Task，对方再通过直接 `send` 回复）；`wait --all` 仅作用于调用者自己的子任务；工作组隔离；父任务被关闭或已退出时，孤儿子任务的汇报与退出事件回落到最近的存活祖先，最终由主任务托底 |
+| `layout` | `spawn` 的默认 Pin 规则（任务内派生默认不 Pin，外部终端遵循「默认 Pin 新任务」设置，`--pin` / `--no-pin`）、工作组目录跟随主任务的实时 cwd、卡片顺序（追加、`--index`、`--last`）、Pin / Unpin、纵向 Split 与拆分、会话分页（新建、移动、页码连续）、列宽与窗格高度权重、关闭任务后的清理、按需 Git Worktree（分支、cwd、`.git/info/exclude`、`--cleanup-worktree` 同时删除目录与分支、其他任务仍在使用时绝不删除、仓库外报错） |
+| `tui` | 以无头方式挂载真实 `TuiApp`（见下文）：标签徽标（`!N`、`✉N`）、卡片（角色图标、Worktree 标记、状态、摘要）、模拟 Agent 的实时会话内容、PTY 尺寸与窗格一致、实时刷新；通过点击与键盘完成预览 / Pin / Split / 拆分 / Unpin；终端直通态下修饰键 Enter 送达 Agent；新建任务 / 重命名 / 设置 / 快捷键 / 关闭确认弹窗、`Ctrl-b` 前缀与工作组标签；右键菜单与快速创建；拖拽卡片、窗格标题栏与列边框；Detach / 重新挂载；窗口过小、缩放、回滚历史与备用屏幕应用；会话分页（`[` / `]`）、窗格 Unpin / ✕ 按钮、共享的主题与「默认 Pin 新任务」设置、新建任务弹窗中的 Worktree 勾选框，以及关闭确认弹窗对 Worktree 的处理（干净的默认删除，有未保存改动的默认保留、需手动勾选） |
+
+---
+
+## 5. 无头 TUI 驱动器（`agstew_tui::HeadlessTui`）
+
+`crates/agstew-tui/src/app/headless.rs` 把生产环境的 `TuiApp`（与 `run_tui` 相同的状态机、渲染器与输入处理）包装在 ratatui 内存后端 `TestBackend` 之上，依然是纯协议客户端：
+
+```rust
+let mut t = HeadlessTui::attach(&socket, project_dir, 160, 48).await?;
+t.key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL).await?; // Ctrl-b 前缀
+t.key(KeyCode::Char('n')).await?;                            // 新建任务弹窗
+t.click(x, y).await?; t.right_click(x, y).await?; t.drag(from, to).await?;
+t.resize(120, 40).await?;
+assert!(t.contains("🔍 Preview t2 · alpha"));
+let (x, y) = t.find("t3 · bravo").unwrap();
+let panes = &t.hit_map().panes; // 与鼠标处理使用的是同一份点击热区
+```
+
+文本提取按与 ratatui 完全一致的方式计算字符宽度，因此宽字符（emoji、中日韩文字）在 `lines()` / `text()` 中只占一个 `char`，子串断言更直观。`run_tui` 与 `HeadlessTui` 共用 `TuiApp::draw_frame` 和 `TuiApp::dispatch_event`，无头路径不会与交互路径产生偏差。
+
+---
+
+## 6. 编写新的 e2e 用例
+
+1. 在对应套件文件中新增 `pub fn`，并加入该文件的 `e2e_tests!["suite"; ...]` 列表。
+2. 以 `let e = E2e::new("short-name");` 开始（需要 `.git_repo()`、`.default_keys()` 或额外环境变量时使用 `E2e::builder(..)`）。
+3. 以用户或 Agent 的方式驱动产品：CLI 调用（`e.ok`、`e.ok_as`）、向 Agent 发送按键（`e.send`）或无头 TUI。
+4. 等待可观察状态（`wait_log`、`wait_task`、`wait_until`、`Bg::wait_line`），切勿用固定 sleep 保证正确性。
+5. 优先对结构化状态断言（`status --json`、`inbox --peek --json`），Agent 侧行为使用 `[fake:<id>]` 标记断言。
