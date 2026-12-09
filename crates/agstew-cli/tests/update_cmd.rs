@@ -156,3 +156,278 @@ fn update_installs_newer_release_and_keeps_install_on_failure() {
     assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "agstew 9.9.9");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A tiny local HTTP/1.1 server (never GitHub): `routes` maps a path to a raw response head +
+/// body; every request's head is recorded so tests can check which headers were sent.
+struct MockHttp {
+    base: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl MockHttp {
+    fn start(routes: Vec<(&'static str, String)>) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(head);
+                let resp = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_else(|| {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
+                    });
+                let mut s = stream;
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        MockHttp { base, seen }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn http(status: &str, headers: &[String], body: &str) -> String {
+    let mut r = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for h in headers {
+        r.push_str(h);
+        r.push_str("\r\n");
+    }
+    r.push_str("\r\n");
+    r.push_str(body);
+    r
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The 403 GitHub sends once the anonymous quota is gone.
+fn rate_limited_api() -> String {
+    http(
+        "403 Forbidden",
+        &[
+            "x-ratelimit-limit: 60".into(),
+            "x-ratelimit-remaining: 0".into(),
+            format!("x-ratelimit-reset: {}", now_secs() + 1800),
+        ],
+        r#"{"message":"API rate limit exceeded for 203.0.113.7.","documentation_url":"https://docs.github.com"}"#,
+    )
+}
+
+const TOKEN: &str = "ghp_TESTTOKENshouldneverleak123";
+
+#[test]
+fn rate_limited_api_falls_back_to_the_release_page_redirect() {
+    let d = tmp("fallback");
+    let bin = copy_bin(&d);
+    let (_, dl) = fake_release(&d, "v9.9.9", true);
+    let tag_url = "/Kralite/agstew/releases/tag/v9.9.9";
+    let srv = MockHttp::start(vec![
+        ("/api/latest", rate_limited_api()),
+        (
+            "/releases/latest",
+            http("302 Found", &[format!("Location: {tag_url}")], ""),
+        ),
+    ]);
+    let envs = [
+        ("AGSTEW_UPDATE_API", srv.url("/api/latest")),
+        ("AGSTEW_UPDATE_LATEST_URL", srv.url("/releases/latest")),
+        ("AGSTEW_UPDATE_DOWNLOAD", dl),
+        // Set, but this API is not api.github.com, so the token must never be sent.
+        ("GH_TOKEN", TOKEN.to_string()),
+        ("GITHUB_TOKEN", TOKEN.to_string()),
+    ];
+    let o = run(&bin, &d, &["update", "--no-reload"], &envs);
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(
+        err.contains("API lookup failed (HTTP 403 rate limit exceeded, resets at"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("trying {}", srv.url("/releases/latest"))),
+        "{err}"
+    );
+    assert!(
+        out.contains("→ 9.9.9 available") && out.contains("installed agstew"),
+        "{out}"
+    );
+    let v = Command::new(&bin).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "agstew 9.9.9");
+
+    let reqs = srv.requests();
+    let paths: Vec<_> = reqs
+        .iter()
+        .map(|r| r.lines().next().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        ["GET /api/latest HTTP/1.1", "GET /releases/latest HTTP/1.1"],
+        "the redirect is read, not followed"
+    );
+    for r in &reqs {
+        assert!(
+            !r.to_ascii_lowercase().contains("authorization") && !r.contains(TOKEN),
+            "token leaked: {r}"
+        );
+    }
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rate_limit_on_both_paths_explains_the_reset_and_how_to_get_around_it() {
+    let d = tmp("bothlimited");
+    let bin = copy_bin(&d);
+    let srv = MockHttp::start(vec![
+        ("/api/latest", rate_limited_api()),
+        (
+            "/releases/latest",
+            http(
+                "429 Too Many Requests",
+                &["Retry-After: 120".into()],
+                "slow down",
+            ),
+        ),
+    ]);
+    let envs = [
+        ("AGSTEW_UPDATE_API", srv.url("/api/latest")),
+        ("AGSTEW_UPDATE_LATEST_URL", srv.url("/releases/latest")),
+        ("GH_TOKEN", TOKEN.to_string()),
+    ];
+    let o = run(&bin, &d, &["update", "--check"], &envs);
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}{err}");
+    assert!(
+        err.contains("could not determine the latest agstew release"),
+        "{err}"
+    );
+    assert!(
+        err.contains("HTTP 403 rate limit exceeded, resets at") && err.contains("(in ~30 min)"),
+        "{err}"
+    );
+    assert!(
+        err.contains("HTTP 429 rate limit exceeded, retry after 120s"),
+        "{err}"
+    );
+    assert!(
+        // GH_TOKEN is set, but this API is not api.github.com, so it was withheld (and said so).
+        err.contains("only sent to https://api.github.com/") && err.contains("HTTPS_PROXY"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("(56)") && !err.contains(TOKEN),
+        "no raw curl error, no token: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn unreachable_endpoints_report_a_network_problem_not_a_rate_limit() {
+    let d = tmp("offline");
+    let bin = copy_bin(&d);
+    // A port that was just free: connections are refused.
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let envs = [
+        ("AGSTEW_UPDATE_API", format!("{dead}/api/latest")),
+        (
+            "AGSTEW_UPDATE_LATEST_URL",
+            format!("{dead}/releases/latest"),
+        ),
+    ];
+    let o = run(&bin, &d, &["update", "--check"], &envs);
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}{err}");
+    assert_eq!(
+        err.matches("): network error: curl: (7)").count(),
+        2,
+        "{err}"
+    );
+    assert!(
+        err.contains("could not be reached") && err.contains("proxy"),
+        "{err}"
+    );
+    assert!(!err.contains("rate limit"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn overridden_api_does_not_fall_back_unless_a_release_page_is_given() {
+    let d = tmp("nofallback");
+    let bin = copy_bin(&d);
+    let srv = MockHttp::start(vec![("/api/latest", rate_limited_api())]);
+    let o = run(
+        &bin,
+        &d,
+        &["update", "--check"],
+        &[("AGSTEW_UPDATE_API", srv.url("/api/latest"))],
+    );
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}{err}");
+    assert!(
+        err.contains("HTTP 403 rate limit exceeded")
+            && err.contains("set AGSTEW_UPDATE_LATEST_URL"),
+        "{err}"
+    );
+    assert_eq!(
+        srv.requests().len(),
+        1,
+        "only the overridden API is queried: {:?}",
+        srv.requests()
+    );
+
+    // A release page that does not redirect to a tag is reported as such.
+    let srv = MockHttp::start(vec![
+        (
+            "/api/latest",
+            http("500 Internal Server Error", &[], "{\"message\":\"boom\"}"),
+        ),
+        (
+            "/releases/latest",
+            http("200 OK", &[], "<html>no tag here</html>"),
+        ),
+    ]);
+    let envs = [
+        ("AGSTEW_UPDATE_API", srv.url("/api/latest")),
+        ("AGSTEW_UPDATE_LATEST_URL", srv.url("/releases/latest")),
+    ];
+    let o = run(&bin, &d, &["update", "--check"], &envs);
+    let err = text(&o).1;
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.contains("HTTP 500: boom")
+            && err.contains("did not redirect to a /releases/tag/<tag> URL"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
