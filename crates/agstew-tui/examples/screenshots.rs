@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Every scene is drawn with `render::draw_workspace` on demo data (no daemon, no real paths),
-//! then each terminal cell is written out as SVG, so the images always match the actual UI.
+//! then each terminal cell is written out as SVG (`agstew_tui::snapshot`, the same code as
+//! `agstew screenshot --format svg`), so the images always match the actual UI.
 
 use agstew_proto::{
     CardGridLayout, PaneSlot, ScreenRun, ScreenSnapshot, SessionColumn, SessionMoveTarget,
@@ -15,20 +16,14 @@ use agstew_tui::render::{
     draw_workspace, set_theme, ContextAction, ContextMenu, ContextMenuItem, InputMode,
     PromptModal, RenderView, UiPreferences,
 };
+use agstew_tui::snapshot::buffer_to_svg;
 use ratatui::backend::TestBackend;
-use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const COLS: u16 = 132;
 const ROWS: u16 = 38;
-const CELL_W: f32 = 8.4;
-const CELL_H: f32 = 18.0;
-const DEFAULT_FG: &str = "#d4d4dc";
-const DEFAULT_BG: &str = "#1e2030";
 
 /// Mirrors the built-in adapters' `card_label()`.
 fn card_label(agent: &str) -> Option<&'static str> {
@@ -193,161 +188,6 @@ fn demo_screens() -> HashMap<String, ScreenSnapshot> {
         ),
     );
     m
-}
-
-fn idx_to_hex(i: u8) -> String {
-    const BASE: [&str; 16] = [
-        "#1e2030", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#c8ccd4",
-        "#5c6370", "#ff7b86", "#b5e48c", "#ffd479", "#82c4ff", "#e0a0ff", "#7fdbe6", "#ffffff",
-    ];
-    match i {
-        0..=15 => BASE[i as usize].to_string(),
-        16..=231 => {
-            let n = i - 16;
-            let lv = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            format!("#{:02x}{:02x}{:02x}", lv(n / 36), lv((n / 6) % 6), lv(n % 6))
-        }
-        _ => {
-            let g = 8 + (i - 232) * 10;
-            format!("#{g:02x}{g:02x}{g:02x}")
-        }
-    }
-}
-
-fn color_hex(c: Color, fallback: &str) -> String {
-    match c {
-        Color::Reset => fallback.to_string(),
-        Color::Black => idx_to_hex(0),
-        Color::Red => idx_to_hex(1),
-        Color::Green => idx_to_hex(2),
-        Color::Yellow => idx_to_hex(3),
-        Color::Blue => idx_to_hex(4),
-        Color::Magenta => idx_to_hex(5),
-        Color::Cyan => idx_to_hex(6),
-        Color::Gray => idx_to_hex(7),
-        Color::DarkGray => idx_to_hex(8),
-        Color::LightRed => idx_to_hex(9),
-        Color::LightGreen => idx_to_hex(10),
-        Color::LightYellow => idx_to_hex(11),
-        Color::LightBlue => idx_to_hex(12),
-        Color::LightMagenta => idx_to_hex(13),
-        Color::LightCyan => idx_to_hex(14),
-        Color::White => idx_to_hex(15),
-        Color::Indexed(i) => idx_to_hex(i),
-        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
-    }
-}
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-/// Write a ratatui buffer as an SVG "screenshot" with a window frame.
-fn buffer_to_svg(buf: &Buffer, title: &str) -> String {
-    let (w, h) = (buf.area.width, buf.area.height);
-    let bar = 28.0;
-    let (pw, ph) = (w as f32 * CELL_W + 24.0, h as f32 * CELL_H + bar + 16.0);
-    let mut svg = String::new();
-    let _ = write!(
-        svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{pw:.0}" height="{ph:.0}" viewBox="0 0 {pw:.0} {ph:.0}" font-family="SF Mono, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14">
-<rect width="100%" height="100%" rx="10" fill="{DEFAULT_BG}"/>
-<rect width="100%" height="{bar}" rx="10" fill="#2a2c3d"/><rect y="18" width="100%" height="10" fill="#2a2c3d"/>
-<circle cx="18" cy="14" r="6" fill="#ff5f57"/><circle cx="38" cy="14" r="6" fill="#febc2e"/><circle cx="58" cy="14" r="6" fill="#28c840"/>
-<text x="{cx:.0}" y="19" fill="#9aa0b4" font-size="13" text-anchor="middle">{title}</text>
-<g transform="translate(12 {oy:.0})">
-"##,
-        cx = pw / 2.0,
-        oy = bar + 6.0,
-        title = esc(title)
-    );
-    // Backgrounds (merged horizontally per row).
-    for y in 0..h {
-        let mut x = 0;
-        while x < w {
-            let cell = &buf[(x, y)];
-            let rev = cell.modifier.contains(Modifier::REVERSED);
-            let bg = if rev { color_hex(cell.fg, DEFAULT_FG) } else { color_hex(cell.bg, DEFAULT_BG) };
-            let mut run = 1;
-            while x + run < w {
-                let c = &buf[(x + run, y)];
-                let r2 = c.modifier.contains(Modifier::REVERSED);
-                let b2 = if r2 { color_hex(c.fg, DEFAULT_FG) } else { color_hex(c.bg, DEFAULT_BG) };
-                if b2 != bg {
-                    break;
-                }
-                run += 1;
-            }
-            if bg != DEFAULT_BG {
-                let _ = writeln!(
-                    svg,
-                    r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{bg}"/>"#,
-                    x as f32 * CELL_W,
-                    y as f32 * CELL_H,
-                    run as f32 * CELL_W + 0.3,
-                    CELL_H + 0.6
-                );
-            }
-            x += run;
-        }
-    }
-    // Glyphs, one per cell so wide chars and box drawing stay on the grid.
-    for y in 0..h {
-        for x in 0..w {
-            let cell = &buf[(x, y)];
-            let sym = cell.symbol();
-            if sym.trim().is_empty() {
-                continue;
-            }
-            let rev = cell.modifier.contains(Modifier::REVERSED);
-            let fg = if rev { color_hex(cell.bg, DEFAULT_BG) } else { color_hex(cell.fg, DEFAULT_FG) };
-            let bold = cell.modifier.contains(Modifier::BOLD);
-            let dim = cell.modifier.contains(Modifier::DIM);
-            if let Some(path) = box_path(sym, x as f32 * CELL_W, y as f32 * CELL_H) {
-                let heavy = matches!(sym, "┃" | "━");
-                let _ = writeln!(
-                    svg,
-                    r#"<path d="{path}" stroke="{fg}" stroke-width="{}" fill="none"{}/>"#,
-                    if heavy { 2.4 } else { 1.2 },
-                    if dim { r#" opacity="0.6""# } else { "" }
-                );
-                continue;
-            }
-            let _ = writeln!(
-                svg,
-                r#"<text x="{:.1}" y="{:.1}" fill="{fg}"{}{}>{}</text>"#,
-                x as f32 * CELL_W,
-                y as f32 * CELL_H + 13.5,
-                if bold { r#" font-weight="bold""# } else { "" },
-                if dim { r#" opacity="0.6""# } else { "" },
-                esc(sym)
-            );
-        }
-    }
-    svg.push_str("</g>\n</svg>\n");
-    svg
-}
-
-/// Box-drawing glyphs as grid-aligned line segments, so borders stay continuous whatever the
-/// viewer's font metrics are.
-fn box_path(sym: &str, x: f32, y: f32) -> Option<String> {
-    let (cx, cy) = (x + CELL_W / 2.0, y + CELL_H / 2.0);
-    let (l, r, t, b) = (x, x + CELL_W, y, y + CELL_H);
-    let h = format!("M{l:.1} {cy:.1}H{r:.1}");
-    let v = format!("M{cx:.1} {t:.1}V{b:.1}");
-    Some(match sym {
-        "─" | "━" => h,
-        "│" | "┃" => v,
-        "┌" => format!("M{r:.1} {cy:.1}H{cx:.1}V{b:.1}"),
-        "┐" => format!("M{l:.1} {cy:.1}H{cx:.1}V{b:.1}"),
-        "└" => format!("M{r:.1} {cy:.1}H{cx:.1}V{t:.1}"),
-        "┘" => format!("M{l:.1} {cy:.1}H{cx:.1}V{t:.1}"),
-        "├" => format!("{v}M{cx:.1} {cy:.1}H{r:.1}"),
-        "┤" => format!("{v}M{cx:.1} {cy:.1}H{l:.1}"),
-        "┬" => format!("{h}M{cx:.1} {cy:.1}V{b:.1}"),
-        "┴" => format!("{h}M{cx:.1} {cy:.1}V{t:.1}"),
-        _ => return None,
-    })
 }
 
 struct Scene<'a> {

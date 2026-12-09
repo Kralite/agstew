@@ -84,6 +84,7 @@ e2e 二进制使用 `harness = false`，并以 `<test-exe> --agstew-fake-agent <
 | `layout` | `spawn` 的默认 Pin 规则（任务内派生默认不 Pin，外部终端遵循「默认 Pin 新任务」设置，`--pin` / `--no-pin`）、工作组目录跟随主任务的实时 cwd、卡片顺序（追加、`--index`、`--last`）、Pin / Unpin、纵向 Split 与拆分、会话分页（新建、移动、页码连续）、列宽与窗格高度权重、拖入框的默认尺寸（取同排/同列最窄/最矮者，其余按原比例缩小，绝不小于最小尺寸）、关闭任务后的清理、按需 Git Worktree（分支、cwd、`.git/info/exclude`、`--cleanup-worktree` 同时删除目录与分支、其他任务仍在使用时绝不删除、仓库外报错） |
 | `guides` | Agent 逐字照做的注入指南：Claude 的 Monitor 调用写全（先 ToolSearch `select:Monitor`，带 `description`、`timeout_ms`）、各 Agent 的子任务指南把“完成后 report done”放在第一条并强调、使用 `agstew card`（不再出现旧的 `agstew update`）、委派规则只出现在主任务指南中；子任务未汇报就安静下来时 `watch` 推送 `event=status status=idle`；`send` 仅对 Agent 子任务追加汇报提醒（`--no-reminder`、`/斜杠命令`、普通 Shell 不追加）；Claude `--resume` / `--continue` 通过 `--settings` 中的 SessionStart（resume）钩子拿到指南，以及 `hook session-start --agent claude` 的输出 |
 | `tui` | 以无头方式挂载真实 `TuiApp`（见下文）：带版本号的品牌标签（`agstew v<version>`）、标签徽标（`!N`，不再显示 `✉N`）与未查看更新红点（Main 收到 report 或任务离开 `running` 时出现，正在查看的组不显示，切换过去即在 Daemon 中清除）、卡片（角色图标、Worktree 标记、状态、摘要）、模拟 Agent 的实时会话内容、PTY 尺寸与窗格一致、实时刷新；通过点击与键盘完成预览 / Pin / Split / 拆分 / Unpin；终端直通态下修饰键 Enter 送达 Agent；新建任务 / 重命名 / 设置 / 快捷键 / 关闭确认弹窗、`Ctrl-b` 前缀与工作组标签；右键菜单与快速创建；拖拽卡片、窗格标题栏与列边框；Detach / 重新挂载；窗口过小、缩放、回滚历史与备用屏幕应用；会话分页（`[` / `]`）、窗格 Unpin / ✕ 按钮、共享的主题与「默认 Pin 新任务」设置、新建任务弹窗中的 Worktree 勾选框，关闭确认弹窗对 Worktree 的处理（干净的默认删除，有未保存改动的默认保留、需手动勾选）；文本输入框在光标处编辑（←/→、Home/End、退格/删除）；只有标题区能拖动整框排列，边框与交界处只调整大小；Main 窗口独立的补色边框；状态栏目录以 `…` 截断（中文 / emoji 路径），任何宽度下都不会与按键提示粘连 |
+| `screenshot` | 以二进制方式运行 `agstew screenshot`。**只读约定**：在不同尺寸、其他工作组（ID、名称、标签序号、`$AGSTEW_GROUP_ID`）、text / ANSI / SVG 文件以及带 `resize:` / `wait:` 动作截屏之后，布局、Pin、预览、未读计数、Main 的未读 report 与所有 PTY 尺寸均不变；不会启动 Daemon，也不会创建默认工作组。**输入驱动**：`key:?` + `wait:` 截到快捷键弹窗，`rclick:@文本` 截到卡片右键菜单，`key:Enter` + `type:` + `wait:` 在窗格里真实执行命令（`logs` 可见）且不改变其 PTY 尺寸；带注释的 `--script` 文件与 `wait-gone:`；等待超时以退出码 1 结束并把最后一帧打到 stderr；找不到的文本目标与语法错误都会给出明确报错 |
 
 ---
 
@@ -103,6 +104,18 @@ let panes = &t.hit_map().panes; // 与鼠标处理使用的是同一份点击热
 ```
 
 文本提取按与 ratatui 完全一致的方式计算字符宽度，因此宽字符（emoji、中日韩文字）在 `lines()` / `text()` 中只占一个 `char`，子串断言更直观。`run_tui` 与 `HeadlessTui` 共用 `TuiApp::draw_frame` 和 `TuiApp::dispatch_event`，无头路径不会与交互路径产生偏差。
+
+`agstew screenshot` 也基于同一个驱动器（`HeadlessTui::observe`），因此对真实二进制做冒烟测试不再需要 tmux：
+
+```bash
+export AGSTEW_SOCKET=$TMP/agstew.sock                     # 隔离的 Daemon
+agstew screenshot -g g2 --size 120x36                     # 只读：工作组 g2 的文本帧
+agstew screenshot -f ansi | grep -c $'\e\[[0-9;]*91m'     # 颜色（如未读红点）
+agstew screenshot 'key:?' 'wait:Switch WorkGroup' -f svg -o shortcuts.svg
+agstew screenshot key:Enter 'type:echo hi' key:Enter wait:hi   # 向聚焦窗格真实输入
+```
+
+不带输入动作时截屏严格只读：`Observe::ReadOnly` 会在请求离开客户端之前拒绝一切不满足 `RpcRequest::is_read_only` 的请求（一旦出现这种尝试，CLI 直接报错）；观察者在任何模式下（包括输入驱动）都不会调整 PTY 尺寸，也不会创建工作组。帧由 `agstew_tui::snapshot`（`buffer_to_text` / `buffer_to_ansi` / `buffer_to_svg`）转换，README 截图示例用的也是它；动作由 `agstew_tui::drive` 解析（语法见 `agstew screenshot --help`）。
 
 ---
 

@@ -88,13 +88,28 @@ pub struct TuiApp {
     context_menu: Option<ContextMenu>,
     status_notice: Option<String>,
     should_quit: bool,
+    /// Observer (`agstew screenshot`): no implicit side effects. The TUI normally resizes the
+    /// PTYs to its panes and creates a first WorkGroup when there is none; an observer does
+    /// neither, so it never disturbs what attached TUIs show.
+    passive: bool,
+    /// Strict observer: every request that is not [`RpcRequest::is_read_only`] is refused here
+    /// (recorded in `refused`) instead of being sent.
+    read_only: bool,
+    refused: Vec<String>,
 }
 
 impl TuiApp {
-    pub async fn new(
+    pub async fn new(socket_path: PathBuf, client: UdsClient, initial_dir: String) -> Result<Self> {
+        Self::with_options(socket_path, client, Some(initial_dir), false, false).await
+    }
+
+    /// See the `passive` / `read_only` fields. `initial_dir: None` never creates a WorkGroup.
+    async fn with_options(
         socket_path: PathBuf,
         mut client: UdsClient,
-        initial_dir: String,
+        initial_dir: Option<String>,
+        passive: bool,
+        read_only: bool,
     ) -> Result<Self> {
         let mut prefs = UiPreferences::default();
         if let Ok(RpcResponse::Settings { settings }) =
@@ -106,7 +121,7 @@ impl TuiApp {
         }
 
         let mut groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
-        if groups.is_empty() {
+        if let (true, false, Some(initial_dir)) = (groups.is_empty(), read_only, initial_dir) {
             let default_name = Path::new(&initial_dir)
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -154,6 +169,9 @@ impl TuiApp {
             context_menu: None,
             status_notice: None,
             should_quit: false,
+            passive,
+            read_only,
+            refused: Vec::new(),
         })
     }
 
@@ -171,6 +189,10 @@ impl TuiApp {
     /// - Never aborts the TUI on `RpcResponse::Error` (logs to `~/.agstew/logs/tui.log` and shows `status_notice`).
     /// - Automatically attempts UDS socket reconnection if the background daemon restarted.
     async fn rpc(&mut self, req: &RpcRequest) -> Option<RpcResponse> {
+        if self.read_only && !req.is_read_only() {
+            self.refused.push(format!("{req:?}"));
+            return None;
+        }
         let first = self.client.request_raw(req).await;
         let resp = match first {
             Ok(r) => r,
@@ -352,7 +374,13 @@ impl TuiApp {
         }
         self.mark_active_group_seen().await;
 
-        for pane_box in self.last_hit.panes.clone() {
+        // An observer leaves the PTYs at the size the user's TUI gave them.
+        let panes = if self.passive {
+            Vec::new()
+        } else {
+            self.last_hit.panes.clone()
+        };
+        for pane_box in panes {
             let r = pane_box.inner_rect.height;
             let c = pane_box.inner_rect.width;
             if r >= 2 && c >= 8 && self.known_pane_sizes.get(&pane_box.task_id) != Some(&(r, c)) {

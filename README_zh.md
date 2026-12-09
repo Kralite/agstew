@@ -94,6 +94,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew update [--check]` | 自升级到最新发布版并热重载 Daemon |
 | `agstew watch` / `agstew wait --any` | 流式事件（Claude `Monitor`）/ 阻塞到下一个事件（`agy` Background Task）；`event=status status=idle` 表示子任务未汇报就安静下来了 |
 | `agstew status` / `inbox` / `logs <id> --tail 30` | 纯文本状态、未读消息、剥离 ANSI 的输出尾部 |
+| `agstew screenshot [-g <组>] [-f text\|ansi\|svg] [-o <文件>] [动作…]` | 不需要终端即可截取 TUI 画面：默认只读；动作（`key:C-b c`、`click:@文本`、`wait:<文本>` 等）会真实驱动 TUI，用来截取弹窗和菜单 |
 | `agstew reply <id> "<消息>"` / `send <id> "<文本>"` | 答复阻塞中的子任务 / 向运行中的任务输入并提交 |
 | `agstew pin` / `unpin` / `layout …` / `kill <id>` | 会话区与布局控制、关闭子任务 |
 | `agstew logs --daemon` / `--crash` / `--tui` | `~/.agstew/logs/` 下的诊断日志 |

@@ -94,6 +94,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew update [--check]` | Self-upgrade to the latest release and hot-reload the daemon |
 | `agstew watch` / `agstew wait --any` | Stream events (Claude `Monitor`) / block until the next event (`agy` Background Task); `event=status status=idle` flags a worker that went quiet without reporting |
 | `agstew status` / `inbox` / `logs <id> --tail 30` | Plain-text status, unread mail, ANSI-stripped output tail |
+| `agstew screenshot [-g <group>] [-f text\|ansi\|svg] [-o <file>] [ACTION…]` | Capture the TUI without a terminal: read-only by default; actions (`key:C-b c`, `click:@text`, `wait:<text>` …) drive it for real to capture dialogs and menus |
 | `agstew reply <id> "<msg>"` / `send <id> "<text>"` | Answer a blocked subtask / type into a live task and submit |
 | `agstew pin` / `unpin` / `layout …` / `kill <id>` | Session track and layout control, close a subtask |
 | `agstew logs --daemon` / `--crash` / `--tui` | Diagnostic logs under `~/.agstew/logs/` |
