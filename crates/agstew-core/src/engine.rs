@@ -29,6 +29,13 @@ use tokio::sync::{broadcast, Notify};
 /// Upper bound for holding a `done` report wake-up while the sender is still printing.
 pub const DONE_SETTLE_MAX_MS: u64 = 60_000;
 
+/// Status-event poll period, and the thresholds for an `event=status status=idle` wake-up: a
+/// worker that was busy for at least `IDLE_EVENT_MIN_BUSY_MS` and then stayed quiet for
+/// `IDLE_EVENT_QUIET_MS` (or the idle threshold, if longer) without reporting.
+pub const STATUS_POLL_MS: u64 = 500;
+const IDLE_EVENT_MIN_BUSY_MS: u64 = 2_000;
+const IDLE_EVENT_QUIET_MS: u64 = 5_000;
+
 const DEFAULT_LOG_CAPACITY: usize = 500;
 const DEFAULT_PTY_ROWS: u16 = 24;
 const DEFAULT_PTY_COLS: u16 = 80;
@@ -58,6 +65,8 @@ struct TaskRecord {
     /// Process that registered `info.agent_id` from inside the pane (in-pane shim). `None` for
     /// agents launched directly as the task command, whose registration lives as long as the task.
     agent_pid: Option<u32>,
+    /// Time spent `Running` since the last idle event / report (drives `event=status` idle).
+    busy_ms: u64,
 }
 
 impl TaskRecord {
@@ -70,6 +79,26 @@ impl TaskRecord {
             _ => self.info.agent_id.clone(),
         }
     }
+}
+
+/// Appended to follow-up work typed into an agent worker (`agstew send`, or a `reply` that falls
+/// back to the PTY) so it remembers to report back; skipped when the text already mentions it.
+pub const REPORT_REMINDER: &str = "(agstew: when this is done, run `agstew report --status done \"<complete result>\"` so your steward is notified.)";
+
+fn with_report_reminder(text: &str, enabled: bool) -> String {
+    let t = text.trim_start();
+    // Slash commands (`/compact`) and shell-mode input (`!ls`) must reach the agent verbatim;
+    // `AGSTEW_NO_REPORT_REMINDER=1` (daemon env) turns the reminder off entirely.
+    if !enabled
+        || t.is_empty()
+        || t.starts_with('/')
+        || t.starts_with('!')
+        || text.contains("agstew report")
+        || std::env::var("AGSTEW_NO_REPORT_REMINDER").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        return text.to_string();
+    }
+    format!("{} {REPORT_REMINDER}", text.trim_end())
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -653,6 +682,7 @@ impl StewardEngine {
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
+                busy_ms: 0,
             },
         );
         guard.group_order.push(group_id.clone());
@@ -855,6 +885,7 @@ impl StewardEngine {
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
+                busy_ms: 0,
             },
         );
         append_log(
@@ -929,6 +960,89 @@ impl StewardEngine {
             }
         }
         steward
+    }
+
+    /// Emit `event=status status=idle` for workers that went quiet after working without
+    /// reporting, as a fallback wake-up for stewards (called every [`STATUS_POLL_MS`]).
+    pub fn poll_status_events(&self) {
+        let mut out = Vec::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let threshold = guard.settings.idle_threshold_ms;
+            let quiet_needed = threshold.max(IDLE_EVENT_QUIET_MS);
+            let ids: Vec<TaskId> = guard.tasks.keys().cloned().collect();
+            for tid in ids {
+                let (status, quiet, group_id, parent, title, last_line) = {
+                    let Some(rec) = guard.tasks.get(&tid) else {
+                        continue;
+                    };
+                    if rec.info.role != TaskRole::Worker || rec.info.exit_code.is_some() {
+                        continue;
+                    }
+                    let Some(pty) = rec.pty.as_ref() else {
+                        continue;
+                    };
+                    (
+                        Self::snapshot_task_record(rec, false, threshold).status,
+                        pty.quiet_ms(),
+                        rec.info.group_id.clone(),
+                        rec.info.parent_id.clone(),
+                        rec.info.title.clone(),
+                        pty.log_tail(1).pop().unwrap_or_default(),
+                    )
+                };
+                let rec = guard.tasks.get_mut(&tid).expect("checked above");
+                match status {
+                    TaskStatus::Running => {
+                        rec.busy_ms += STATUS_POLL_MS;
+                        continue;
+                    }
+                    TaskStatus::Idle => {}
+                    // Reported (done / blocked): nothing to fall back on.
+                    _ => {
+                        rec.busy_ms = 0;
+                        continue;
+                    }
+                }
+                if rec.busy_ms < IDLE_EVENT_MIN_BUSY_MS || quiet < quiet_needed {
+                    continue;
+                }
+                rec.busy_ms = 0;
+                let Some(to) = Self::nearest_live_ancestor(&guard, &group_id, parent.as_deref())
+                    .or_else(|| guard.groups.get(&group_id).map(|g| g.steward_id.clone()))
+                else {
+                    continue;
+                };
+                guard.next_seq += 1;
+                let last: String = last_line.chars().take(160).collect();
+                let msg = MailboxMessage {
+                    seq: guard.next_seq,
+                    timestamp_ms: now_ms(),
+                    group_id,
+                    from_task_id: tid.clone(),
+                    from_title: title,
+                    to_task_id: to.clone(),
+                    kind: MailboxKind::Status,
+                    status: TaskStatus::Idle,
+                    body: format!(
+                        "went idle without reporting; check `agstew logs {tid} --tail 80` (last line: {last})"
+                    ),
+                    read: false,
+                };
+                if let Some(target) = guard.tasks.get_mut(&to) {
+                    target.mailbox.push(msg.clone());
+                    target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
+                }
+                out.push(msg);
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+        for msg in out {
+            let _ = self.event_tx.send(msg);
+        }
+        self.notify.notify_waiters();
     }
 
     pub fn report_task(&self, params: ReportTaskParams) -> Result<MailboxMessage> {
@@ -1089,7 +1203,8 @@ impl StewardEngine {
         if let Some(pty) = fallback_pty {
             let (aid, cmd) = fallback_agent_meta.unwrap_or((None, Vec::new()));
             let submit_frames = self.resolve_task_submit_frames(aid.as_deref(), &cmd, None);
-            pty.send_text_with_submit(&raw_text, &submit_frames)?;
+            let text = with_report_reminder(&raw_text, aid.is_some());
+            pty.send_text_with_submit(&text, &submit_frames)?;
         } else {
             let _ = self.event_tx.send(msg.clone());
         }
@@ -1372,8 +1487,9 @@ impl StewardEngine {
         text: &str,
         press_enter: bool,
         submit_key_override: Option<&str>,
+        report_reminder: bool,
     ) -> Result<()> {
-        let (pty, agent_id, cmd) = {
+        let (pty, agent_id, cmd, is_worker) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let rec = guard
                 .tasks
@@ -1393,12 +1509,21 @@ impl StewardEngine {
                 .pty
                 .clone()
                 .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?;
-            (pty, rec.active_agent_id(), rec.info.command.clone())
+            (
+                pty,
+                rec.active_agent_id(),
+                rec.info.command.clone(),
+                rec.info.role == TaskRole::Worker,
+            )
         };
         if press_enter {
             let submit_frames =
                 self.resolve_task_submit_frames(agent_id.as_deref(), &cmd, submit_key_override);
-            pty.send_text_with_submit(text, &submit_frames)
+            let text = with_report_reminder(
+                text,
+                report_reminder && is_worker && agent_id.is_some(),
+            );
+            pty.send_text_with_submit(&text, &submit_frames)
         } else {
             pty.send_text_with_submit(text, &[])
         }
@@ -1787,6 +1912,7 @@ impl StewardEngine {
                     explicit_quiet_status_at_ms: t.explicit_quiet_status_at_ms,
                     pty,
                     agent_pid: t.agent_pid,
+                    busy_ms: 0,
                 },
             );
         }
@@ -1835,5 +1961,24 @@ impl StewardEngine {
             let _ = p.kill();
         }
         self.notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod reminder_tests {
+    use super::*;
+
+    #[test]
+    fn report_reminder_is_appended_once_and_only_when_enabled() {
+        let t = with_report_reminder("Now add tests", true);
+        assert!(t.starts_with("Now add tests (agstew:") && t.contains("agstew report --status done"));
+        assert_eq!(with_report_reminder("Now add tests", false), "Now add tests");
+        // Already mentions reporting / empty input: untouched.
+        let own = "fix it, then agstew report -s done";
+        assert_eq!(with_report_reminder(own, true), own);
+        assert_eq!(with_report_reminder("  ", true), "  ");
+        // Slash commands / shell mode are delivered verbatim.
+        assert_eq!(with_report_reminder("/compact", true), "/compact");
+        assert_eq!(with_report_reminder("!ls", true), "!ls");
     }
 }

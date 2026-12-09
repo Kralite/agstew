@@ -141,6 +141,8 @@ impl Builder {
             ("AGSTEW_E2E_RECORD_DIR".into(), record_dir.display().to_string()),
             // Keep ~/.gemini hooks under each test's control (no first-launch auto setup).
             ("AGSTEW_NO_AUTO_SETUP".into(), "1".into()),
+            // Fake agents run sent text as commands; keep it verbatim (no report reminder).
+            ("AGSTEW_NO_REPORT_REMINDER".into(), "1".into()),
         ];
         if self.submit_profile {
             for (agent, rel, content, _, hex) in SUBMIT_PROFILE {

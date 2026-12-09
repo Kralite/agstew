@@ -55,6 +55,7 @@ struct Agent {
 
 const VALUE_FLAGS: &[&str] = &[
     "--append-system-prompt",
+    "--settings",
     "--add-dir",
     "-c",
     "--prompt",

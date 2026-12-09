@@ -19,6 +19,7 @@
 mod support;
 
 mod agents;
+mod guides;
 mod layout;
 mod lifecycle;
 mod mailbox;
@@ -37,6 +38,7 @@ fn main() {
     tests.extend(lifecycle::tests());
     tests.extend(mailbox::tests());
     tests.extend(agents::tests());
+    tests.extend(guides::tests());
     tests.extend(wakeup::tests());
     tests.extend(nested::tests());
     tests.extend(layout::tests());

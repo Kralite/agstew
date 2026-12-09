@@ -218,6 +218,8 @@ pub enum MailboxKind {
     Report,
     Reply,
     Exited,
+    /// Daemon-generated status change, e.g. a subtask that went idle without reporting.
+    Status,
 }
 
 impl MailboxKind {
@@ -226,6 +228,7 @@ impl MailboxKind {
             Self::Report => "report",
             Self::Reply => "reply",
             Self::Exited => "exited",
+            Self::Status => "status",
         }
     }
 }
@@ -438,6 +441,9 @@ pub enum RpcRequest {
         press_enter: bool,
         #[serde(default)]
         submit_key_override: Option<String>,
+        /// Don't append the "report when done" reminder that `send` adds for agent workers.
+        #[serde(default)]
+        no_report_reminder: bool,
     },
     WritePtyRaw {
         task_id: TaskId,

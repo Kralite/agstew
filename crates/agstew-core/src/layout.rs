@@ -115,6 +115,7 @@ pub fn pin_task_default(columns: &mut Vec<SessionColumn>, task_id: TaskId) {
     // New pins land on the last page.
     let mut col = SessionColumn::new(vec![PaneSlot::new(task_id)]);
     col.page = columns.last().map_or(0, |c| c.page);
+    col.weight = inserted_weight(columns.iter().filter(|c| c.page == col.page).map(|c| c.weight));
     columns.push(col);
 }
 
@@ -150,6 +151,19 @@ pub fn normalize_pages(columns: &mut [SessionColumn]) {
         }
         col.page = next - 1;
     }
+}
+
+/// Weight for a box inserted next to `siblings` (the other columns of its page, or the other
+/// panes of its column): the narrowest/shortest sibling's weight. Because sizes are weight
+/// ratios, the siblings then shrink proportionally to make room, keeping the ratios the user
+/// set between them, and the new box comes out exactly as large as the smallest sibling.
+/// With no siblings the box fills the row/column on its own (default weight).
+pub fn inserted_weight(siblings: impl IntoIterator<Item = u16>) -> u16 {
+    siblings
+        .into_iter()
+        .map(|w| w.clamp(1, 10_000))
+        .min()
+        .unwrap_or(100)
 }
 
 pub fn move_session(
@@ -191,6 +205,7 @@ fn move_session_inner(
                 .map_or(0, |c| c.page);
             let mut col = SessionColumn::new(vec![PaneSlot::new(task_id)]);
             col.page = page;
+            col.weight = inserted_weight(columns.iter().filter(|c| c.page == page).map(|c| c.weight));
             columns.insert(insert_at, col);
         }
         SessionMoveTarget::InsertColumnInPage { page, index } => {
@@ -225,6 +240,7 @@ fn move_session_inner(
             };
             let mut col = SessionColumn::new(vec![PaneSlot::new(task_id)]);
             col.page = page;
+            col.weight = inserted_weight(same.iter().map(|&i| columns[i].weight));
             columns.insert(pos, col);
         }
         SessionMoveTarget::SplitInColumn {
@@ -258,16 +274,19 @@ fn move_session_inner(
                     panes.insert(insert_at, slot);
                 }
                 Some((old_c, old_p)) => {
-                    let slot = columns[old_c].panes.remove(old_p);
+                    let mut slot = columns[old_c].panes.remove(old_p);
                     let panes = &mut columns[col_index].panes;
+                    slot.weight = inserted_weight(panes.iter().map(|p| p.weight));
                     let insert_at = pane_index.min(panes.len());
                     panes.insert(insert_at, slot);
                     columns.retain(|c| !c.panes.is_empty());
                 }
                 None => {
                     let panes = &mut columns[col_index].panes;
+                    let mut slot = PaneSlot::new(task_id);
+                    slot.weight = inserted_weight(panes.iter().map(|p| p.weight));
                     let insert_at = pane_index.min(panes.len());
-                    panes.insert(insert_at, PaneSlot::new(task_id));
+                    panes.insert(insert_at, slot);
                 }
             }
         }
@@ -427,4 +446,63 @@ mod tests {
         assert_eq!(cols[0].panes[0].task_id, "t1");
         assert_eq!(cols[1].panes.len(), 2);
     }
+
+    fn weights(cols: &[SessionColumn]) -> Vec<(String, u16)> {
+        cols.iter().map(|c| (c.panes[0].task_id.clone(), c.weight)).collect()
+    }
+
+    #[test]
+    fn inserted_column_takes_the_narrowest_width_and_keeps_ratios() {
+        // Equal widths: the new column is as wide as the others (1/3 each).
+        let mut cols = Vec::new();
+        pin_task_default(&mut cols, "a".into());
+        pin_task_default(&mut cols, "b".into());
+        move_session(&mut cols, "n".into(), SessionMoveTarget::InsertColumn { col_index: 1 });
+        assert_eq!(weights(&cols), vec![("a".into(), 100), ("n".into(), 100), ("b".into(), 100)]);
+
+        // User-tuned ratios (renormalized to ~10000 by a resize drag): the new column copies the
+        // narrowest, the others keep their 6:3:1 ratio.
+        let mut cols = Vec::new();
+        for t in ["a", "b", "c"] {
+            pin_task_default(&mut cols, t.into());
+        }
+        set_session_weights(&mut cols, None, &[6000, 3000, 1000]).unwrap();
+        move_session(&mut cols, "n".into(), SessionMoveTarget::InsertColumnInPage { page: 0, index: 0 });
+        assert_eq!(cols[0].weight, 1000);
+        assert_eq!(cols[1..].iter().map(|c| c.weight).collect::<Vec<_>>(), vec![6000, 3000, 1000]);
+        // A column dragged in from a split keeps no stale tiny weight.
+        let mut cols = Vec::new();
+        pin_task_default(&mut cols, "a".into());
+        pin_task_default(&mut cols, "b".into());
+        set_session_weights(&mut cols, None, &[9000, 1000]).unwrap();
+        move_session(&mut cols, "x".into(), SessionMoveTarget::SplitInColumn { col_index: 0, pane_index: 1 });
+        set_session_weights(&mut cols, Some(0), &[9900, 100]).unwrap();
+        move_session(&mut cols, "x".into(), SessionMoveTarget::InsertColumn { col_index: 2 });
+        assert_eq!(cols[2].weight, 1000, "copies the narrowest column, not its old pane weight");
+    }
+
+    #[test]
+    fn inserted_pane_takes_the_shortest_height_and_single_box_halves() {
+        // Single box: the newcomer gets the same weight -> a 50/50 split.
+        let mut cols = Vec::new();
+        pin_task_default(&mut cols, "a".into());
+        set_session_weights(&mut cols, Some(0), &[7777]).unwrap();
+        move_session(&mut cols, "n".into(), SessionMoveTarget::SplitInColumn { col_index: 0, pane_index: 1 });
+        let w: Vec<u16> = cols[0].panes.iter().map(|p| p.weight).collect();
+        assert_eq!(w, vec![7777, 7777]);
+        // Tuned heights 2:1 -> newcomer copies the shortest; the others keep 2:1.
+        set_session_weights(&mut cols, Some(0), &[6000, 3000]).unwrap();
+        move_session(&mut cols, "m".into(), SessionMoveTarget::SplitInColumn { col_index: 0, pane_index: 0 });
+        let w: Vec<u16> = cols[0].panes.iter().map(|p| p.weight).collect();
+        assert_eq!(w, vec![3000, 6000, 3000]);
+        // Removing a pane leaves the rest at their ratios (they grow proportionally).
+        unpin_task(&mut cols, "m");
+        let w: Vec<u16> = cols[0].panes.iter().map(|p| p.weight).collect();
+        assert_eq!(w, vec![6000, 3000]);
+        // Reordering within the same column is not a resize.
+        move_session(&mut cols, "n".into(), SessionMoveTarget::SplitInColumn { col_index: 0, pane_index: 0 });
+        let w: Vec<(String, u16)> = cols[0].panes.iter().map(|p| (p.task_id.clone(), p.weight)).collect();
+        assert_eq!(w, vec![("n".into(), 3000), ("a".into(), 6000)]);
+    }
+
 }

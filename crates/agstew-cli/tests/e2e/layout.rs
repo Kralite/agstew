@@ -8,6 +8,7 @@ pub fn tests() -> Vec<Test> {
         "layout";
         card_order_appends_and_reorders,
         session_columns_pin_split_unsplit_and_resize,
+        dropped_boxes_get_sensible_default_sizes,
         session_pages_create_move_and_stay_dense,
         killed_tasks_leave_every_layout_structure,
         spawn_pin_defaults_and_live_group_directory,
@@ -205,4 +206,73 @@ pub fn worktree_is_opt_in_isolated_and_cleaned_up_safely() {
     };
     let out = e.run_as(Some(as_task(&g2, &s2, None)), &["spawn", "-t", "x", "--worktree", "nope", "--", "/bin/sh"]);
     assert_ne!(out.code, Some(0), "worktree outside git must fail: {out:?}");
+}
+
+fn col_weights(e: &E2e, g: &str) -> Vec<u16> {
+    e.group(g).session_columns.iter().map(|c| c.weight).collect()
+}
+
+fn pane_weights(e: &E2e, g: &str, col: usize) -> Vec<u16> {
+    e.group(g).session_columns[col].panes.iter().map(|p| p.weight).collect()
+}
+
+/// Bug 54: a box dropped into a row / column copies the narrowest (shortest) sibling; the others
+/// shrink proportionally (their ratios are kept), and the TUI never renders a box below its
+/// minimum size.
+pub fn dropped_boxes_get_sensible_default_sizes() {
+    let e = E2e::new("drop-sizes");
+    let (g, s) = e.group_new("sizes", None, &["/bin/sh"]);
+    let st = as_task(&g, &s, None);
+    let a = e.spawn(Some(st), &["-t", "a", "--pin", "--", "/bin/sh"]).id;
+    let b = e.spawn(Some(st), &["-t", "b", "--pin", "--", "/bin/sh"]).id;
+    let c = e.spawn(Some(st), &["-t", "c", "--", "/bin/sh"]).id;
+
+    // Equal widths: a newcomer is as wide as the others.
+    e.ok(&["pin", &c]);
+    let w = col_weights(&e, &g);
+    assert!(w.iter().all(|&x| x == w[0]), "{w:?}");
+
+    // Tuned widths 6:3:1:… — the dropped column copies the narrowest; the ratios stay.
+    e.ok(&["layout", "resize", "-g", &g, "6000", "3000", "1000", "2000"]);
+    e.ok(&["layout", "move-session", "-g", &g, &c, "--col", "1"]);
+    let order: Vec<String> = columns(&e, &g).into_iter().map(|c| c[0].clone()).collect();
+    assert_eq!(order, vec![s.clone(), c.clone(), a.clone(), b.clone()]);
+    assert_eq!(col_weights(&e, &g), vec![6000, 1000, 3000, 1000]);
+
+    // Single box: splitting it gives a 50/50 column; then a 2:1 column gets a third pane as short
+    // as the shortest with the other two still 2:1.
+    e.ok(&["layout", "move-session", "-g", &g, &c, "--col", "2", "--split-index", "1"]);
+    let pw = pane_weights(&e, &g, 1);
+    assert_eq!(pw[0], pw[1], "{pw:?}");
+    e.ok(&["layout", "resize", "-g", &g, "--col", "1", "2", "1"]);
+    let (before0, before1) = (pane_weights(&e, &g, 1)[0], pane_weights(&e, &g, 1)[1]);
+    e.ok(&["layout", "move-session", "-g", &g, &b, "--col", "1", "--split-index", "0"]);
+    let pw = pane_weights(&e, &g, 1);
+    assert_eq!(pw, vec![before1, before0, before1], "{pw:?}");
+    // Dragging a pane out: the others keep their ratio and fill the freed space.
+    e.ok(&["layout", "move-session", "-g", &g, &b, "--col", "3"]);
+    assert_eq!(pane_weights(&e, &g, 1), vec![before0, before1]);
+
+    // Minimum size: even a near-zero weight renders at least the minimum width / height.
+    e.ok(&["layout", "resize", "-g", &g, "9997", "1", "1"]);
+    e.ok(&["layout", "resize", "-g", &g, "--col", "1", "9999", "1"]);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut t = agstew_tui::HeadlessTui::attach(&e.sock, &e.project.display().to_string(), 160, 48)
+            .await
+            .unwrap();
+        t.tick().await.unwrap();
+        let panes = t.hit_map().panes.clone();
+        assert!(panes.len() >= 4, "{}", t.text());
+        for p in &panes {
+            assert!(
+                p.outer_rect.width >= agstew_tui::render::SESSION_MIN_BOX_WIDTH
+                    && p.outer_rect.height >= agstew_tui::render::SESSION_MIN_BOX_HEIGHT,
+                "{} rendered below the minimum: {:?}\n{}",
+                p.task_id,
+                p.outer_rect,
+                t.text()
+            );
+        }
+    });
 }

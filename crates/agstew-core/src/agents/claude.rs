@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_claude_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -8,6 +8,24 @@ use anyhow::Result;
 use std::path::Path;
 
 pub struct ClaudeAdapter;
+
+/// `--settings` JSON registering a SessionStart hook (resume only) that prints the guide via
+/// `agstew hook session-start --agent claude`.
+fn resume_hook_settings() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = crate::shims::stable_agstew_exe(&exe);
+    let command = format!("\"{}\" hook session-start --agent claude", exe.display());
+    Some(
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [
+                    { "matcher": "resume", "hooks": [ { "type": "command", "command": command } ] }
+                ]
+            }
+        })
+        .to_string(),
+    )
+}
 
 impl AgentAdapter for ClaudeAdapter {
     fn id(&self) -> &str {
@@ -45,23 +63,23 @@ impl AgentAdapter for ClaudeAdapter {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · claude] group={} task={}\n\
-                 1. Start Claude Code's built-in `Monitor` tool in background running `agstew watch` when you have active subtasks. Each subtask report or exit emits one plain-text stdout line that wakes you non-blockingly, and `agstew watch` automatically exits 0 (closing `Monitor` immediately) once all subtasks close or exit.\n\
-                 2. Spawn subtasks via `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
+                 1. When you have active subtasks, arm Claude Code's `Monitor` tool on `agstew watch`. Monitor is a deferred tool: first call ToolSearch with query \"select:Monitor\", then call Monitor with command=\"agstew watch\", description=\"agstew subtask reports\", timeout_ms=1800000 (max 30 min; re-arm when it expires if subtasks are still active). Each subtask report or exit emits one plain-text stdout line that wakes you non-blockingly, and `agstew watch` automatically exits 0 (closing `Monitor` immediately) once all subtasks close or exit.\n\
+                 2. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
                  3. Inspect progress via `agstew status` (checks `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
                  4. Communicating with an existing subtask (check `agstew status`):\n\
                     - If `waiting_mailbox=true` (subtask is blocked inside `agstew wait`): use `agstew reply <id> \"...\"`.\n\
                     - If `alive=true` and `waiting_mailbox=false` (interactive subtask already finished a turn, sits idle, or is running and you want to assign a follow-up / steer / queue): use `agstew send <id> \"...\"`.\n\
                     - If `alive=false` (process exited): use `agstew spawn`.\n\
                  5. {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE
+                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
                 format!(
                     "[agstew worker · claude] group={} task={} parent={parent}\n\
-                     1. Update your task card via `agstew update --status working --summary \"...\"`.\n\
-                     2. If blocked waiting on a decision from {parent}, run `agstew report --status blocked \"<question>\"` and wait via `agstew wait` (or `Monitor` on `agstew watch`).\n\
-                     3. {}",
+                     1. {}\n\
+                     2. Update your task card via `agstew card --status working --summary \"...\"`.\n\
+                     3. If blocked waiting on a decision from {parent}, run `agstew report --status blocked \"<question>\"` and wait via `agstew wait` (or `Monitor` on `agstew watch`: call ToolSearch with query \"select:Monitor\" first, then Monitor with command=\"agstew watch\", description=\"agstew replies\", timeout_ms=1800000).",
                     ctx.group_id, ctx.task_id, WORKER_DONE_RULE
                 )
             }
@@ -96,9 +114,34 @@ impl AgentAdapter for ClaudeAdapter {
         let mut args = orig_args.to_vec();
         args.push("--append-system-prompt".to_string());
         args.push(self.render_guide(ctx));
+        // A resumed conversation (`--resume`, `-c`, `/resume`) keeps the system prompt it was
+        // created with, so `--append-system-prompt` alone doesn't reach it. A session-scoped
+        // SessionStart hook (matcher "resume") adds the guide as context in that case.
+        if !orig_args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
+            if let Some(settings) = resume_hook_settings() {
+                args.push("--settings".to_string());
+                args.push(settings);
+            }
+        }
         Ok(ShimExecPlan {
             args,
             extra_envs: Vec::new(),
+        })
+    }
+
+    fn render_hook_output(&self, event: &str, ctx: Option<&TaskSessionEnv>) -> Option<String> {
+        if event != "session-start" {
+            return None;
+        }
+        Some(match ctx {
+            None => "{}".to_string(),
+            Some(c) => serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": self.render_guide(c),
+                }
+            })
+            .to_string(),
         })
     }
 

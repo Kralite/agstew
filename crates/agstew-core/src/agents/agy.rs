@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_agy_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -112,7 +112,7 @@ impl AgentAdapter for AgyAdapter {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · agy] group={} task={}\n\
-                 1. Spawn subtasks via `agstew spawn --title \"...\" [--agent agy|claude|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
+                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent agy|claude|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
                  2. Arm non-blocking wakeup using Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500`) running `agstew wait --any`. \
                     Do NOT poll; end your turn normally. When any subtask reports or exits, `agstew wait --any` exits 0 and Reactive Wakeup wakes you. Re-arm if active subtasks remain.\n\
                  3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
@@ -121,15 +121,15 @@ impl AgentAdapter for AgyAdapter {
                     - If `alive=true` and `waiting_mailbox=false` (interactive subtask already completed its prior turn, is idle at prompt, or is running and you want to assign a follow-up / steer / queue): use `agstew send <id> \"...\"`.\n\
                     - If `alive=false` (process exited): use `agstew spawn`.\n\
                  5. {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE
+                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
                 format!(
                     "[agstew worker · agy] group={} task={} parent={parent}\n\
-                     1. Update your card via `agstew update --status working --summary \"...\"`.\n\
-                     2. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"`, then launch `agstew wait` as an Antigravity Background Task (`WaitMsBeforeAsync: 500`) so Reactive Wakeup wakes you when {parent} replies.\n\
-                     3. {}",
+                     1. {}\n\
+                     2. Update your card via `agstew card --status working --summary \"...\"`.\n\
+                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"`, then launch `agstew wait` as an Antigravity Background Task (`WaitMsBeforeAsync: 500`) so Reactive Wakeup wakes you when {parent} replies.",
                     ctx.group_id, ctx.task_id, WORKER_DONE_RULE
                 )
             }

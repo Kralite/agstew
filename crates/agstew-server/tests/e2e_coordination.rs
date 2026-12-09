@@ -365,6 +365,7 @@ async fn e2e_daemon_detach_mailbox_watch_wait_logs_layout_and_worktree() {
             text: "for i in $(seq 1 40); do echo LINE_$i; done".into(),
             press_enter: true,
             submit_key_override: None,
+            no_report_reminder: false,
         })
         .await
         .unwrap();
@@ -538,5 +539,90 @@ async fn done_report_wakeup_waits_for_worker_output_to_settle() {
     assert_eq!(ev.kind, MailboxKind::Report);
     assert_eq!(ev.status, TaskStatus::Done);
 
+    daemon_handle.abort();
+}
+
+/// A worker that works for a while and then goes quiet WITHOUT `agstew report` still wakes the
+/// steward: `watch` streams `event=status status=idle` (once per busy period).
+#[tokio::test]
+async fn idle_worker_without_report_emits_status_event() {
+    let base_dir = unique_temp_dir("idle");
+    let socket_path = base_dir.join("agstew.sock");
+    let daemon_sock = socket_path.clone();
+    let daemon_handle = tokio::spawn(async move {
+        run_uds_daemon(daemon_sock).await.unwrap();
+    });
+    for _ in 0..40 {
+        if UdsClient::connect(&socket_path).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut client = UdsClient::connect(&socket_path).await.unwrap();
+    let (group_id, steward_id) = match client
+        .request(&RpcRequest::CreateGroup(CreateGroupParams {
+            name: "idle".into(),
+            root_dir: base_dir.to_string_lossy().to_string(),
+            steward_title: None,
+            steward_agent: None,
+            steward_command: Some(vec!["/bin/sh".into()]),
+            rows: Some(24),
+            cols: Some(80),
+        }))
+        .await
+        .unwrap()
+    {
+        RpcResponse::GroupCreated { group } => (group.id, group.steward_id),
+        other => panic!("unexpected: {:?}", other),
+    };
+    // Busy for ~3s, then silent forever (never reports).
+    let worker_id = match client
+        .request(&RpcRequest::SpawnTask(SpawnTaskParams {
+            group_id: Some(group_id.clone()),
+            parent_id: Some(steward_id.clone()),
+            title: "Forgetful".into(),
+            summary: None,
+            agent: None,
+            prompt: None,
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo work $i; sleep 0.25; done; echo FINAL_LINE; sleep 600".into(),
+            ],
+            cwd: None,
+            worktree: None,
+            pin: false,
+            placement: None,
+            rows: Some(24),
+            cols: Some(80),
+        }))
+        .await
+        .unwrap()
+    {
+        RpcResponse::TaskSpawned { task } => task.id,
+        other => panic!("unexpected: {:?}", other),
+    };
+    let mut watch_client = UdsClient::connect(&socket_path).await.unwrap();
+    watch_client
+        .start_watch(Some(group_id.clone()), Some(steward_id.clone()))
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(20), watch_client.next_watch_event())
+        .await
+        .expect("an idle status event should arrive")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.from_task_id, worker_id);
+    assert_eq!(ev.kind, MailboxKind::Status);
+    assert_eq!(ev.status, TaskStatus::Idle);
+    assert!(ev.format_plain_line().contains("event=status"), "{}", ev.format_plain_line());
+    assert!(ev.body.contains("FINAL_LINE"), "{}", ev.body);
+    // Only once per busy period: no second idle event while it stays quiet.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(7), watch_client.next_watch_event())
+            .await
+            .is_err(),
+        "idle event must not repeat while the worker stays quiet"
+    );
     daemon_handle.abort();
 }

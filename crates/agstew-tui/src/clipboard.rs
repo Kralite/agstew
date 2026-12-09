@@ -101,10 +101,42 @@ pub fn char_display_width(ch: char) -> u16 {
     }
 }
 
-/// Copy text to the system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip` on Linux, plus OSC 52 fallback).
+/// Whether this process runs in an SSH session: a local clipboard tool (`pbcopy`, …) would then
+/// write to the *remote* machine's clipboard, so only OSC 52 reaches the user's clipboard.
+fn in_ssh_session() -> bool {
+    ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// OSC 52 "set clipboard" sequence for `text`; wrapped for tmux passthrough when inside tmux.
+pub fn osc52_sequence(text: &str, in_tmux: bool) -> String {
+    let seq = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    if in_tmux {
+        // tmux forwards DCS passthrough (`set -g allow-passthrough on`); inner ESCs are doubled.
+        format!("\x1bPtmux;{}\x1b\\", seq.replace('\x1b', "\x1b\x1b"))
+    } else {
+        seq
+    }
+}
+
+fn emit_osc52(text: &str) {
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(osc52_sequence(text, in_tmux).as_bytes());
+    let _ = stdout.flush();
+}
+
+/// Copy text to the user's clipboard. Over SSH this uses OSC 52 (the local terminal sets the
+/// clipboard of the machine the user sits at); locally `pbcopy` / `wl-copy` / `xclip`, falling
+/// back to OSC 52 when none of them works.
 pub fn copy_to_system_clipboard(text: &str) -> bool {
     if text.is_empty() {
         return false;
+    }
+    if in_ssh_session() {
+        emit_osc52(text);
+        return true;
     }
 
     let candidates: &[(&str, &[&str])] = &[
@@ -133,11 +165,7 @@ pub fn copy_to_system_clipboard(text: &str) -> bool {
         }
     }
 
-    // Fallback: emit OSC 52 clipboard sequence directly to host terminal stdout
-    let b64 = base64_encode(text.as_bytes());
-    let mut stdout = std::io::stdout();
-    let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
-    let _ = stdout.flush();
+    emit_osc52(text);
     true
 }
 
@@ -168,6 +196,16 @@ fn base64_encode(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn osc52_sequence_plain_and_tmux_wrapped() {
+        assert_eq!(super::osc52_sequence("hi", false), "\x1b]52;c;aGk=\x07");
+        assert_eq!(
+            super::osc52_sequence("hi", true),
+            "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
+        );
+    }
+
     use super::*;
     use agstew_proto::{ScreenRun, TermColor};
 

@@ -39,11 +39,13 @@ This document describes the view zones of `agstew-tui`, the width-based wrapping
    - **Page layout popup**: press `w` or click `▦ Layout` in the `Sessions` title. Every page is drawn as a box with its sessions as mini boxes to scale (task id and title in the middle), plus a dashed box on the right for a new page. Drag a mini box onto another one's top/bottom half to split with it, onto its left/right edge to insert a column, onto a page's empty space to append to that page, or onto the dashed box to create a new page; a highlight line previews the drop. Clicking the dashed box opens a fresh empty page — pinning a task or dropping a session there makes it a real page. Click a page (or a session) to open it. Borders can't be resized in the popup. CLI equivalent: `agstew layout move-session --page`.
    - **In-column top/bottom Split and drag arrangement**:
      - Any column may contain multiple vertically stacked panes (`panes.len() >= 2`), split by height, with each PTY's `rows x cols` synced automatically.
-     - Left-click and drag a pane by its **title bar (Header Bar)**:
+     - Left-click and drag a pane by its **title text** (cards: the icon + title in the top-left corner). Only that area starts a move; borders and junctions only resize, and the rest of a box does neither:
        - Dropping on the **left / right edge of a target column (about 20% of its width each)**: inserts it as a standalone full-height column or reorders columns left/right (if it was inside a Split, it is pulled out and restored to full height);
        - Dropping on the **top / bottom half of a target pane**: merges it into that column as a **top/bottom Split pane**, or reorders panes vertically within a column of stacked panes.
        - A **drop indicator line** is shown live while dragging: inserting a new column → a vertical line at the target column's left/right edge; top/bottom Split → a horizontal line on the target pane's top/bottom border; it disappears on release.
    - **Drag borders to resize**: drag the vertical border between two adjacent columns (including the temporary preview column) left/right to adjust column width; drag the horizontal border between two Split panes in the same column up/down to adjust height (the title bar row is still used to drag the pane itself). Ratios are stored in the Daemon (`SessionColumn.weight` / `PaneSlot.weight`) and PTY sizes sync automatically; the CLI equivalent is `agstew layout resize`.
+   - **Default size of a dropped box**: a box dropped beside others in a row takes the width of the narrowest column on that page, and one stacked into a column takes the height of the shortest pane there; the existing boxes shrink in proportion, so ratios you tuned are kept. Dropping into a single-box row/column splits it 50/50. Removing a box lets the rest grow back in proportion. Rendering never makes a column narrower than 12 cells or a pane shorter than 4 rows while they fit (otherwise space is split evenly).
+   - **Main window accent**: the Main (steward) pane border and card use their own accent — the theme accent's complement (hue + 180°), tuned to stay readable but not glaring on dark and light terminals — and follow theme changes.
 
 ---
 
@@ -63,6 +65,7 @@ Commands that change layout or create / close / rename things sit behind the tmu
 | `,` / `.` (or mouse wheel over the card zone) | Scroll the card zone up / down when there are more than 2 rows of cards |
 | `Ctrl-b p` | Pin / Unpin the selected task card to the lower zone |
 | `Ctrl-b r` | Rename the selected task card (opens a rename dialog) |
+| In any text field (rename, new group, new task) | `←`/`→` move the cursor, `Home`/`End` (or `Ctrl-A`/`Ctrl-E`) jump, `Backspace`/`Delete` remove before / under the cursor, `Ctrl-U`/`Ctrl-K` clear to start / end; typing inserts at the cursor |
 | `Ctrl-b c` (or `Ctrl-b n`) | Open the new-subtask panel (title, agent, launch command / prompt, a **Git Worktree checkbox** — only when checked do you enter a name, prefilled from the title, which creates branch `agstew/<name>` in an isolated directory — and whether to Pin immediately) |
 | `Ctrl-b x` | Close the selected task after a confirmation dialog (for a task with a worktree, the dialog also offers to remove it); on the main task it asks to close the whole work group |
 | `[` / `]` (or click a page number) | Previous / next session page |
@@ -72,7 +75,7 @@ Commands that change layout or create / close / rename things sit behind the tmu
 | `Ctrl-b <` / `Ctrl-b >` | Move the focused session column left / right |
 | `?` or `F1` / `S` or `F2` | Open the **Shortcuts** panel / open the **Settings** panel |
 | `PgUp` / `PgDn` / `End` (or mouse wheel inside a pane) | Scroll the current session's 5000-line scrollback buffer (if the pane is running a TUI app that enables mouse reporting, the wheel is forwarded to that app by default; hold `Shift+wheel` to force-scroll the outer scrollback) |
-| Left-click and drag inside a pane's content area | Native single-pane text selection; on mouse release it is copied to the system clipboard automatically (`pbcopy`, `wl-copy` or `xclip`, falling back to OSC 52; can be turned off in Settings) |
+| Left-click and drag inside a pane's content area | Native single-pane text selection; on mouse release it is copied to the system clipboard automatically (`pbcopy`, `wl-copy` or `xclip`, falling back to OSC 52; over SSH it uses OSC 52 so the text lands in your **local** clipboard, wrapped for tmux; can be turned off in Settings) |
 | `Cmd+C` / `Ctrl+Shift+C` (when a selection exists) / right-click the selection → `Copy` | Copy the current selection to the system clipboard (also works in `TerminalFocus` mode; without a selection the keys pass through as usual, and plain `Ctrl+C` is never intercepted) |
 | `Enter` or `i` (or click the terminal content area) | Enter **`TerminalFocus` passthrough mode** for the focused pane |
 | `Ctrl-b` then `q` (or `d`) | Detach and exit the TUI (the background Daemon and all sessions keep running). tmux-style prefix, so a stray `q` never quits; works in `TerminalFocus` too. Any other key after `Ctrl-b` cancels |

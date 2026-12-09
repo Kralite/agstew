@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_codex_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -42,7 +42,7 @@ impl AgentAdapter for CodexAdapter {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · codex] group={} task={}\n\
-                 1. Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
+                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
                  2. Wait for subtask reports or process exits via `agstew wait --any --timeout 300` (or check `agstew inbox` between user turns without polling loops).\n\
                  3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
                  4. Communicating with an existing subtask:\n\
@@ -50,15 +50,15 @@ impl AgentAdapter for CodexAdapter {
                     - `alive=true` & `waiting_mailbox=false` (follow-up task / steer / queue to live interactive agent): `agstew send <id> \"...\"`.\n\
                     - `alive=false`: `agstew spawn`.\n\
                  5. {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE
+                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
                 format!(
                     "[agstew worker · codex] group={} task={} parent={parent}\n\
-                     1. Update your task card via `agstew update --status working --summary \"...\"`.\n\
-                     2. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"` followed by `agstew wait`.\n\
-                     3. {}",
+                     1. {}\n\
+                     2. Update your task card via `agstew card --status working --summary \"...\"`.\n\
+                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"` followed by `agstew wait`.",
                     ctx.group_id, ctx.task_id, WORKER_DONE_RULE
                 )
             }

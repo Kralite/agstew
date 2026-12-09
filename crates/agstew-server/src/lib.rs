@@ -75,6 +75,18 @@ pub async fn run_uds_daemon_with_resume(socket_path: PathBuf, resume: Option<Pat
     }
     let shutdown = Arc::new(Notify::new());
     let restart = Arc::new(RestartRequest::default());
+    // Fallback wake-ups: `event=status status=idle` for workers that stop without reporting.
+    {
+        let eng = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let mut tick =
+                tokio::time::interval(std::time::Duration::from_millis(agstew_core::engine::STATUS_POLL_MS));
+            loop {
+                tick.tick().await;
+                eng.poll_status_events();
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -397,12 +409,14 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 text,
                 press_enter,
                 submit_key_override,
+                no_report_reminder,
             } => {
                 engine.send_input(
                     &task_id,
                     &text,
                     press_enter,
                     submit_key_override.as_deref(),
+                    !no_report_reminder,
                 )?;
                 Ok(RpcResponse::Ok)
             }

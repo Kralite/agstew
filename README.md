@@ -66,9 +66,11 @@ The full reference is in [docs/tui-and-layout.md](./docs/tui-and-layout.md).
 ### Updating agstew
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
-agstew reload              # hot reload: the daemon re-execs as the new binary, all sessions stay alive
+agstew update              # download the latest release, verify its SHA-256, swap the binary, hot-reload the daemon
+agstew update --check      # only show "current → latest" (or "up to date")
 ```
+
+`agstew update` keeps every session alive (it reloads the running daemon onto the new binary) and never touches the current install if a download, checksum or self-test fails. Re-running the installer followed by `agstew reload` does the same thing by hand.
 
 `agstew start` / `stop` / `restart` are the usual lifecycle trio; `stop` and `restart` (= stop + start) close every session. A daemon older than the hot-reload feature needs one `agstew restart`.
 
@@ -86,7 +88,9 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew group new --name <n> [--agent <id>]` | New WorkGroup tab; it follows its Main terminal's directory |
 | `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <name>] [--pin\|--no-pin] [-- <cmd>]` | Spawn a subtask (unpinned when spawned from inside a task) |
 | `agstew report [-s working\|blocked\|done] "<msg>"` | Report to the parent's mailbox |
-| `agstew watch` / `agstew wait --any` | Stream events (Claude `Monitor`) / block until the next event (`agy` Background Task) |
+| `agstew card [--title …] [--status …] [--summary …]` | Edit a task card (formerly `agstew update`, which still forwards card flags) |
+| `agstew update [--check]` | Self-upgrade to the latest release and hot-reload the daemon |
+| `agstew watch` / `agstew wait --any` | Stream events (Claude `Monitor`) / block until the next event (`agy` Background Task); `event=status status=idle` flags a worker that went quiet without reporting |
 | `agstew status` / `inbox` / `logs <id> --tail 30` | Plain-text status, unread mail, ANSI-stripped output tail |
 | `agstew reply <id> "<msg>"` / `send <id> "<text>"` | Answer a blocked subtask / type into a live task and submit |
 | `agstew pin` / `unpin` / `layout …` / `kill <id>` | Session track and layout control, close a subtask |

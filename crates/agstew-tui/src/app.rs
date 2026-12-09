@@ -1,5 +1,6 @@
 use crate::clipboard::{copy_to_system_clipboard, extract_selected_text, PaneSelection};
 use crate::keymap::encode_key_to_pty;
+use crate::text_input::TextInput;
 use crate::render::{
     card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, rect_contains, ConfirmCloseTarget, ContextAction,
     ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, PromptModal,
@@ -78,6 +79,9 @@ pub struct TuiApp {
     drop_preview: Option<DropPreview>,
     /// Session border being dragged to resize columns / split panes.
     resize_drag: Option<ResizeHandle>,
+    /// The current press may start a move (it began on a card's title); a press elsewhere on a
+    /// card is only a click.
+    drag_can_move: bool,
     /// `Ctrl-b` was pressed; the next key is a prefix command (`q` / `d` detach).
     prefix_armed: bool,
     modal: Option<PromptModal>,
@@ -144,6 +148,7 @@ impl TuiApp {
             drag_start_pos: None,
             drop_preview: None,
             resize_drag: None,
+            drag_can_move: false,
             prefix_armed: false,
             modal: None,
             context_menu: None,
@@ -405,11 +410,11 @@ impl TuiApp {
         self.context_menu = None;
         // The task id (`t3`) already numbers the card, so the default title stays unnumbered.
         self.modal = Some(PromptModal::SpawnTask {
-            title: "worker".to_string(),
+            title: TextInput::new("worker"),
             agent_idx: 0,
-            command: String::new(),
+            command: TextInput::default(),
             use_worktree: false,
-            worktree: String::new(),
+            worktree: TextInput::default(),
             pin: placement.is_some() || self.prefs.pin_new_tasks,
             placement,
             active_field: 0,
@@ -428,7 +433,7 @@ impl TuiApp {
     fn open_new_group_modal(&mut self) {
         self.context_menu = None;
         self.modal = Some(PromptModal::NewGroup {
-            name: format!("group-{}", self.groups.len() + 1),
+            name: TextInput::new(format!("group-{}", self.groups.len() + 1)),
         });
     }
 
@@ -715,7 +720,7 @@ impl TuiApp {
                 if let Some(g) = self.active_group() {
                     self.modal = Some(PromptModal::RenameGroup {
                         group_id: g.id.clone(),
-                        buffer: g.name.clone(),
+                        buffer: TextInput::new(g.name.clone()),
                     });
                 }
             }
@@ -763,7 +768,7 @@ impl TuiApp {
                     if let Some(task) = g.tasks.iter().find(|t| t.id == tid) {
                         self.modal = Some(PromptModal::RenameTask {
                             task_id: tid,
-                            buffer: task.title.clone(),
+                            buffer: TextInput::new(task.title.clone()),
                         });
                     }
                 }
@@ -897,6 +902,15 @@ impl TuiApp {
             }
             self.modal = Some(modal);
             return Ok(());
+        }
+
+        // Editing keys (←/→, Home/End, Backspace/Delete, typed chars, Ctrl-A/E/U/K) go to the
+        // focused text field first; Enter / Esc / Tab / ↑↓ stay with the modal.
+        if let Some(input) = active_text_input(&mut modal) {
+            if input.handle_key(&key) {
+                self.modal = Some(modal);
+                return Ok(());
+            }
         }
 
         match key.code {
@@ -1097,60 +1111,19 @@ impl TuiApp {
                 }
                 return Ok(());
             }
-            KeyCode::Backspace => {
-                match &mut modal {
-                    PromptModal::RenameTask { buffer, .. }
-                    | PromptModal::RenameGroup { buffer, .. } => {
-                        buffer.pop();
-                    }
-                    PromptModal::NewGroup { name } => {
-                        name.pop();
-                    }
-                    PromptModal::SpawnTask {
-                        title,
-                        command,
-                        worktree,
-                        active_field,
-                        ..
-                    } => match *active_field {
-                        0 => {
-                            title.pop();
-                        }
-                        2 => {
-                            command.pop();
-                        }
-                        4 => {
-                            worktree.pop();
-                        }
-                        _ => {}
-                    },
-                    PromptModal::Keybindings
-                    | PromptModal::Settings { .. }
-                    | PromptModal::ConfirmClose { .. }
-                    | PromptModal::PageLayout => {}
-                }
-                self.modal = Some(modal);
-            }
             KeyCode::Char(c) => {
-                match &mut modal {
-                    PromptModal::RenameTask { buffer, .. }
-                    | PromptModal::RenameGroup { buffer, .. } => {
-                        buffer.push(c);
-                    }
-                    PromptModal::NewGroup { name } => {
-                        name.push(c);
-                    }
-                    PromptModal::SpawnTask {
-                        title,
-                        agent_idx,
-                        command,
-                        use_worktree,
-                        worktree,
-                        pin,
-                        active_field,
-                        ..
-                    } => match *active_field {
-                        0 => title.push(c),
+                // Text fields were handled above; these are the non-text SpawnTask fields.
+                if let PromptModal::SpawnTask {
+                    title,
+                    agent_idx,
+                    use_worktree,
+                    worktree,
+                    pin,
+                    active_field,
+                    ..
+                } = &mut modal
+                {
+                    match *active_field {
                         1 if c == ' ' || c == 'l' => {
                             *agent_idx = (*agent_idx + 1) % AGENT_CHOICES.len();
                         }
@@ -1158,24 +1131,18 @@ impl TuiApp {
                             *agent_idx =
                                 (*agent_idx + AGENT_CHOICES.len() - 1) % AGENT_CHOICES.len();
                         }
-                        2 => command.push(c),
                         3 if c == ' ' => {
                             *use_worktree = !*use_worktree;
                             if *use_worktree {
                                 if worktree.trim().is_empty() {
-                                    *worktree = worktree_slug(title);
+                                    worktree.set(worktree_slug(title));
                                 }
                                 *active_field = 4;
                             }
                         }
-                        4 => worktree.push(c),
                         5 if c == ' ' => *pin = !*pin,
                         _ => {}
-                    },
-                    PromptModal::Keybindings
-                    | PromptModal::Settings { .. }
-                    | PromptModal::ConfirmClose { .. }
-                    | PromptModal::PageLayout => {}
+                    }
                 }
                 self.modal = Some(modal);
             }
@@ -1810,7 +1777,7 @@ impl TuiApp {
             } => {
                 self.modal = Some(PromptModal::RenameTask {
                     task_id,
-                    buffer: current_title,
+                    buffer: TextInput::new(current_title),
                 });
             }
             ContextAction::CloseTask { task_id } => {
@@ -1822,7 +1789,7 @@ impl TuiApp {
             } => {
                 self.modal = Some(PromptModal::RenameGroup {
                     group_id,
-                    buffer: current_name,
+                    buffer: TextInput::new(current_name),
                 });
             }
             ContextAction::CloseGroup { group_id } => {
@@ -2272,6 +2239,8 @@ impl TuiApp {
                         self.drag_source = Some(DragSource::Card {
                             task_id: card.task_id.clone(),
                         });
+                        // Only the title text is a drag handle; elsewhere the press is a click.
+                        self.drag_can_move = card.title_rect.is_some_and(|r| rect_contains(r, x, y));
                         self.drag_start_pos = Some((x, y));
                         self.drop_preview = None;
                         self.selection = None;
@@ -2388,7 +2357,12 @@ impl TuiApp {
                     self.drag_start_pos,
                     self.active_group().cloned(),
                 ) {
-                    if x.abs_diff(sx) >= 2 || y.abs_diff(sy) >= 1 {
+                    let movable = match src {
+                        DragSource::Card { .. } => self.drag_can_move,
+                        // Pane drags only ever start on the title (header_rect).
+                        DragSource::SessionPane { .. } => true,
+                    };
+                    if movable && (x.abs_diff(sx) >= 2 || y.abs_diff(sy) >= 1) {
                         self.drop_preview = compute_drop_preview(&self.last_hit, &g, &src, x, y);
                     }
                 }
@@ -2646,8 +2620,8 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
 }
 
 /// Minimum column width / pane height (cells) a border drag can shrink a session area to.
-const SESSION_MIN_RESIZE_WIDTH: u16 = 12;
-const SESSION_MIN_RESIZE_HEIGHT: u16 = 4;
+const SESSION_MIN_RESIZE_WIDTH: u16 = crate::render::SESSION_MIN_BOX_WIDTH;
+const SESSION_MIN_RESIZE_HEIGHT: u16 = crate::render::SESSION_MIN_BOX_HEIGHT;
 
 /// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
 /// clear selection).
@@ -2656,6 +2630,32 @@ const SETTINGS_ROWS: usize = 6;
 /// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
 /// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.
 const PREFIX_COMMANDS: &str = "nxrpsu<>HJKLgG";
+
+/// The text field that currently has focus in `modal`, if any.
+fn active_text_input(modal: &mut PromptModal) -> Option<&mut TextInput> {
+    match modal {
+        PromptModal::RenameTask { buffer, .. } | PromptModal::RenameGroup { buffer, .. } => {
+            Some(buffer)
+        }
+        PromptModal::NewGroup { name } => Some(name),
+        PromptModal::SpawnTask {
+            title,
+            command,
+            worktree,
+            active_field,
+            ..
+        } => match *active_field {
+            0 => Some(title),
+            2 => Some(command),
+            4 => Some(worktree),
+            _ => None,
+        },
+        PromptModal::Keybindings
+        | PromptModal::Settings { .. }
+        | PromptModal::ConfirmClose { .. }
+        | PromptModal::PageLayout => None,
+    }
+}
 
 /// Suggested worktree name from a task title: lowercase ASCII, other runs become `-`.
 fn worktree_slug(title: &str) -> String {

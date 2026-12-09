@@ -132,9 +132,15 @@ pub fn dynamic_context_from_env(
 
 /// Emit Antigravity (`agy`) `SessionStart` hook JSON (`{}` outside `agstew`).
 pub fn agy_session_start_hook_json(registry: &AgentRegistry) -> String {
+    session_start_hook_json(registry, "agy")
+}
+
+/// `SessionStart` hook payload for `agent` (`agy`, `claude`, …): the agent's own JSON shape
+/// carrying the coordination guide inside an agstew pane, `{}` outside agstew.
+pub fn session_start_hook_json(registry: &AgentRegistry, agent: &str) -> String {
     let ctx = TaskSessionEnv::from_process_env();
     registry
-        .resolve("agy")
+        .resolve(agent)
         .and_then(|a| a.render_hook_output("session-start", ctx.as_ref()))
         .unwrap_or_else(|| "{}".to_string())
 }
