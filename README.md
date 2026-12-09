@@ -72,6 +72,8 @@ agstew update --check      # only show "current → latest" (or "up to date")
 
 `agstew update` keeps every session alive (it reloads the running daemon onto the new binary) and never touches the current install if a download, checksum or self-test fails. Re-running the installer followed by `agstew reload` does the same thing by hand.
 
+To find the latest release it asks the GitHub API first and, if that fails, reads the tag from the redirect of `https://github.com/Kralite/agstew/releases/latest`. The anonymous API allows only 60 requests per hour per IP (shared NAT and office networks run out quickly); set `GH_TOKEN` or `GITHUB_TOKEN` to any GitHub token to use your own quota. The token is sent only to `api.github.com` and never printed. If both lookups fail, the error says whether GitHub is rate-limiting you (and when the limit resets) or the network is unreachable, and what to do (token, proxy via `HTTPS_PROXY`). See `agstew update --help` for the endpoint overrides.
+
 `agstew start` / `stop` / `restart` are the usual lifecycle trio; `stop` and `restart` (= stop + start) close every session. A daemon older than the hot-reload feature needs one `agstew restart`.
 
 ---
