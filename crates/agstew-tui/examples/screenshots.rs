@@ -30,6 +30,17 @@ const CELL_H: f32 = 18.0;
 const DEFAULT_FG: &str = "#d4d4dc";
 const DEFAULT_BG: &str = "#1e2030";
 
+/// Mirrors the built-in adapters' `card_label()`.
+fn card_label(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some("Claude Code"),
+        "codex" => Some("Codex"),
+        "agy" => Some("Antigravity"),
+        "opencode" => Some("OpenCode"),
+        _ => None,
+    }
+}
+
 fn task(id: &str, role: TaskRole, title: &str, status: TaskStatus, summary: &str, agent: &str) -> TaskInfo {
     TaskInfo {
         id: format!("g1.{id}"),
@@ -39,7 +50,9 @@ fn task(id: &str, role: TaskRole, title: &str, status: TaskStatus, summary: &str
         title: title.into(),
         status,
         summary: summary.into(),
-        agent_id: Some(agent.into()),
+        // A plain shell task has no agent registered (the card shows "Shell").
+        agent_id: (agent != "shell").then(|| agent.to_string()),
+        agent_label: card_label(agent).map(str::to_string),
         command: vec![agent.into()],
         cwd: "~/code/shop-api".into(),
         worktree_name: None,

@@ -93,9 +93,9 @@
 }
 ```
 
-其中只有 `id` 与 `binary` 必填；`submit_key`（如 `cmd+enter`，默认 `enter`）是 `agstew send` 提交消息时使用的发送键。创建后执行 `agstew agents` 即可看到 `myagent [custom]`，并可直接使用 `agstew spawn --agent myagent ...` 或在窗格内直接敲 `myagent`。
+其中只有 `id` 与 `binary` 必填；`display_name` 是任务卡片上显示的 Agent 名称（缺省为 `id`）；`submit_key`（如 `cmd+enter`，默认 `enter`）是 `agstew send` 提交消息时使用的发送键。创建后执行 `agstew agents` 即可看到 `myagent [custom]`，并可直接使用 `agstew spawn --agent myagent ...` 或在窗格内直接敲 `myagent`。
 
 ### 方式二：Rust 编译期 `AgentAdapter` 插件扩展
-1. 在 `crates/agstew-core/src/agents/` 下新增 `<vendor>.rs` 并实现 `AgentAdapter` Trait（定义 `id`、`display_name`、`binary_name`、`wakeup_strategy`、`injection_strategy`、`render_guide`、`build_direct_launch`、`prepare_shim_exec`，以及可选的 `aliases`、`passthrough_subcommands`、`resolve_submit_key`、`install_host_hooks` 与 `render_hook_output`）。
+1. 在 `crates/agstew-core/src/agents/` 下新增 `<vendor>.rs` 并实现 `AgentAdapter` Trait（定义 `id`、`display_name`、`binary_name`、`wakeup_strategy`、`injection_strategy`、`render_guide`、`build_direct_launch`、`prepare_shim_exec`，以及可选的 `card_label`（任务卡片上的简短名称，缺省为 `display_name`）、`aliases`、`passthrough_subcommands`、`resolve_submit_key`、`install_host_hooks` 与 `render_hook_output`）。
 2. 在 `AgentRegistry::builtin_only()` 中注册 `Arc::new(<vendor>::VendorAdapter)`。
 3. 协议层（`agstew-proto`）、TUI（`agstew-tui`）、CLI（`agstew-cli`）与 Shim 分发层均无需修改。

@@ -93,9 +93,9 @@ Create a config file at `~/.agstew/agents/<id>.json`; the Daemon and CLI load it
 }
 ```
 
-Only `id` and `binary` are required; `submit_key` (e.g. `cmd+enter`, default `enter`) is the key `agstew send` uses to submit. Afterward, `agstew agents` shows `myagent [custom]`, and you can use `agstew spawn --agent myagent ...` or simply type `myagent` in a pane.
+Only `id` and `binary` are required; `display_name` is the name task cards show for the agent (defaults to `id`); `submit_key` (e.g. `cmd+enter`, default `enter`) is the key `agstew send` uses to submit. Afterward, `agstew agents` shows `myagent [custom]`, and you can use `agstew spawn --agent myagent ...` or simply type `myagent` in a pane.
 
 ### Option 2: Compile-Time Rust `AgentAdapter` Plugin
-1. Add `<vendor>.rs` under `crates/agstew-core/src/agents/` and implement the `AgentAdapter` trait (defining `id`, `display_name`, `binary_name`, `wakeup_strategy`, `injection_strategy`, `render_guide`, `build_direct_launch`, `prepare_shim_exec`, and optionally `aliases`, `passthrough_subcommands`, `resolve_submit_key`, `install_host_hooks` and `render_hook_output`).
+1. Add `<vendor>.rs` under `crates/agstew-core/src/agents/` and implement the `AgentAdapter` trait (defining `id`, `display_name`, `binary_name`, `wakeup_strategy`, `injection_strategy`, `render_guide`, `build_direct_launch`, `prepare_shim_exec`, and optionally `card_label` (the short name on task cards, defaulting to `display_name`), `aliases`, `passthrough_subcommands`, `resolve_submit_key`, `install_host_hooks` and `render_hook_output`).
 2. Register `Arc::new(<vendor>::VendorAdapter)` in `AgentRegistry::builtin_only()`.
 3. No changes are needed in the protocol layer (`agstew-proto`), TUI (`agstew-tui`), CLI (`agstew-cli`), or the Shim dispatch layer.
