@@ -147,10 +147,19 @@ pub fn session_start_hook_json(registry: &AgentRegistry, agent: &str) -> String 
 
 /// Locate the real underlying CLI binary in `PATH`, skipping our own `shims` directory.
 pub fn resolve_real_binary(agent_bin: &str, agstew_exe: Option<&Path>) -> Result<PathBuf> {
-    let agstew_canon = agstew_exe.and_then(|p| p.canonicalize().ok());
     let path_os = std::env::var_os("PATH").unwrap_or_default();
+    resolve_real_binary_in(agent_bin, agstew_exe, &path_os)
+}
 
-    for dir in std::env::split_paths(&path_os) {
+/// [`resolve_real_binary`] over an explicit `PATH` value (tests pass their own instead of
+/// changing the process-wide variable, which races with every other thread spawning programs).
+fn resolve_real_binary_in(
+    agent_bin: &str,
+    agstew_exe: Option<&Path>,
+    path_os: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    let agstew_canon = agstew_exe.and_then(|p| p.canonicalize().ok());
+    for dir in std::env::split_paths(path_os) {
         if dir.ends_with("shims") && dir.parent().is_some_and(|p| p.ends_with(".agstew")) {
             continue;
         }
@@ -299,13 +308,10 @@ mod tests {
             std::fs::set_permissions(&real_claude, p).unwrap();
         }
 
-        let prev_path = std::env::var_os("PATH");
+        // An explicit PATH, not `set_var("PATH")`: changing the process environment made other
+        // tests running in parallel fail to spawn `git` (ENOENT).
         let combined = std::env::join_paths([&shims_dir, &real_dir]).unwrap();
-        std::env::set_var("PATH", &combined);
-        let found = resolve_real_binary("claude", Some(&fake_agstew)).unwrap();
-        if let Some(p) = prev_path {
-            std::env::set_var("PATH", p);
-        }
+        let found = resolve_real_binary_in("claude", Some(&fake_agstew), &combined).unwrap();
         assert_eq!(found, real_claude);
         let _ = std::fs::remove_dir_all(&tmp);
     }
