@@ -6,6 +6,25 @@ use std::path::{Path, PathBuf};
 
 const ENV_SHIM_GUARD_PREFIX: &str = "AGSTEW_SHIM_INJECTED_";
 
+/// A path to the agstew binary that stays valid across package-manager upgrades: a Homebrew
+/// install runs from `<prefix>/Cellar/agstew/<version>/bin/agstew`, which `brew upgrade`
+/// removes, so use the stable `<prefix>/bin/agstew` link instead. Other paths are returned as is.
+pub fn stable_agstew_exe(exe: &Path) -> PathBuf {
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let mut prefix = PathBuf::new();
+    for comp in real.components() {
+        if comp.as_os_str() == "Cellar" {
+            let link = prefix.join("bin").join(real.file_name().unwrap_or_default());
+            if link.exists() {
+                return link;
+            }
+            break;
+        }
+        prefix.push(comp);
+    }
+    exe.to_path_buf()
+}
+
 /// Materialize lightweight executable wrapper scripts inside `<runtime_dir>/shims`
 /// for every registered `AgentAdapter` (built-in `claude`, `agy`, `codex`, `opencode`
 /// plus any custom declarative adapters in `~/.agstew/agents/*.json`).
@@ -283,5 +302,23 @@ mod tests {
         }
         assert_eq!(found, real_claude);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stable_exe_maps_homebrew_cellar_to_prefix_bin() {
+        let root = std::env::temp_dir().join(format!("agstew-brew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cellar_bin = root.join("Cellar/agstew/0.1.0/bin");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let real = cellar_bin.join("agstew");
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("bin/agstew")).unwrap();
+
+        let stable = stable_agstew_exe(&real);
+        assert_eq!(stable, root.canonicalize().unwrap().join("bin/agstew"));
+        // Non-Homebrew paths are untouched.
+        assert_eq!(stable_agstew_exe(&root.join("elsewhere")), root.join("elsewhere"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

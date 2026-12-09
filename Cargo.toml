@@ -12,6 +12,9 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/Kralite/agstew"
+homepage = "https://github.com/Kralite/agstew"
+description = "Run any CLI coding agent side by side in one persistent terminal workspace, with a Main agent that delegates to sub-agents"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -29,3 +32,8 @@ agstew-proto = { path = "crates/agstew-proto" }
 agstew-core = { path = "crates/agstew-core" }
 agstew-server = { path = "crates/agstew-server" }
 agstew-tui = { path = "crates/agstew-tui" }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

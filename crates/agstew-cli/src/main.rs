@@ -397,6 +397,7 @@ enum Commands {
     },
 
     /// Install `agstew` into global PATH (~/.local/bin) and register host hooks (e.g. `agy` SessionStart)
+    #[command(after_help = "When agstew itself was installed by Homebrew, the binary is left to Homebrew (no copy into ~/.local/bin, so `brew upgrade` keeps working); only pane shims and host hooks are set up.")]
     Install {
         /// Target bin directory in global PATH (defaults to ~/.local/bin)
         #[arg(long)]
@@ -1478,8 +1479,24 @@ fn run_install(
     let current_exe = std::env::current_exe().context("failed to determine current agstew path")?;
     let target_bin = target_dir.join("agstew");
 
+    // Installed by Homebrew: the package manager owns the binary (and `brew upgrade` updates it),
+    // so don't copy it; only set up shims and hooks. A stale copy would shadow upgrades.
+    let brew_managed = is_default_bin_dir
+        && current_exe
+            .canonicalize()
+            .map(|p| p.to_string_lossy().contains("/Cellar/"))
+            .unwrap_or(false);
     let same_file = current_exe.canonicalize().ok() == target_bin.canonicalize().ok();
-    if !same_file {
+    if brew_managed {
+        println!("binary managed by Homebrew: {}", current_exe.display());
+        if target_bin.exists() && !same_file {
+            println!(
+                "note: an older copy at {} may shadow the Homebrew binary; remove it with `rm {}`",
+                target_bin.display(),
+                target_bin.display()
+            );
+        }
+    } else if !same_file {
         // Atomic temp-file + rename prevents Apple Silicon Mach-O vnode code-signature SIGKILL
         let tmp_bin = target_dir.join(".agstew.install.tmp");
         std::fs::copy(&current_exe, &tmp_bin)
@@ -1494,13 +1511,15 @@ fn run_install(
         std::fs::rename(&tmp_bin, &target_bin)
             .with_context(|| format!("failed to move binary into {:?}", target_bin))?;
     }
-    println!("installed binary: {}", target_bin.display());
+    if !brew_managed {
+        println!("installed binary: {}", target_bin.display());
+    }
 
     // Ensure default ~/.local/bin is in global shell PATH if not already present
     let in_current_path = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d == target_dir))
         .unwrap_or(false);
-    if is_default_bin_dir && !in_current_path {
+    if is_default_bin_dir && !brew_managed && !in_current_path {
         let zshrc = home.join(".zshrc");
         let export_line = format!("export PATH=\"{}:$PATH\"", target_dir.display());
         let already_in_rc = std::fs::read_to_string(&zshrc)
@@ -1524,6 +1543,12 @@ fn run_install(
         .unwrap_or(fallback_rt);
     let registry = AgentRegistry::with_runtime_dir(&runtime_dir);
 
+    // Shims and host hooks must point at a path that survives upgrades.
+    let target_bin = if brew_managed {
+        agstew_core::shims::stable_agstew_exe(&current_exe)
+    } else {
+        target_bin
+    };
     let shims = ensure_shim_dir(&runtime_dir, &target_bin, &registry)?;
     let _ = ensure_zdotdir_proxy(&runtime_dir)?;
     println!("prepared in-pane shims ({} agents): {}", registry.adapters().len(), shims.display());
@@ -1580,7 +1605,7 @@ async fn live_restart_daemon(socket_path: &Path) -> Result<bool> {
     }
     let exe = std::env::current_exe()
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| agstew_core::shims::stable_agstew_exe(&p).to_string_lossy().to_string());
     match client.request_raw(&RpcRequest::LiveRestart { exe }).await {
         Ok(RpcResponse::Ok) => {}
         Ok(RpcResponse::Error { message }) => bail!(
@@ -1624,7 +1649,9 @@ async fn ensure_daemon(socket_path: &Path) -> Result<()> {
     let stderr_target = open_daemon_stderr_file(socket_path)
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
-    let exe = std::env::current_exe().context("failed to locate current agstew executable")?;
+    let exe = agstew_core::shims::stable_agstew_exe(
+        &std::env::current_exe().context("failed to locate current agstew executable")?,
+    );
     std::process::Command::new(exe)
         .arg("--socket")
         .arg(socket_path)

@@ -28,16 +28,24 @@
 
 ## 安装
 
-需要：macOS 或 Linux、Rust 工具链，以及你想用的 Agent CLI 在 `PATH` 中。
+提供 macOS（Apple Silicon / Intel）与 Linux（x86_64 / ARM64）的预编译二进制：
 
 ```bash
-git clone <本仓库> && cd agstew
-cargo build --release
-./target/release/agstew install   # 安装 ~/.local/bin/agstew、窗格 Shim 与 agy 钩子
-agstew agents                     # 查看检测到了哪些 Agent
+# 安装脚本
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
+
+# 或者 Homebrew
+brew install kralite/tap/agstew
 ```
 
-请确保 `~/.local/bin` 在 `PATH` 中。
+然后初始化窗格 Shim 与 `agy` 钩子，并查看检测到了哪些 Agent：
+
+```bash
+agstew install
+agstew agents
+```
+
+安装脚本会把 `agstew` 放到 `~/.local/bin`，请确保它在 `PATH` 中。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
 
 ## 快速开始
 
@@ -69,8 +77,8 @@ claude            # 在 Main 窗格里运行你的 Agent，它会自动拿到协
 ### 升级 agstew
 
 ```bash
-git pull && cargo build --release && ./target/release/agstew install
-agstew reload     # 热重载：Daemon 原地换成新二进制，所有会话保持运行
+brew upgrade agstew        # 或重新运行安装脚本
+agstew reload              # 热重载：Daemon 原地换成新二进制，所有会话保持运行
 ```
 
 `agstew start` / `stop` / `restart` 是常规的生命周期三件套；`stop` 与 `restart`（= stop + start）会关闭全部会话。早于热重载功能的旧 Daemon 需要先执行一次 `agstew restart`。

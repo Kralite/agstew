@@ -28,16 +28,24 @@ It is a persistent multiplexer like `tmux` (sessions live in a background daemon
 
 ## Install
 
-Requirements: macOS or Linux, a Rust toolchain, and the agent CLIs you want to use on your `PATH`.
+Prebuilt binaries for macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64):
 
 ```bash
-git clone <this repo> && cd agstew
-cargo build --release
-./target/release/agstew install   # installs ~/.local/bin/agstew, pane shims and the agy hook
-agstew agents                     # shows which agents were detected
+# Shell installer
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
+
+# or Homebrew
+brew install kralite/tap/agstew
 ```
 
-Make sure `~/.local/bin` is on your `PATH`.
+Then set up the pane shims and the `agy` hook, and check which agents were found:
+
+```bash
+agstew install
+agstew agents
+```
+
+The shell installer puts `agstew` in `~/.local/bin`; make sure it is on your `PATH`. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
 
 ## Quick start
 
@@ -69,8 +77,8 @@ The full reference is in [docs/tui-and-layout.md](./docs/tui-and-layout.md).
 ### Updating agstew
 
 ```bash
-git pull && cargo build --release && ./target/release/agstew install
-agstew reload     # hot reload: the daemon re-execs as the new binary, all sessions stay alive
+brew upgrade agstew        # or re-run the shell installer
+agstew reload              # hot reload: the daemon re-execs as the new binary, all sessions stay alive
 ```
 
 `agstew start` / `stop` / `restart` are the usual lifecycle trio; `stop` and `restart` (= stop + start) close every session. A daemon older than the hot-reload feature needs one `agstew restart`.

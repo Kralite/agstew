@@ -198,7 +198,9 @@ impl StewardEngine {
             .parent()
             .unwrap_or_else(|| Path::new("/tmp"));
         let registry = AgentRegistry::with_runtime_dir(runtime_dir);
-        let current_exe = std::env::current_exe().ok();
+        let current_exe = std::env::current_exe()
+            .ok()
+            .map(|p| crate::shims::stable_agstew_exe(&p));
         let shims_dir = current_exe
             .as_deref()
             .and_then(|exe| ensure_shim_dir(runtime_dir, exe, &registry).ok());
