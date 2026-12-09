@@ -185,9 +185,9 @@ pub struct WorkGroupInfo {
     #[serde(default = "default_layout_weight")]
     pub preview_weight: u16,
     pub created_at_ms: u64,
-    /// Bumped by the daemon on updates worth the user's attention: a report / exit / idle event
+    /// Bumped by the daemon on updates worth the user's attention: a report or exit event
     /// reaching the group's Main mailbox, or a task leaving `running` (to idle, done, blocked or
-    /// exited). Terminal output alone never bumps it.
+    /// exited). Terminal output alone (or a redraw after a resize) never bumps it.
     #[serde(default)]
     pub activity_seq: u64,
     /// The `activity_seq` a TUI last showed the user (`MarkGroupSeen`); shared by every attached
