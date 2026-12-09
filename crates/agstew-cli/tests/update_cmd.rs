@@ -338,7 +338,8 @@ fn rate_limit_on_both_paths_explains_the_reset_and_how_to_get_around_it() {
         "{err}"
     );
     assert!(
-        err.contains("set GH_TOKEN or GITHUB_TOKEN") && err.contains("HTTPS_PROXY"),
+        // GH_TOKEN is set, but this API is not api.github.com, so it was withheld (and said so).
+        err.contains("only sent to https://api.github.com/") && err.contains("HTTPS_PROXY"),
         "{err}"
     );
     assert!(
