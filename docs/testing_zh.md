@@ -115,3 +115,14 @@ let panes = &t.hit_map().panes; // 与鼠标处理使用的是同一份点击热
 3. 以用户或 Agent 的方式驱动产品：CLI 调用（`e.ok`、`e.ok_as`）、向 Agent 发送按键（`e.send`）或无头 TUI。
 4. 等待可观察状态（`wait_log`、`wait_task`、`wait_until`、`Bg::wait_line`），切勿用固定 sleep 保证正确性。
 5. 优先对结构化状态断言（`status --json`、`inbox --peek --json`），Agent 侧行为使用 `[fake:<id>]` 标记断言。
+
+---
+
+## 7. 持续集成（`.github/workflows/ci.yml`）
+
+CI 运行 `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`（单元测试与本 e2e 套件）：
+
+- **Pull Request**：只跑 Ubuntu，反馈更快；同一 PR 的新推送会取消该 PR 尚未完成的旧 run。
+- **推送到 `main`**：Ubuntu **和** macOS 都跑，这些 run 之间互不取消。平台相关的问题（PTY、`/bin/sh`、`git`）因此会在 `main` 上暴露：打 tag 发版前，先确认 `main` 最新 commit 在两个平台上都是绿的。
+
+发布包由 `.github/workflows/release.yml`（cargo-dist）在推送 `v*` tag 时单独构建。

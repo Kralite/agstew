@@ -115,3 +115,14 @@ Text extraction measures glyphs exactly like ratatui, so wide characters (emoji,
 3. Drive the product the way a user or agent would: CLI calls (`e.ok`, `e.ok_as`), keystrokes into agents (`e.send`), or the headless TUI.
 4. Wait on observable state (`wait_log`, `wait_task`, `wait_until`, `Bg::wait_line`); never use fixed sleeps for correctness.
 5. Prefer asserting on structured state (`status --json`, `inbox --peek --json`) and use `[fake:<id>]` markers for agent-side behaviour.
+
+---
+
+## 7. Continuous integration (`.github/workflows/ci.yml`)
+
+CI runs `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (unit tests and this e2e suite):
+
+- **Pull requests**: Ubuntu only, for fast feedback. A new push to a PR cancels that PR's unfinished run.
+- **Pushes to `main`**: Ubuntu **and** macOS; these runs never cancel each other. Platform-specific breakage (PTYs, `/bin/sh`, `git`) therefore shows up on `main`: check that the latest `main` commit is green on both before tagging a release.
+
+Releases are built separately by `.github/workflows/release.yml` (cargo-dist) when a `v*` tag is pushed.
