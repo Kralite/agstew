@@ -66,6 +66,10 @@ pub fn live_reload_keeps_sessions_mailboxes_layout_and_watchers() {
     // Unread mail for a task nobody is watching (a watcher would flush and mark it read).
     e.ok_as(Some(st), &["report", "--to", &claude.id, "unread before reload"]);
     e.ok(&["layout", "move-session", "-g", &g, &ticker.id, "--col", "0"]);
+    // The user has seen the group up to here (what a TUI viewing it sends).
+    e.wait_until("an unseen update", || e.group(&g).has_unseen_updates());
+    let seen = e.group(&g).activity_seq;
+    e.mark_group_seen(&g, seen);
     let before_status = e.ok(&["daemon", "status"]);
     let before_layout = e.group(&g).session_columns;
     let watch = e.spawn_bg(Some(st), &["watch", "--persistent"]);
@@ -75,6 +79,9 @@ pub fn live_reload_keeps_sessions_mailboxes_layout_and_watchers() {
 
     assert_eq!(e.ok(&["daemon", "status"]), before_status, "same groups / tasks");
     assert_eq!(e.group(&g).session_columns, before_layout, "layout survives");
+    let after = e.group(&g);
+    assert_eq!(after.seen_seq, seen, "seen state survives");
+    assert!(after.activity_seq >= seen, "activity counter survives");
     assert!(e.peek(&claude.id).iter().any(|m| m.body == "unread before reload"), "mailbox survives");
     // Same process, still producing output into the same PTY.
     let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap();

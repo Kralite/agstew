@@ -190,6 +190,22 @@ pub struct WorkGroupInfo {
     #[serde(default = "default_layout_weight")]
     pub preview_weight: u16,
     pub created_at_ms: u64,
+    /// Bumped by the daemon on updates worth the user's attention: a report / exit / idle event
+    /// reaching the group's Main mailbox, or a task leaving `running` (to idle, done, blocked or
+    /// exited). Terminal output alone never bumps it.
+    #[serde(default)]
+    pub activity_seq: u64,
+    /// The `activity_seq` a TUI last showed the user (`MarkGroupSeen`); shared by every attached
+    /// TUI and kept across `agstew reload`.
+    #[serde(default)]
+    pub seen_seq: u64,
+}
+
+impl WorkGroupInfo {
+    /// The group has updates the user has not looked at yet (the tab's red dot).
+    pub fn has_unseen_updates(&self) -> bool {
+        self.activity_seq > self.seen_seq
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +435,12 @@ pub enum RpcRequest {
     CloseGroup {
         group_id: GroupId,
     },
+    /// The user is looking at this group: record `seq` (its `activity_seq` as the TUI saw it) as
+    /// seen, clearing the tab's unseen-updates dot.
+    MarkGroupSeen {
+        group_id: GroupId,
+        seq: u64,
+    },
     SpawnTask(SpawnTaskParams),
     UpdateTask(UpdateTaskParams),
     ReportTask(ReportTaskParams),
@@ -606,6 +628,7 @@ impl RpcRequest {
             | Self::CreateGroup(_)
             | Self::RenameGroup { .. }
             | Self::CloseGroup { .. }
+            | Self::MarkGroupSeen { .. }
             | Self::GetSettings
             | Self::UpdateSettings { .. }
             | Self::SetSessionWeights { .. }

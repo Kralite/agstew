@@ -5,8 +5,8 @@
 <text x="566" y="19" fill="#9aa0b4" font-size="13" text-anchor="middle">agstew — right-click menu</text>
 <g transform="translate(12 34)">
 <rect x="0.0" y="0.0" width="126.3" height="18.6" fill="#af87ff"/>
-<rect x="134.4" y="0.0" width="151.5" height="18.6" fill="#5f00af"/>
-<rect x="294.0" y="0.0" width="134.7" height="18.6" fill="#767676"/>
+<rect x="134.4" y="0.0" width="126.3" height="18.6" fill="#5f00af"/>
+<rect x="268.8" y="0.0" width="126.3" height="18.6" fill="#767676"/>
 <rect x="1083.6" y="0.0" width="25.5" height="18.6" fill="#5f5faf"/>
 <rect x="1008.0" y="234.0" width="84.3" height="18.6" fill="#5f5faf"/>
 <rect x="369.6" y="324.0" width="151.5" height="18.6" fill="#262626"/>
@@ -46,23 +46,20 @@
 <text x="218.4" y="13.5" fill="#ffffff" font-weight="bold">i</text>
 <text x="235.2" y="13.5" fill="#ffffff" font-weight="bold">!</text>
 <text x="243.6" y="13.5" fill="#ffffff" font-weight="bold">1</text>
-<text x="260.4" y="13.5" fill="#ffffff" font-weight="bold">✉</text>
-<text x="268.8" y="13.5" fill="#ffffff" font-weight="bold">1</text>
-<text x="302.4" y="13.5" fill="#c8ccd4">2</text>
-<text x="310.8" y="13.5" fill="#c8ccd4">:</text>
-<text x="319.2" y="13.5" fill="#c8ccd4">w</text>
-<text x="327.6" y="13.5" fill="#c8ccd4">e</text>
-<text x="336.0" y="13.5" fill="#c8ccd4">b</text>
-<text x="344.4" y="13.5" fill="#c8ccd4">-</text>
-<text x="352.8" y="13.5" fill="#c8ccd4">u</text>
-<text x="361.2" y="13.5" fill="#c8ccd4">i</text>
-<text x="378.0" y="13.5" fill="#c8ccd4">!</text>
-<text x="386.4" y="13.5" fill="#c8ccd4">1</text>
-<text x="403.2" y="13.5" fill="#c8ccd4">✉</text>
-<text x="411.6" y="13.5" fill="#c8ccd4">1</text>
-<text x="445.2" y="13.5" fill="#af87ff">[</text>
-<text x="453.6" y="13.5" fill="#af87ff">+</text>
-<text x="462.0" y="13.5" fill="#af87ff">]</text>
+<text x="277.2" y="13.5" fill="#c8ccd4">2</text>
+<text x="285.6" y="13.5" fill="#c8ccd4">:</text>
+<text x="294.0" y="13.5" fill="#c8ccd4">w</text>
+<text x="302.4" y="13.5" fill="#c8ccd4">e</text>
+<text x="310.8" y="13.5" fill="#c8ccd4">b</text>
+<text x="319.2" y="13.5" fill="#c8ccd4">-</text>
+<text x="327.6" y="13.5" fill="#c8ccd4">u</text>
+<text x="336.0" y="13.5" fill="#c8ccd4">i</text>
+<text x="352.8" y="13.5" fill="#ff7b86" font-weight="bold">●</text>
+<text x="369.6" y="13.5" fill="#c8ccd4">!</text>
+<text x="378.0" y="13.5" fill="#c8ccd4">1</text>
+<text x="411.6" y="13.5" fill="#af87ff">[</text>
+<text x="420.0" y="13.5" fill="#af87ff">+</text>
+<text x="428.4" y="13.5" fill="#af87ff">]</text>
 <text x="1092.0" y="13.5" fill="#ffffff" font-weight="bold">⎋</text>
 <path d="M8.4 27.0H4.2V36.0" stroke="#767676" stroke-width="1.2" fill="none"/>
 <text x="16.8" y="31.5" fill="#af87ff" font-weight="bold">T</text>
@@ -506,25 +503,26 @@
 <text x="42.0" y="103.5" fill="#af87ff" font-weight="bold">D</text>
 <text x="50.4" y="103.5" fill="#af87ff" font-weight="bold">L</text>
 <text x="58.8" y="103.5" fill="#af87ff" font-weight="bold">E</text>
-<text x="75.6" y="103.5" fill="#e5c07b">✉</text>
-<text x="84.0" y="103.5" fill="#e5c07b">1</text>
-<text x="100.8" y="103.5" fill="#c8ccd4">·</text>
-<text x="117.6" y="103.5" fill="#c8ccd4">C</text>
-<text x="126.0" y="103.5" fill="#c8ccd4">o</text>
-<text x="134.4" y="103.5" fill="#c8ccd4">o</text>
-<text x="142.8" y="103.5" fill="#c8ccd4">r</text>
-<text x="151.2" y="103.5" fill="#c8ccd4">d</text>
-<text x="159.6" y="103.5" fill="#c8ccd4">i</text>
-<text x="168.0" y="103.5" fill="#c8ccd4">n</text>
-<text x="176.4" y="103.5" fill="#c8ccd4">a</text>
-<text x="184.8" y="103.5" fill="#c8ccd4">t</text>
-<text x="193.2" y="103.5" fill="#c8ccd4">i</text>
-<text x="201.6" y="103.5" fill="#c8ccd4">n</text>
-<text x="210.0" y="103.5" fill="#c8ccd4">g</text>
-<text x="226.8" y="103.5" fill="#c8ccd4">3</text>
-<text x="243.6" y="103.5" fill="#c8ccd4">s</text>
-<text x="252.0" y="103.5" fill="#c8ccd4">u</text>
-<text x="260.4" y="103.5" fill="#c8ccd4">b</text>
+<text x="75.6" y="103.5" fill="#c8ccd4">·</text>
+<text x="92.4" y="103.5" fill="#c8ccd4">C</text>
+<text x="100.8" y="103.5" fill="#c8ccd4">o</text>
+<text x="109.2" y="103.5" fill="#c8ccd4">o</text>
+<text x="117.6" y="103.5" fill="#c8ccd4">r</text>
+<text x="126.0" y="103.5" fill="#c8ccd4">d</text>
+<text x="134.4" y="103.5" fill="#c8ccd4">i</text>
+<text x="142.8" y="103.5" fill="#c8ccd4">n</text>
+<text x="151.2" y="103.5" fill="#c8ccd4">a</text>
+<text x="159.6" y="103.5" fill="#c8ccd4">t</text>
+<text x="168.0" y="103.5" fill="#c8ccd4">i</text>
+<text x="176.4" y="103.5" fill="#c8ccd4">n</text>
+<text x="184.8" y="103.5" fill="#c8ccd4">g</text>
+<text x="201.6" y="103.5" fill="#c8ccd4">3</text>
+<text x="218.4" y="103.5" fill="#c8ccd4">s</text>
+<text x="226.8" y="103.5" fill="#c8ccd4">u</text>
+<text x="235.2" y="103.5" fill="#c8ccd4">b</text>
+<text x="243.6" y="103.5" fill="#c8ccd4">t</text>
+<text x="252.0" y="103.5" fill="#c8ccd4">a</text>
+<text x="260.4" y="103.5" fill="#c8ccd4">s</text>
 <text x="268.8" y="103.5" fill="#c8ccd4">…</text>
 <path d="M281.4 90.0V108.0" stroke="#afaf5f" stroke-width="1.2" fill="none"/>
 <path d="M289.8 90.0V108.0" stroke="#d7afff" stroke-width="1.2" fill="none"/>

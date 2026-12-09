@@ -97,10 +97,14 @@ fn demo_groups() -> Vec<WorkGroupInfo> {
         preview_task_id: None,
         preview_weight: 100,
         created_at_ms: 0,
+        activity_seq: 0,
+        seen_seq: 0,
     };
     let mut web = shop.clone();
     web.id = "g2".into();
     web.name = "web-ui".into();
+    // A background group with updates the user has not looked at yet: its tab shows the red dot.
+    web.activity_seq = 1;
     vec![shop, web]
 }
 

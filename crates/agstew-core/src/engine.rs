@@ -54,6 +54,9 @@ struct WorkGroupRecord {
     created_at_ms: u64,
     /// Last per-group task number: ids are `<group>.t<n>`, starting at `t1` in every group.
     task_seq: u64,
+    /// See `WorkGroupInfo::activity_seq` / `seen_seq`.
+    activity_seq: u64,
+    seen_seq: u64,
 }
 
 struct TaskRecord {
@@ -67,6 +70,8 @@ struct TaskRecord {
     agent_pid: Option<u32>,
     /// Time spent `Running` since the last idle event / report (drives `event=status` idle).
     busy_ms: u64,
+    /// Status seen by the last status poll, to detect a task leaving `running`.
+    observed_status: Option<TaskStatus>,
 }
 
 impl TaskRecord {
@@ -137,6 +142,10 @@ struct GroupHandoff {
     preview_weight: u16,
     created_at_ms: u64,
     task_seq: u64,
+    #[serde(default)]
+    activity_seq: u64,
+    #[serde(default)]
+    seen_seq: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -584,7 +593,38 @@ impl StewardEngine {
             preview_task_id,
             preview_weight: g.preview_weight,
             created_at_ms: g.created_at_ms,
+            activity_seq: g.activity_seq,
+            seen_seq: g.seen_seq,
         }
+    }
+
+    /// Record an update worth the user's attention in `group_id` (drives the tab's red dot).
+    fn note_group_activity(inner: &mut EngineInner, group_id: &str) {
+        if let Some(g) = inner.groups.get_mut(group_id) {
+            g.activity_seq += 1;
+        }
+    }
+
+    /// A report / exit / status event landing in the group's Main (steward) mailbox is an update.
+    fn note_steward_mail(inner: &mut EngineInner, msg: &MailboxMessage) {
+        let to_steward = inner
+            .groups
+            .get(&msg.group_id)
+            .is_some_and(|g| g.steward_id == msg.to_task_id);
+        if to_steward && msg.kind != MailboxKind::Reply {
+            Self::note_group_activity(inner, &msg.group_id);
+        }
+    }
+
+    /// The user has seen `group_id` up to `seq` (clamped to the group's current `activity_seq`).
+    pub fn mark_group_seen(&self, group_id: &str, seq: u64) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = guard
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
+        g.seen_seq = g.seen_seq.max(seq.min(g.activity_seq));
+        Ok(())
     }
 
     pub fn create_group(self: &Arc<Self>, params: CreateGroupParams) -> Result<WorkGroupInfo> {
@@ -696,6 +736,8 @@ impl StewardEngine {
             preview_weight: 100,
             created_at_ms: created_at,
             task_seq: 1,
+            activity_seq: 0,
+            seen_seq: 0,
         };
         guard.tasks.insert(
             steward_id.clone(),
@@ -707,6 +749,7 @@ impl StewardEngine {
                 pty: Some(pty),
                 agent_pid: None,
                 busy_ms: 0,
+                observed_status: None,
             },
         );
         guard.group_order.push(group_id.clone());
@@ -911,6 +954,7 @@ impl StewardEngine {
                 pty: Some(pty),
                 agent_pid: None,
                 busy_ms: 0,
+                observed_status: None,
             },
         );
         append_log(
@@ -1006,6 +1050,20 @@ impl StewardEngine {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let threshold = guard.settings.idle_threshold_ms;
             let quiet_needed = threshold.max(IDLE_EVENT_QUIET_MS);
+            // A task leaving `running` (to idle / done / blocked / exited) is an update for the
+            // user; mere output is not.
+            let mut settled = Vec::new();
+            for rec in guard.tasks.values_mut() {
+                let now = Self::snapshot_task_record(rec, false, threshold).status;
+                if rec.observed_status.replace(now) == Some(TaskStatus::Running)
+                    && now != TaskStatus::Running
+                {
+                    settled.push(rec.info.group_id.clone());
+                }
+            }
+            for gid in settled {
+                Self::note_group_activity(&mut guard, &gid);
+            }
             let ids: Vec<TaskId> = guard.tasks.keys().cloned().collect();
             for tid in ids {
                 let (status, quiet, group_id, parent, title, last_line) = {
@@ -1069,6 +1127,7 @@ impl StewardEngine {
                     target.mailbox.push(msg.clone());
                     target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
                 }
+                Self::note_steward_mail(&mut guard, &msg);
                 out.push(msg);
             }
         }
@@ -1139,6 +1198,7 @@ impl StewardEngine {
                 .ok_or_else(|| anyhow!("recipient task not found: {to_task_id}"))?;
             target.mailbox.push(message.clone());
             target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
+            Self::note_steward_mail(&mut guard, &message);
             message
         };
 
@@ -1292,6 +1352,7 @@ impl StewardEngine {
                         target_rec.info.unread_count =
                             target_rec.mailbox.iter().filter(|m| !m.read).count();
                     }
+                    Self::note_steward_mail(&mut guard, &msg);
                     Some(msg)
                 } else {
                     None
@@ -1880,6 +1941,8 @@ impl StewardEngine {
                 preview_weight: g.preview_weight,
                 created_at_ms: g.created_at_ms,
                 task_seq: g.task_seq,
+                activity_seq: g.activity_seq,
+                seen_seq: g.seen_seq,
             })
             .collect();
         let tasks = guard
@@ -1954,6 +2017,7 @@ impl StewardEngine {
                     pty,
                     agent_pid: t.agent_pid,
                     busy_ms: 0,
+                    observed_status: None,
                 },
             );
         }
@@ -1975,6 +2039,8 @@ impl StewardEngine {
                         preview_weight: g.preview_weight,
                         created_at_ms: g.created_at_ms,
                         task_seq: g.task_seq,
+                        activity_seq: g.activity_seq,
+                        seen_seq: g.seen_seq,
                     },
                 )
             })
