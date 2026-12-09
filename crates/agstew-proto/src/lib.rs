@@ -578,6 +578,8 @@ impl RpcRequest {
             | RpcRequest::SetSessionWeights { .. }
             | RpcRequest::KillTask { .. }
             | RpcRequest::LiveRestart { .. }
+            // Marking a group seen clears its red dot for every attached TUI.
+            | RpcRequest::MarkGroupSeen { .. }
             | RpcRequest::Shutdown => false,
         }
     }
@@ -773,6 +775,10 @@ mod tests {
             RpcRequest::SetPreview {
                 group_id: "g1".into(),
                 task_id: None,
+            },
+            RpcRequest::MarkGroupSeen {
+                group_id: "g1".into(),
+                seq: 1,
             },
             RpcRequest::Shutdown,
         ];

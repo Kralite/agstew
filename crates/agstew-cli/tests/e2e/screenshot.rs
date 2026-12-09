@@ -14,6 +14,7 @@ pub fn tests() -> Vec<Test> {
         read_only_capture_changes_nothing_the_user_sees,
         never_starts_a_daemon_or_creates_a_group,
         input_actions_drive_the_real_tui,
+        captures_never_mark_a_group_seen,
     ]
 }
 
@@ -44,6 +45,8 @@ fn fingerprint(e: &E2e) -> String {
                 g.session_columns,
                 g.preview_task_id,
                 g.preview_weight,
+                g.activity_seq,
+                g.seen_seq,
                 tasks
             ])
         })
@@ -237,4 +240,38 @@ pub fn input_actions_drive_the_real_tui() {
     assert!(r.stderr.contains("not on screen"), "{}", r.stderr);
 
     assert_eq!(pty_sizes(&e), sizes);
+}
+
+/// Showing a group with unseen updates (the red dot) must not mark it seen: the capture is not
+/// the user looking at it. Neither a read-only capture (which would otherwise fail with an
+/// internal error for the refused `MarkGroupSeen`) nor a driven one.
+pub fn captures_never_mark_a_group_seen() {
+    let e = E2e::new("shot-seen");
+    e.group_new("front", None, &["/bin/sh"]);
+    let (g, s) = e.group_new("back", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "bw", "--", "/bin/sh"]);
+    e.ok_as(
+        Some(as_task(&g, &w.id, Some(&s))),
+        &["report", "-s", "done", "finished"],
+    );
+    e.wait_until("group has unseen updates", || {
+        e.group(&g).has_unseen_updates()
+    });
+    let before = fingerprint(&e);
+
+    // Front group shown: the background tab carries the dot.
+    let out = e.ok(&["screenshot", "--size", "120x30"]);
+    assert!(out.contains("2:back ●"), "{out}");
+    // The group itself shown, read-only and driven (a key that only opens a dialog).
+    e.ok(&["screenshot", "-g", "back"]);
+    e.ok(&["screenshot", "-g", "back", "key:?", "wait:Switch WorkGroup"]);
+
+    let gi = e.group(&g);
+    assert!(
+        gi.has_unseen_updates(),
+        "seen={} activity={}",
+        gi.seen_seq,
+        gi.activity_seq
+    );
+    assert_eq!(fingerprint(&e), before);
 }

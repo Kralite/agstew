@@ -342,6 +342,11 @@ impl TuiApp {
     /// The user is looking at the active group: tell the daemon its updates are seen (clears the
     /// tab's red dot in every attached TUI). Seen state lives in the daemon, not here.
     async fn mark_active_group_seen(&mut self) {
+        // An observer (`agstew screenshot`) is not the user looking at the group: the red dot
+        // must stay for the user's TUIs.
+        if self.passive {
+            return;
+        }
         let Some(g) = self.groups.get_mut(self.active_group_idx) else {
             return;
         };
