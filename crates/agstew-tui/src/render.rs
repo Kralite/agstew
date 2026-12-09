@@ -742,6 +742,9 @@ pub fn draw_workspace(frame: &mut Frame, view: &RenderView<'_>) -> HitMap {
     hit
 }
 
+/// Unseen-updates marker appended to a group tab's name (red, no count).
+pub const TAB_UNSEEN_DOT: &str = " ●";
+
 fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mut HitMap) {
     // Icon-only Detach button pinned to the top-right corner (text glyph, filled background).
     let detach_label = " ⎋ ";
@@ -784,23 +787,25 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
     x_cursor += 1;
 
     for (idx, g) in view.groups.iter().enumerate() {
-        let unread_total: usize = g.tasks.iter().map(|t| t.unread_count).sum();
         let blocked_total = g
             .tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Blocked)
             .count();
-
-        let mut badge = String::new();
-        if blocked_total > 0 {
-            badge.push_str(&format!(" !{blocked_total}"));
-        }
-        if unread_total > 0 {
-            badge.push_str(&format!(" ✉{unread_total}"));
-        }
-
-        let label = format!(" {}:{}{} ", idx + 1, g.name, badge);
-        let width = display_width(&label) as u16;
+        let badge = if blocked_total > 0 {
+            format!(" !{blocked_total} ")
+        } else {
+            " ".to_string()
+        };
+        let name = format!(" {}:{}", idx + 1, g.name);
+        let dot_w = display_width(TAB_UNSEEN_DOT) as u16;
+        let base_w = (display_width(&name) + display_width(&badge)) as u16;
+        // Red dot for updates the user has not seen; never on the group being viewed, and dropped
+        // rather than pushing the group's name off a full tab bar.
+        let show_dot = idx != view.active_group_idx
+            && g.has_unseen_updates()
+            && x_cursor + base_w + dot_w <= left_limit;
+        let width = base_w + if show_dot { dot_w } else { 0 };
         if x_cursor + width > left_limit {
             break;
         }
@@ -821,7 +826,15 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
                 height: 1,
             },
         ));
-        spans.push(Span::styled(label, style));
+        spans.push(Span::styled(name, style));
+        if show_dot {
+            // The glyph carries the meaning on its own where colors are unavailable.
+            spans.push(Span::styled(
+                TAB_UNSEEN_DOT,
+                style.fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(badge, style));
         x_cursor += width;
         spans.push(Span::raw(" "));
         x_cursor += 1;
@@ -1162,12 +1175,6 @@ fn render_single_card(
     }
 
     let formatted_dir = format_directory_for_card(&task.cwd, inner.width as usize);
-    let unread_mark = if task.unread_count > 0 {
-        format!(" ✉{}", task.unread_count)
-    } else {
-        String::new()
-    };
-
     let body_rect = Rect {
         x: inner.x,
         y: inner.y + 1,
@@ -1195,8 +1202,8 @@ fn render_single_card(
             ))
         };
 
-        // Row 3 inside box: Status + Unread + Execution summary
-        let prefix_w = display_width(status_tag) + display_width(&unread_mark) + 3;
+        // Row 3 inside box: Status + Execution summary
+        let prefix_w = display_width(status_tag) + 3;
         let sum_budget = (inner.width as usize).saturating_sub(prefix_w);
         let summary_text = if sum_budget > 0 && !task.summary.is_empty() {
             format!(" · {}", truncate_str(&task.summary, sum_budget))
@@ -1210,14 +1217,13 @@ fn render_single_card(
                     .fg(status_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(unread_mark, Style::default().fg(Color::Yellow)),
             Span::styled(summary_text, Style::default().fg(Color::Gray)),
         ]);
 
         frame.render_widget(Paragraph::new(vec![dir_line, status_line]), body_rect);
     } else {
         // Compact 2-line fallback when terminal height is tight: Status + Directory Path
-        let prefix_w = display_width(status_tag) + display_width(&unread_mark) + 1;
+        let prefix_w = display_width(status_tag) + 1;
         let dir_budget = (inner.width as usize).saturating_sub(prefix_w);
         let compact_line = Line::from(vec![
             Span::styled(
@@ -1226,7 +1232,6 @@ fn render_single_card(
                     .fg(status_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(unread_mark, Style::default().fg(Color::Yellow)),
             Span::raw(" "),
             Span::styled(
                 format_directory_for_card(&task.cwd, dir_budget),
@@ -3144,6 +3149,8 @@ mod tests {
             preview_task_id: None,
             preview_weight: 100,
             created_at_ms: 0,
+            activity_seq: 0,
+            seen_seq: 0,
         }
     }
 
@@ -3592,4 +3599,99 @@ mod tests {
         assert!(distribute(&[], 50, 12).is_empty());
     }
 
+    fn draw_rows(
+        groups: &[WorkGroupInfo],
+        active: usize,
+        width: u16,
+    ) -> (Vec<String>, ratatui::buffer::Buffer) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        terminal
+            .draw(|f| {
+                let view = RenderView {
+                    groups,
+                    active_group_idx: active,
+                    selected_task_id: None,
+                    focused_pane_task_id: None,
+                    mode: InputMode::Normal,
+                    card_scroll_col: 0,
+                    session_page: 0,
+                    screens: &screens,
+                    selection: None,
+                    prefs: &prefs,
+                    drag_source: None,
+                    drop_preview: None,
+                    modal: None,
+                    context_menu: None,
+                    status_notice: None,
+                };
+                draw_workspace(f, &view);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let rows = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect();
+        (rows, buf)
+    }
+
+    #[test]
+    fn group_tabs_show_an_unseen_dot_instead_of_mailbox_counts() {
+        let mut alpha = sample_group();
+        alpha.name = "alpha".into();
+        alpha.tasks[1].status = TaskStatus::Blocked;
+        let mut beta = sample_group();
+        beta.id = "g2".into();
+        beta.name = "beta".into();
+        beta.activity_seq = 3;
+        beta.seen_seq = 2;
+        let groups = vec![alpha.clone(), beta.clone()];
+        assert!(groups
+            .iter()
+            .any(|g| g.tasks.iter().any(|t| t.unread_count > 0)));
+
+        // Unseen updates in a background group: a red dot after its name, no count; blocked `!N`
+        // stays; no agent-mailbox `✉N` anywhere (tabs or cards).
+        let (rows, buf) = draw_rows(&groups, 0, 120);
+        assert!(
+            rows[0].contains(" 1:alpha !1 ") && rows[0].contains(" 2:beta ● "),
+            "{}",
+            rows[0]
+        );
+        assert!(rows.iter().all(|r| !r.contains('✉')), "{rows:#?}");
+        let byte = rows[0].find(" 2:beta ●").unwrap();
+        let col = rows[0][..byte].chars().count() as u16 + " 2:beta ".len() as u16;
+        assert_eq!(buf[(col, 0)].symbol(), "●");
+        assert_eq!(buf[(col, 0)].fg, Color::LightRed);
+
+        // The group being viewed never shows the dot, nor does a fully seen group.
+        let (rows, _) = draw_rows(&groups, 1, 120);
+        assert!(
+            rows[0].contains(" 2:beta ") && !rows[0].contains("●"),
+            "{}",
+            rows[0]
+        );
+        let mut seen = beta.clone();
+        seen.seen_seq = seen.activity_seq;
+        let (rows, _) = draw_rows(&[alpha.clone(), seen], 0, 120);
+        assert!(!rows[0].contains("●"), "{}", rows[0]);
+
+        // Narrow bar: the dot is dropped before it can push the group name off.
+        // `" agstew "` + gap + `" 1:alpha !1 "` + gap + `" 2:beta "` ends at column 30; the tabs
+        // must stay left of the Detach button (width - 4).
+        let fits_without_dot = 34;
+        let (rows, _) = draw_rows(&groups, 0, fits_without_dot);
+        assert!(
+            rows[0].contains(" 2:beta ") && !rows[0].contains("●"),
+            "{}",
+            rows[0]
+        );
+        let (rows, _) = draw_rows(&groups, 0, fits_without_dot + 2);
+        assert!(rows[0].contains(" 2:beta ● "), "{}", rows[0]);
+    }
 }

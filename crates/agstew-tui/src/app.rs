@@ -317,6 +317,23 @@ impl TuiApp {
         self.groups.get(self.active_group_idx)
     }
 
+    /// The user is looking at the active group: tell the daemon its updates are seen (clears the
+    /// tab's red dot in every attached TUI). Seen state lives in the daemon, not here.
+    async fn mark_active_group_seen(&mut self) {
+        let Some(g) = self.groups.get_mut(self.active_group_idx) else {
+            return;
+        };
+        if !g.has_unseen_updates() {
+            return;
+        }
+        let req = RpcRequest::MarkGroupSeen {
+            group_id: g.id.clone(),
+            seq: g.activity_seq,
+        };
+        g.seen_seq = g.activity_seq;
+        let _ = self.rpc(&req).await;
+    }
+
     async fn refresh_state_and_screens(&mut self) -> Result<()> {
         if let Some(RpcResponse::State { groups }) =
             self.rpc(&RpcRequest::GetState { group_id: None }).await
@@ -333,6 +350,7 @@ impl TuiApp {
         if self.active_group_idx >= self.groups.len() {
             self.active_group_idx = self.groups.len() - 1;
         }
+        self.mark_active_group_seen().await;
 
         for pane_box in self.last_hit.panes.clone() {
             let r = pane_box.inner_rect.height;

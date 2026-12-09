@@ -19,6 +19,7 @@ pub fn tests() -> Vec<Test> {
         exit_codes_produce_exit_events_and_kill_is_silent,
         logs_are_ansi_stripped_plain_text,
         activity_detection_and_explicit_card_updates,
+        group_unseen_updates_count_main_mail_not_replies,
     ]
 }
 
@@ -346,4 +347,67 @@ pub fn activity_detection_and_explicit_card_updates() {
     std::thread::sleep(Duration::from_millis(2300));
     assert_eq!(e.task(&w.id).status, TaskStatus::Done, "done stays sticky while quiet");
     assert!(e.fails(&["update", "--task", &w.id, "--status", "nope"]).contains("invalid status"));
+}
+
+/// The group's unseen-updates counter (the TUI tab's red dot): reports and exit events reaching
+/// Main count; replies and mail to other tasks do not; `MarkGroupSeen` never runs ahead of it.
+pub fn group_unseen_updates_count_main_mail_not_replies() {
+    let e = E2e::new("unseen");
+    let (g, s) = shell_group(&e);
+    let script = e.script(
+        "quiet-blocked.sh",
+        "agstew report --status blocked \"Which region?\"\nexec sleep 60",
+    );
+    let w = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &["-t", "quiet", "--", "/bin/sh", &script],
+    );
+    e.wait_until("blocked report reached Main", || !e.peek(&s).is_empty());
+    assert!(e.group(&g).has_unseen_updates());
+    // Let start-up settle (no task left `running`), then mark everything seen (clamped).
+    let settled = || {
+        let mut last = e.group(&g).activity_seq;
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_millis(2500) {
+            std::thread::sleep(Duration::from_millis(250));
+            let now = e.group(&g).activity_seq;
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
+        last
+    };
+    let base = settled();
+    e.mark_group_seen(&g, u64::MAX);
+    let gi = e.group(&g);
+    assert_eq!((gi.activity_seq, gi.seen_seq), (base, base));
+    assert!(!gi.has_unseen_updates());
+
+    // A reply into the worker's mailbox and mail to a non-Main task are not updates for the user.
+    e.ok_as(Some(as_task(&g, &s, None)), &["reply", &w.id, "eu-west-1"]);
+    e.ok_as(
+        Some(as_task(&g, &s, None)),
+        &["report", "--to", &w.id, "fyi"],
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        e.group(&g).activity_seq,
+        base,
+        "replies / mail to workers do not count"
+    );
+
+    // A report reaching Main does, immediately.
+    e.ok_as(Some(as_task(&g, &w.id, Some(&s))), &["report", "progress"]);
+    let after_report = e.group(&g).activity_seq;
+    assert!(after_report > base && e.group(&g).has_unseen_updates());
+
+    // So does an exit event.
+    let x = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &["-t", "exiter", "--", "/bin/sh", "-c", "sleep 0.3; exit 3"],
+    );
+    e.wait_task(&x.id, "exit", |t| t.exit_code == Some(3));
+    e.wait_until("exit event counted", || {
+        e.group(&g).activity_seq > after_report
+    });
 }
