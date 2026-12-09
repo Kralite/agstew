@@ -139,6 +139,8 @@ impl Builder {
             ("USER".into(), "agstew-e2e".into()),
             ("TMPDIR".into(), std::env::temp_dir().display().to_string()),
             ("AGSTEW_E2E_RECORD_DIR".into(), record_dir.display().to_string()),
+            // Keep ~/.gemini hooks under each test's control (no first-launch auto setup).
+            ("AGSTEW_NO_AUTO_SETUP".into(), "1".into()),
         ];
         if self.submit_profile {
             for (agent, rel, content, _, hex) in SUBMIT_PROFILE {

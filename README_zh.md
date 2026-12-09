@@ -34,14 +34,7 @@
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 ```
 
-然后初始化窗格 Shim 与 `agy` 钩子，并查看检测到了哪些 Agent：
-
-```bash
-agstew install
-agstew agents
-```
-
-安装脚本会把 `agstew` 放到 `~/.local/bin`，请确保它在 `PATH` 中。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
+这样就装好了：安装脚本会把 `agstew` 放到 `~/.local/bin` 并加入 `PATH`，其余配置（窗格 Shim，以及使用 agy 时的钩子）在首次启动时自动完成。打开一个新终端，运行 `agstew agents` 即可查看检测到了哪些 Agent。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
 
 ## 快速开始
 

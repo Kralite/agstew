@@ -9,11 +9,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Kralite/agstew"
-homepage = "https://github.com/Kralite/agstew"
 description = "Run any CLI coding agent side by side in one persistent terminal workspace, with a Main agent that delegates to sub-agents"
 
 [workspace.dependencies]

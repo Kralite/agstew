@@ -45,14 +45,14 @@
 
 ## 2. 单二进制动态上下文注入（无需外置 Skill）
 
-所有协同指令模板均直接编译在 `agstew` 二进制内部，随二进制升级自动同步，不生成任何外置静态 `SKILL.md` 文件（从而不污染全局 `/skills` 列表，也不存在文档与二进制版本脱节问题）。运行 `agstew install` 会完成以下配置：
+所有协同指令模板均直接编译在 `agstew` 二进制内部，随二进制升级自动同步，不生成任何外置静态 `SKILL.md` 文件（从而不污染全局 `/skills` 列表，也不存在文档与二进制版本脱节问题）。无需执行任何配置命令：安装脚本会把 `agstew` 放进 `PATH`，其余配置自动完成（可选的 `agstew install` 可显式重做一遍）：
 
-1. **安装至全局 `PATH`**：将 `agstew` 原子安装至 `~/.local/bin/agstew`。
+1. **位于全局 `PATH`**：安装脚本会把 `agstew` 放到 `~/.local/bin`（`agstew install --bin-dir` 可复制到其他目录）。
 2. **窗格级 `PATH` 透明垫片（In-Pane PATH Shim）**：
    - Daemon 仅在受控子终端内部将 `~/.agstew/shims` 置顶（并配合 `~/.agstew/zdotdir` 确保交互式 `zsh` 执行完用户 `~/.zshrc` 后依然保持 `shims` 优先，宿主机外部普通终端完全不受影响）。
    - 用户在窗格内输入 Agent 命令时，`agstew shim <bin>` 自动按对应 `AgentAdapter` 的规则附加会话级系统提示词参数（或运行时配置环境变量）并 `exec` 替换为真身进程；遇到 `--help`、`--version` 或 `mcp` / `auth` 等管理子命令则原样透传。
 3. **条件触发的 `SessionStart` 启动钩子（针对无命令行系统提示词参数的 `agy`）**：
-   - `agy` 交互态不提供类似 `--append-system-prompt` 的命令行参数，因此 `agstew install` 会在 `~/.gemini/config/hooks.json` 中无损合并一条 `agstew-session-context` 钩子，调用 `agstew hook session-start`。
+   - `agy` 交互态不提供类似 `--append-system-prompt` 的命令行参数，因此首次启动时（存在 `~/.gemini` 目录且未设置 `AGSTEW_NO_AUTO_SETUP=1` 时；或显式执行 `agstew install`）agstew 会在 `~/.gemini/config/hooks.json` 中无损合并一条 `agstew-session-context` 钩子，调用 `agstew hook session-start`。
    - 在 `agstew` 外部终端运行 `agy` 时，因不存在 `$AGSTEW_TASK_ID`，钩子直接返回 `{}`（零上下文注入、零 Token 消耗）；在 `agstew` 窗格内运行 `agy` 时，钩子自动返回 `injectSteps.systemMessage`，静默注入当前身份与协同规范。
 
 ---

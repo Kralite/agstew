@@ -45,6 +45,11 @@ Task IDs:
   Short ids (t3) are accepted everywhere and expanded with the command's group,
   then $AGSTEW_GROUP_ID, then a unique match; ambiguous short ids are rejected.
 
+First-run Setup:
+  No setup command is needed after the shell installer. On first launch agstew registers the agy
+  SessionStart hook in ~/.gemini/config/hooks.json when ~/.gemini exists.
+  Set AGSTEW_NO_AUTO_SETUP=1 to disable that (then run `agstew install` yourself if you want it).
+
 Session Environment (auto-injected into every agstew PTY):
   AGSTEW_SOCKET, AGSTEW_GROUP_ID, AGSTEW_TASK_ID (e.g. g1.t2), AGSTEW_PARENT_ID, AGSTEW_ROLE";
 
@@ -396,8 +401,8 @@ enum Commands {
         cleanup_worktree: bool,
     },
 
-    /// Install `agstew` into global PATH (~/.local/bin) and register host hooks (e.g. `agy` SessionStart)
-    #[command(after_help = "When agstew itself was installed by Homebrew, the binary is left to Homebrew (no copy into ~/.local/bin, so `brew upgrade` keeps working); only pane shims and host hooks are set up.")]
+    /// Optional: copy `agstew` into ~/.local/bin (or --bin-dir) and register host hooks (agy SessionStart)
+    #[command(after_help = "Not needed after the shell installer: it already puts agstew in ~/.local/bin and on PATH, the daemon creates pane shims on demand, and the agy hook is registered automatically on first launch when ~/.gemini exists (unless AGSTEW_NO_AUTO_SETUP=1). Use this for a custom --bin-dir, a source build, or to re-register hooks explicitly.\n\nWhen agstew itself was installed by Homebrew, the binary is left to Homebrew (no copy into ~/.local/bin); only pane shims and host hooks are set up.")]
     Install {
         /// Target bin directory in global PATH (defaults to ~/.local/bin)
         #[arg(long)]
@@ -1575,6 +1580,34 @@ fn run_install(
     Ok(())
 }
 
+/// First-run host setup, so `agstew install` is never required after the shell installer:
+/// when agy is used on this machine (`~/.gemini` exists) and its SessionStart hook isn't
+/// registered for this agstew binary yet, merge it in. Pane shims are created by the daemon on
+/// demand. Silent and best-effort; nothing is written for users without agy.
+/// `AGSTEW_NO_AUTO_SETUP=1` turns it off (use `agstew install` explicitly instead).
+fn auto_host_setup() {
+    if env_non_empty("AGSTEW_NO_AUTO_SETUP").is_some_and(|v| v != "0") {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    if !home.join(".gemini").is_dir() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = agstew_core::shims::stable_agstew_exe(&exe);
+    let hooks = home.join(".gemini").join("config").join("hooks.json");
+    let expected = format!("\"{}\" hook session-start", exe.display());
+    let current = std::fs::read_to_string(&hooks).unwrap_or_default();
+    if current.contains("agstew-session-context") && current.contains(&expected) {
+        return;
+    }
+    let _ = agstew_core::agents::agy::AgyAdapter::merge_hooks_json(&hooks, &exe);
+}
+
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
@@ -1646,6 +1679,7 @@ async fn ensure_daemon(socket_path: &Path) -> Result<()> {
         }
     }
 
+    auto_host_setup();
     let stderr_target = open_daemon_stderr_file(socket_path)
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);

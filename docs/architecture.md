@@ -15,7 +15,7 @@ This document describes `agstew`'s client/server daemon architecture, crate boun
 
 ### Hot Reload (upgrade without losing sessions)
 
-`agstew reload` asks the running daemon to re-`exec` itself as the agstew binary you just ran (e.g. after `agstew install`), in the **same process**:
+`agstew reload` asks the running daemon to re-`exec` itself as the agstew binary you just ran (e.g. after re-running the installer), in the **same process**:
 
 1. The daemon serializes its whole state (groups, tasks, layout, mailboxes, settings, each pane's `vt100` screen and log ring) to `~/.agstew/handoff-<pid>.json`, and clears `FD_CLOEXEC` on every PTY master it owns.
 2. It `exec`s `agstew daemon run --resume <file>`. The pid is unchanged, so every pane process stays its child (exit codes are still reaped with `waitpid`) and every PTY master descriptor is inherited.

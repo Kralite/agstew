@@ -34,14 +34,7 @@ Prebuilt binaries for macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64):
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 ```
 
-Then set up the pane shims and the `agy` hook, and check which agents were found:
-
-```bash
-agstew install
-agstew agents
-```
-
-The installer puts `agstew` in `~/.local/bin`; make sure it is on your `PATH`. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
+That's all: the installer puts `agstew` in `~/.local/bin` and adds it to your `PATH`, and the first launch sets up everything else (pane shims, and the `agy` hook if you use agy). Open a new terminal and run `agstew agents` to see which agents were detected. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
 
 ## Quick start
 

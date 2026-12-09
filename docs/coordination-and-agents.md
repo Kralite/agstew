@@ -45,14 +45,14 @@ Every PTY managed by `agstew` automatically receives the following context varia
 
 ## 2. Single-Binary Dynamic Context Injection (No External Skills)
 
-All coordination instruction templates are compiled directly into the `agstew` binary and stay in sync automatically as the binary is upgraded. No external static `SKILL.md` files are generated (so the global `/skills` list stays clean, and docs can never drift out of sync with the binary version). Running `agstew install` sets up the following:
+All coordination instruction templates are compiled directly into the `agstew` binary and stay in sync automatically as the binary is upgraded. No external static `SKILL.md` files are generated (so the global `/skills` list stays clean, and docs can never drift out of sync with the binary version). No setup command is required: the shell installer puts `agstew` on the `PATH`, and the rest happens automatically (the optional `agstew install` re-does it explicitly):
 
-1. **Install onto the global `PATH`**: atomically installs `agstew` to `~/.local/bin/agstew`.
+1. **On the global `PATH`**: the shell installer places `agstew` in `~/.local/bin` (`agstew install` can copy it elsewhere with `--bin-dir`).
 2. **In-Pane PATH Shim**:
    - The Daemon puts `~/.agstew/shims` first on the `PATH` only inside managed terminals (together with `~/.agstew/zdotdir`, which keeps `shims` first even after an interactive `zsh` has run the user's `~/.zshrc`); ordinary terminals on the host are completely unaffected.
    - When the user types an agent command in a pane, `agstew shim <bin>` follows the matching `AgentAdapter`'s rules to append session-level system prompt arguments (or runtime config env vars) and `exec`s into the real process; `--help`, `--version`, and management subcommands such as `mcp` / `auth` are passed through unchanged.
 3. **Conditional `SessionStart` hook (for `agy`, which has no command-line system prompt flag)**:
-   - Interactive `agy` offers no command-line flag like `--append-system-prompt`, so `agstew install` non-destructively merges an `agstew-session-context` hook into `~/.gemini/config/hooks.json` that calls `agstew hook session-start`.
+   - Interactive `agy` offers no command-line flag like `--append-system-prompt`, so on first launch (when `~/.gemini` exists, unless `AGSTEW_NO_AUTO_SETUP=1`; or explicitly via `agstew install`) agstew non-destructively merges an `agstew-session-context` hook into `~/.gemini/config/hooks.json` that calls `agstew hook session-start`.
    - When `agy` runs in a terminal outside `agstew`, `$AGSTEW_TASK_ID` is absent, so the hook just returns `{}` (zero context injected, zero tokens spent); when `agy` runs inside an `agstew` pane, the hook returns `injectSteps.systemMessage`, silently injecting the current identity and coordination conventions.
 
 ---

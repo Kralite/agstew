@@ -15,7 +15,7 @@
 
 ### 热重载（升级不丢会话）
 
-`agstew reload` 让正在运行的守护进程在**同一个进程**内重新 `exec` 为你刚执行的 agstew 二进制（例如 `agstew install` 之后的新版本）：
+`agstew reload` 让正在运行的守护进程在**同一个进程**内重新 `exec` 为你刚执行的 agstew 二进制（例如重新运行安装脚本之后的新版本）：
 
 1. 守护进程把全部状态（工作组、任务、布局、信箱、设置、每个窗格的 `vt100` 屏幕与日志环形缓冲）序列化到 `~/.agstew/handoff-<pid>.json`，并清除自己持有的所有 PTY 主端描述符上的 `FD_CLOEXEC`。
 2. 执行 `agstew daemon run --resume <文件>`。进程号不变，因此所有窗格进程仍是它的子进程（退出码仍可通过 `waitpid` 回收），所有 PTY 主端描述符都被继承下来。
