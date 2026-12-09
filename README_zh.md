@@ -116,6 +116,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md) —— 信箱协议、任务 ID、上下文注入、Agent 适配与扩展
 - [docs/tui-and-layout_zh.md](./docs/tui-and-layout_zh.md) —— TUI 布局、分页、分屏、菜单、主题与完整键鼠速查
 - [docs/testing_zh.md](./docs/testing_zh.md) —— 端到端测试体系：隔离环境、模拟 Agent、唤醒矩阵、无头 TUI
+- [CHANGELOG_zh.md](./CHANGELOG_zh.md) —— 各版本的更新内容
 - [AGENTS.md](./AGENTS.md)（仅英文）—— 面向在本仓库工作的 AI 编程 Agent 的工程规范
 
 截图由真实的 TUI 渲染代码配合演示数据生成：`cargo run -p agstew-tui --example screenshots -- docs/images`。
