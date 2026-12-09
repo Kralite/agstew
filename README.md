@@ -116,6 +116,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 - [docs/coordination-and-agents.md](./docs/coordination-and-agents.md) — mailbox protocol, task ids, context injection, agent adapters and extensions
 - [docs/tui-and-layout.md](./docs/tui-and-layout.md) — TUI layout, pages, splits, menus, themes and the full key/mouse reference
 - [docs/testing.md](./docs/testing.md) — end-to-end test system: hermetic environment, fake agents, wake-up matrix, headless TUI
+- [CHANGELOG.md](./CHANGELOG.md) — what changed in each release
 - [AGENTS.md](./AGENTS.md) — engineering rules for AI coding agents working on this repo
 
 The screenshots are rendered from the real TUI renderer with demo data: `cargo run -p agstew-tui --example screenshots -- docs/images`.
