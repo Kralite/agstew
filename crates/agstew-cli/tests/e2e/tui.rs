@@ -121,6 +121,12 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         // Tab bar: name, task count, blocked + unread badges; buttons.
         see(&mut t, "1:alpha !1 ✉1").await;
         assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
+        // Brand carries this build's version (the TUI binary's own).
+        assert!(
+            t.lines()[0].starts_with(&format!(" agstew v{} ", env!("CARGO_PKG_VERSION"))),
+            "{}",
+            t.text()
+        );
         // Cards: steward star, titles, worktree badge, status tags, unread badge, summary, + card.
         for needle in [
             format!("🏠 {} · Main", sid(&s)),

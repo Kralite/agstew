@@ -67,35 +67,41 @@
 <text x="33.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">t</text>
 <text x="42.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">e</text>
 <text x="50.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">w</text>
-<text x="84.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
-<text x="92.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">:</text>
-<text x="100.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">s</text>
-<text x="109.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">h</text>
-<text x="117.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">o</text>
-<text x="126.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">p</text>
-<text x="134.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">-</text>
-<text x="142.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">a</text>
-<text x="151.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">p</text>
-<text x="159.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">i</text>
-<text x="176.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">!</text>
-<text x="184.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
-<text x="201.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">✉</text>
-<text x="210.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
-<text x="243.6" y="13.5" fill="#8a8a8a" opacity="0.6">2</text>
-<text x="252.0" y="13.5" fill="#8a8a8a" opacity="0.6">:</text>
-<text x="260.4" y="13.5" fill="#8a8a8a" opacity="0.6">w</text>
-<text x="268.8" y="13.5" fill="#8a8a8a" opacity="0.6">e</text>
-<text x="277.2" y="13.5" fill="#8a8a8a" opacity="0.6">b</text>
-<text x="285.6" y="13.5" fill="#8a8a8a" opacity="0.6">-</text>
-<text x="294.0" y="13.5" fill="#8a8a8a" opacity="0.6">u</text>
-<text x="302.4" y="13.5" fill="#8a8a8a" opacity="0.6">i</text>
-<text x="319.2" y="13.5" fill="#8a8a8a" opacity="0.6">!</text>
-<text x="327.6" y="13.5" fill="#8a8a8a" opacity="0.6">1</text>
-<text x="344.4" y="13.5" fill="#8a8a8a" opacity="0.6">✉</text>
-<text x="352.8" y="13.5" fill="#8a8a8a" opacity="0.6">1</text>
-<text x="386.4" y="13.5" fill="#8a8a8a" opacity="0.6">[</text>
-<text x="394.8" y="13.5" fill="#8a8a8a" opacity="0.6">+</text>
-<text x="403.2" y="13.5" fill="#8a8a8a" opacity="0.6">]</text>
+<text x="67.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">v</text>
+<text x="75.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">0</text>
+<text x="84.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">.</text>
+<text x="92.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
+<text x="100.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">.</text>
+<text x="109.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
+<text x="142.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
+<text x="151.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">:</text>
+<text x="159.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">s</text>
+<text x="168.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">h</text>
+<text x="176.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">o</text>
+<text x="184.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">p</text>
+<text x="193.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">-</text>
+<text x="201.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">a</text>
+<text x="210.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">p</text>
+<text x="218.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">i</text>
+<text x="235.2" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">!</text>
+<text x="243.6" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
+<text x="260.4" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">✉</text>
+<text x="268.8" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
+<text x="302.4" y="13.5" fill="#8a8a8a" opacity="0.6">2</text>
+<text x="310.8" y="13.5" fill="#8a8a8a" opacity="0.6">:</text>
+<text x="319.2" y="13.5" fill="#8a8a8a" opacity="0.6">w</text>
+<text x="327.6" y="13.5" fill="#8a8a8a" opacity="0.6">e</text>
+<text x="336.0" y="13.5" fill="#8a8a8a" opacity="0.6">b</text>
+<text x="344.4" y="13.5" fill="#8a8a8a" opacity="0.6">-</text>
+<text x="352.8" y="13.5" fill="#8a8a8a" opacity="0.6">u</text>
+<text x="361.2" y="13.5" fill="#8a8a8a" opacity="0.6">i</text>
+<text x="378.0" y="13.5" fill="#8a8a8a" opacity="0.6">!</text>
+<text x="386.4" y="13.5" fill="#8a8a8a" opacity="0.6">1</text>
+<text x="403.2" y="13.5" fill="#8a8a8a" opacity="0.6">✉</text>
+<text x="411.6" y="13.5" fill="#8a8a8a" opacity="0.6">1</text>
+<text x="445.2" y="13.5" fill="#8a8a8a" opacity="0.6">[</text>
+<text x="453.6" y="13.5" fill="#8a8a8a" opacity="0.6">+</text>
+<text x="462.0" y="13.5" fill="#8a8a8a" opacity="0.6">]</text>
 <text x="1092.0" y="13.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">⎋</text>
 <path d="M8.4 27.0H4.2V36.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <text x="16.8" y="31.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">T</text>
@@ -1218,14 +1224,14 @@
 <path d="M1100.4 243.0H1104.6V252.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M4.2 252.0V270.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M16.8 261.0H12.6V270.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
-<text x="25.2" y="265.5" fill="#8a8a8a" opacity="0.6">🏠</text>
-<text x="50.4" y="265.5" fill="#8a8a8a" opacity="0.6">t</text>
-<text x="58.8" y="265.5" fill="#8a8a8a" opacity="0.6">1</text>
-<text x="75.6" y="265.5" fill="#8a8a8a" opacity="0.6">·</text>
-<text x="92.4" y="265.5" fill="#8a8a8a" opacity="0.6">M</text>
-<text x="100.8" y="265.5" fill="#8a8a8a" opacity="0.6">a</text>
-<text x="109.2" y="265.5" fill="#8a8a8a" opacity="0.6">i</text>
-<text x="117.6" y="265.5" fill="#8a8a8a" opacity="0.6">n</text>
+<text x="25.2" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">🏠</text>
+<text x="50.4" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">t</text>
+<text x="58.8" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">1</text>
+<text x="75.6" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">·</text>
+<text x="92.4" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">M</text>
+<text x="100.8" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">a</text>
+<text x="109.2" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">i</text>
+<text x="117.6" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">n</text>
 <path d="M134.4 261.0H142.8" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M142.8 261.0H151.2" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M151.2 261.0H159.6" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
@@ -1265,13 +1271,13 @@
 <path d="M974.4 261.0H982.8" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M982.8 261.0H991.2" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M991.2 261.0H999.6" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
-<text x="1008.0" y="265.5" fill="#8a8a8a" opacity="0.6">U</text>
-<text x="1016.4" y="265.5" fill="#8a8a8a" opacity="0.6">n</text>
-<text x="1024.8" y="265.5" fill="#8a8a8a" opacity="0.6">p</text>
-<text x="1033.2" y="265.5" fill="#8a8a8a" opacity="0.6">i</text>
-<text x="1041.6" y="265.5" fill="#8a8a8a" opacity="0.6">n</text>
+<text x="1008.0" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">U</text>
+<text x="1016.4" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">n</text>
+<text x="1024.8" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">p</text>
+<text x="1033.2" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">i</text>
+<text x="1041.6" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">n</text>
 <path d="M1058.4 261.0H1066.8" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
-<text x="1075.2" y="265.5" fill="#8a8a8a" opacity="0.6">✕</text>
+<text x="1075.2" y="265.5" fill="#8a8a8a" font-weight="bold" opacity="0.6">✕</text>
 <path d="M1092.0 261.0H1096.2V270.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M1104.6 252.0V270.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
 <path d="M4.2 270.0V288.0" stroke="#8a8a8a" stroke-width="1.2" fill="none" opacity="0.6"/>
