@@ -56,10 +56,21 @@ LINUXES=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu)
 ARCHIVES=("${MACS[@]}" "${LINUXES[@]}")
 work=$(mktemp -d "${TMPDIR:-/tmp}/agstew-release.XXXXXX")
 server_pid=""
+finished=0
+# Runs on every exit. A subcommand sets finished=1 only after its last step, so any other exit is
+# a failure: bash 3.2 (macOS's /bin/bash) can exit with status 0 after a fatal error (e.g. an
+# unbound variable under `set -u`) raised where `set -e` is suspended (in a `cmd || ...` list)
+# when an EXIT trap is set, which is how staging v0.1.4 stopped silently before its draft.
 cleanup() {
+  local rc=$?
   if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; fi
   git -C "$root" worktree remove --force "$work/src" 2>/dev/null || true
   rm -rf "$work"
+  if [ "$rc" = 0 ] && [ "$finished" != 1 ]; then
+    echo "release-macos: $cmd $tag stopped before finishing (see the error above)" >&2
+    rc=1
+  fi
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -90,6 +101,16 @@ ghapi() {
   for i in 1 2 3 4; do
     if out=$(gh api "$@"); then printf '%s' "$out"; [ -z "$out" ] || echo; return 0; fi
     sleep $((i * 2))
+  done
+  return 1
+}
+# Runs a command up to 4 times (for reads and other repeatable calls); its output is that of the
+# attempt that succeeded, so use it only for commands that print nothing when they fail.
+retry() {
+  local i
+  for i in 1 2 3 4; do
+    "$@" && return 0
+    [ "$i" = 4 ] || sleep $((i * 2))
   done
   return 1
 }
@@ -131,11 +152,14 @@ stage() {
   # GitHub is the reference (gh api); the commit must also be here to build it.
   git fetch -q origin "refs/tags/$ref:refs/tags/$ref" 2>/dev/null || git fetch -q origin "$ref" 2>/dev/null ||
     say "note: git fetch failed; using the local copy of $ref (checked against GitHub below)"
-  commit=$(gh api "repos/$repo/commits/$ref" --jq .sha 2>/dev/null) || die "$ref is not on GitHub: push it first"
+  commit=$(ghapi "repos/$repo/commits/$ref" --jq .sha) || die "$ref is not on GitHub (push it first) or GitHub is unreachable"
   git cat-file -e "$commit^{commit}" 2>/dev/null || die "$commit ($ref) is not in this clone: git fetch origin"
   if [ "$ref" = "$tag" ]; then
-    [ "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.type)" = tag ] || die "$tag is not an annotated tag"
-    case "$(gh api "repos/$repo/compare/main...$commit" --jq .status)" in
+    local kind on_main
+    kind=$(ghapi "repos/$repo/git/ref/tags/$tag" --jq .object.type) || die "could not read the tag $tag on GitHub"
+    [ "$kind" = tag ] || die "$tag is not an annotated tag"
+    on_main=$(ghapi "repos/$repo/compare/main...$commit" --jq .status) || die "could not compare $tag with main on GitHub"
+    case "$on_main" in
       behind | identical) ;;
       *) die "$tag ($commit) is not on main" ;;
     esac
@@ -145,9 +169,11 @@ stage() {
   [ "$cargo_version" = "$version" ] || die "$tag is version $version but $ref has Cargo version $cargo_version"
 
   # One tag, one path.
-  [ -z "$(releases_of "$tag")" ] || die "$tag already has a release or draft: $(releases_of "$tag")"
-  local running
-  running=$(gh run list --repo "$repo" --workflow release.yml --event workflow_dispatch --json status --jq '[.[] | select(.status != "completed")] | length')
+  local existing running
+  existing=$(releases_of "$tag") || die "could not list the releases (GitHub unreachable?)"
+  [ -z "$existing" ] || die "$tag already has a release or draft: $existing"
+  running=$(retry gh run list --repo "$repo" --workflow release.yml --event workflow_dispatch --json status --jq '[.[] | select(.status != "completed")] | length') ||
+    die "could not list the release runs (GitHub unreachable?)"
   [ "$running" = 0 ] || die "a release run is queued or running: wait for it (gh run list --workflow release.yml --event workflow_dispatch)"
 
   # Tools.
@@ -181,19 +207,27 @@ stage() {
   done
 
   # The draft: dist's title and body, notes from CHANGELOG.md.
-  (cd "$work/src" && dist plan --tag="$tag" --output-format=json > "$work/plan.json" 2>/dev/null)
-  (cd "$work/src" && python3 scripts/release-notes.py "$work/plan.json") > "$work/notes.md"
-  local title pre=()
+  (cd "$work/src" && dist plan --tag="$tag" --output-format=json > "$work/plan.json" 2>/dev/null) || die "dist plan failed"
+  (cd "$work/src" && python3 scripts/release-notes.py "$work/plan.json") > "$work/notes.md" || die "no release notes for $version"
+  local title is_pre pre=()
   title=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["announcement_title"])' "$work/plan.json")
-  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["announcement_is_prerelease"])' "$work/plan.json")" = True ] && pre=(--prerelease)
+  # dist's title is the changelog heading's text as written: `## 0.1.4 - 2026-12-10` titles the
+  # release "0.1.4 - 2026-12-10". Releases are titled with the bare version (AGENTS.md).
+  [ "$title" = "$version" ] ||
+    die "the release title would be '$title': the CHANGELOG.md / CHANGELOG_zh.md heading must be exactly '## $version' (dist uses its text as the title)"
+  is_pre=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["announcement_is_prerelease"])' "$work/plan.json")
+  if [ "$is_pre" = True ]; then pre=(--prerelease); fi
   # Writes are retried, but never twice: a dropped response may hide a request that succeeded.
   local i
+  local rel
   for i in 1 2 3 4; do
-    [ -z "$(releases_of "$tag")" ] || break
-    gh release create "$tag" --repo "$repo" --draft ${pre[@]+"${pre[@]}"} --target "$commit" --title "$title" \
-      --notes-file "$work/notes.md" >/dev/null || sleep $((i * 2))
+    rel=$(releases_of "$tag") || die "could not list the releases (GitHub unreachable?); check for a draft $tag before retrying"
+    [ -z "$rel" ] || break
+    if ! gh release create "$tag" --repo "$repo" --draft ${pre[@]+"${pre[@]}"} --target "$commit" --title "$title" \
+      --notes-file "$work/notes.md" >/dev/null; then sleep $((i * 2)); fi
   done
-  [ "$(releases_of "$tag" | grep -c .)" = 1 ] || die "could not create the draft for $tag"
+  rel=$(releases_of "$tag") || die "could not list the releases (GitHub unreachable?); check for a draft $tag"
+  [ "$(printf '%s\n' "$rel" | grep -c .)" = 1 ] || die "could not create the draft for $tag (found: ${rel:-none})"
   say "created draft $tag ($title${pre[*]:+, pre-release})"
   mkdir -p "$work/staging"
   for t in "${MACS[@]}"; do
@@ -227,21 +261,24 @@ stage() {
 # ---------------------------------------------------------------------------------------------
 verify() {
   local line id draft prerelease
-  line=$(releases_of "$tag")
+  line=$(releases_of "$tag") || die "could not list the releases (GitHub unreachable?)"
   [ "$(printf '%s\n' "$line" | grep -c .)" = 1 ] || die "expected one release for $tag, found: ${line:-none}"
   read -r id draft prerelease <<< "$line"
   say "verifying $tag (release $id, draft=$draft, prerelease=$prerelease)"
 
   local names want
-  names=$(ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[].name' | grep -v '^staging-' | sort || true)
+  names=$(ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[].name') || die "could not list the assets of $tag"
+  names=$(printf '%s\n' "$names" | grep -v '^staging-' | sort || true)
   want=$(expected_assets | sort)
   [ "$names" = "$want" ] || die "assets differ from the release layout:
 $(diff <(echo "$want") <(echo "$names") || true)"
   mkdir -p "$work/dl"
-  ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' |
-    while read -r asset name; do
-      fetch_asset "$asset" "$work/dl/$name"
-    done
+  local assets asset name
+  assets=$(ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"') ||
+    die "could not list the assets of $tag"
+  while read -r asset name; do
+    fetch_asset "$asset" "$work/dl/$name"
+  done <<< "$assets"
   cd "$work/dl"
   say "downloaded $(expected_assets | wc -l | tr -d ' ') assets"
 
@@ -314,10 +351,13 @@ PY
   say "installer: installed $got into an isolated HOME"
 
   host_t="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
-  prev=$(gh api --paginate "repos/$repo/releases?per_page=100" \
-    --jq "[.[] | select(.draft == false and .prerelease == false and .tag_name != \"$tag\")][0].tag_name")
+  prev=$(ghapi --paginate "repos/$repo/releases?per_page=100" \
+    --jq "[.[] | select(.draft == false and .prerelease == false and .tag_name != \"$tag\")][0].tag_name") ||
+    die "could not find the previous release"
+  [ -n "$prev" ] && [ "$prev" != null ] || die "no previous release to upgrade from"
   mkdir -p "$work/old/bin" "$work/h2" "$work/oldx"
-  gh release download "$prev" --repo "$repo" --pattern "agstew-cli-$host_t.tar.xz" --dir "$work/oldx" >/dev/null
+  retry gh release download "$prev" --repo "$repo" --pattern "agstew-cli-$host_t.tar.xz" --dir "$work/oldx" --clobber >/dev/null ||
+    die "could not download $prev's agstew-cli-$host_t.tar.xz"
   tar -xJf "$work/oldx/agstew-cli-$host_t.tar.xz" -C "$work/oldx"
   cp "$work/oldx/agstew-cli-$host_t/agstew" "$work/old/bin/agstew"
   local upd=(AGSTEW_UPDATE_API="http://127.0.0.1:$port/api/latest" AGSTEW_UPDATE_DOWNLOAD="http://127.0.0.1:$port")
@@ -337,12 +377,13 @@ PY
 # ---------------------------------------------------------------------------------------------
 publish() {
   local line id draft prerelease
-  line=$(releases_of "$tag")
+  line=$(releases_of "$tag") || die "could not list the releases (GitHub unreachable?)"
   read -r id draft prerelease <<< "$line"
   [ "${draft:-}" = true ] || die "$tag has no draft to publish (${line:-none})"
   verify
   local staged
-  staged=$(ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[] | select(.name | startswith("staging-")) | .id')
+  staged=$(ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[] | select(.name | startswith("staging-")) | .id') ||
+    die "could not list the assets of $tag"
   for a in $staged; do
     if ! ghapi -X DELETE "repos/$repo/releases/assets/$a" --silent >/dev/null; then
       # The delete may have succeeded with the response lost: only fail if the asset is still there.
@@ -359,18 +400,20 @@ publish() {
   done
   say "published https://github.com/$repo/releases/tag/$tag"
   local n public
-  n=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets | length')
+  n=$(retry gh release view "$tag" --repo "$repo" --json assets --jq '.assets | length') ||
+    die "published, but could not read $tag back: check it with scripts/release-macos.sh verify $tag"
   [ "$n" = "$(expected_assets | wc -l | tr -d ' ')" ] || die "published release has $n assets"
-  public=$(curl -fsSL "https://github.com/$repo/releases/download/$tag/sha256.sum" | shasum -a 256 | cut -d' ' -f1)
+  public=$(curl -fsSL --retry 4 "https://github.com/$repo/releases/download/$tag/sha256.sum" | shasum -a 256 | cut -d' ' -f1) ||
+    die "published, but the public download of sha256.sum failed: check it with scripts/release-macos.sh verify $tag"
   say "public download of sha256.sum: $public"
 }
 
 discard() {
   local line id draft
-  line=$(releases_of "$tag")
+  line=$(releases_of "$tag") || die "could not list the releases (GitHub unreachable?)"
   read -r id draft _ <<< "$line"
   [ "${draft:-}" = true ] || die "$tag is not an unpublished draft (${line:-none}); refusing to delete it"
-  gh api -X DELETE "repos/$repo/releases/$id" --silent
+  gh api -X DELETE "repos/$repo/releases/$id" --silent || die "could not delete draft $tag (release $id); check it and run discard again"
   say "deleted draft $tag (release $id); no tag was touched"
 }
 
@@ -381,3 +424,4 @@ case "$cmd" in
   discard) discard ;;
   *) die "unknown command $cmd (see --help)" ;;
 esac
+finished=1

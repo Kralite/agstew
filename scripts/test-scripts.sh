@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # single-quoted snippets are code for another shell, not expansions
+# Checks the maintainer scripts (scripts/*.sh): every failure must end in a non-zero exit status.
+#
+#   scripts/test-scripts.sh            # shellcheck when installed, then the tests
+#   scripts/test-scripts.sh --strict   # fail when shellcheck is not installed (CI)
+#
+# 1. shellcheck on every script (skipped with a note when it is not installed, unless --strict).
+# 2. Syntax check with every bash at hand, macOS's /bin/bash 3.2 included.
+# 3. The EXIT-trap guard of release-macos.sh, taken from the script itself, against the bash 3.2
+#    behaviour that made `stage v0.1.4` stop with status 0: a fatal error (unbound variable under
+#    `set -u`) raised where `set -e` is suspended (`cmd || ...`) exits 0 when an EXIT trap is set.
+# 4. On macOS: release-macos.sh (stage, verify, publish, discard) and ci-local.sh against a fake
+#    `gh` (GitHub unreachable, commit not pushed, a CI run that will not stop, a normal run) and a
+#    no-op `sleep`, run with /bin/bash: each failure exits non-zero and each success exits 0.
+# Runs offline, writes only under a temporary directory, never touches GitHub.
+set -euo pipefail
+
+strict=0
+for a in "$@"; do
+  case "$a" in
+    --strict) strict=1 ;;
+    -h | --help) sed -n '3,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    *) echo "test-scripts: unknown argument $a (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/agstew-test-scripts.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+failures=0
+pass() { echo "test-scripts: ok   $*"; }
+fail() { echo "test-scripts: FAIL $*" >&2; failures=$((failures + 1)); }
+
+# Runs "$@" with output in $tmp/out; expects exit status class $1 (0 or nonzero) and, when given,
+# the text $2 in the output.
+expect() {
+  local want=$1 text=$2 name=$3 rc=0
+  shift 3
+  "$@" > "$tmp/out" 2>&1 || rc=$?
+  if { [ "$want" = 0 ] && [ "$rc" != 0 ]; } || { [ "$want" = nonzero ] && [ "$rc" = 0 ]; }; then
+    fail "$name: exit status $rc, expected $want"; sed 's/^/    /' "$tmp/out" >&2; return 0
+  fi
+  if [ -n "$text" ] && ! grep -qF -- "$text" "$tmp/out"; then
+    fail "$name: output lacks '$text'"; sed 's/^/    /' "$tmp/out" >&2; return 0
+  fi
+  pass "$name (exit $rc)"
+}
+
+# 1. shellcheck
+if command -v shellcheck >/dev/null; then
+  if shellcheck -s bash "$root"/scripts/*.sh; then pass "shellcheck"; else fail "shellcheck"; fi
+elif [ "$strict" = 1 ]; then
+  fail "shellcheck is not installed (--strict)"
+else
+  echo "test-scripts: note: shellcheck not installed, skipped (brew install shellcheck)"
+fi
+
+# 2. syntax, with every bash available
+shells=("$(command -v bash)")
+if [ -x /bin/bash ] && [ "${shells[0]}" != /bin/bash ]; then shells+=(/bin/bash); fi
+for sh in "${shells[@]}"; do
+  for f in "$root"/scripts/*.sh; do
+    if "$sh" -n "$f"; then :; else fail "$sh -n $(basename "$f")"; fi
+  done
+  pass "syntax ($("$sh" -c 'echo "bash $BASH_VERSION"'))"
+done
+
+# 3. release-macos.sh's EXIT-trap guard, extracted from the script.
+sed -n '/^finished=0$/,/^trap cleanup EXIT$/p' "$root/scripts/release-macos.sh" > "$tmp/guard.sh"
+grep -q '^trap cleanup EXIT$' "$tmp/guard.sh" || fail "release-macos.sh: guard block (finished=0 ... trap cleanup EXIT) not found"
+fault='f() { local pre=(); for i in 1 2; do true "${pre[@]}" || true; done; }; f'
+for sh in "${shells[@]}"; do
+  v=$("$sh" -c 'echo "${BASH_VERSINFO[0]}"')
+  # Without the guard: report whether this bash has the problem at all (bash 3.2 does).
+  printf 'set -euo pipefail\ntrap "true" EXIT\n%s\nfinished=1\n' "$fault" > "$tmp/bare.sh"
+  rc=0; "$sh" "$tmp/bare.sh" >/dev/null 2>&1 || rc=$?
+  echo "test-scripts: note: bash $v without the guard exits $rc after the fault"
+  for case in fault ok; do
+    {
+      echo 'set -euo pipefail'
+      echo "root=$tmp; work=$tmp/work-$case; mkdir -p \"\$work\"; cmd=stage; tag=v0.0.0; server_pid=''"
+      cat "$tmp/guard.sh"
+      [ "$case" = fault ] && echo "$fault"
+      echo 'finished=1'
+    } > "$tmp/guarded-$case.sh"
+  done
+  expect nonzero "stopped before finishing" "release-macos guard, bash $v: a fatal error in a || list exits non-zero" \
+    "$sh" "$tmp/guarded-fault.sh"
+  expect 0 "" "release-macos guard, bash $v: a finished run exits 0" "$sh" "$tmp/guarded-ok.sh"
+done
+
+if [ "$(uname -s)" != Darwin ]; then
+  echo "test-scripts: note: the release-macos.sh / ci-local.sh runs need macOS; skipped"
+else
+  # 4. Fake tools: `gh` answers per $GH_STUB, `sleep` returns at once, `git fetch` fails (offline).
+  bin="$tmp/bin"
+  mkdir -p "$bin"
+  real_git=$(command -v git)
+  cat > "$bin/gh" <<'GH'
+#!/bin/sh
+# Fake gh. GH_STUB: down (GitHub unreachable), unpushed (commit 404), stuck (the CI run never
+# stops), ok (everything works). `gh repo view` always answers.
+echo "gh $*" >> "$GH_LOG"
+case "$1 $2" in
+  "repo view") echo owner/repo; exit 0 ;;
+esac
+[ "$GH_STUB" = down ] && { echo "Get \"https://api.github.com/\": EOF" >&2; exit 1; }
+case "$*" in
+  *"/commits/"*)
+    [ "$GH_STUB" = unpushed ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    exit 0 ;;
+  "api -X POST"*) exit 0 ;;
+  "pr list"*) echo 7 ;;
+  "label list"*) echo macos-local ;;
+  "pr edit"*) exit 0 ;;
+  "run list"*) echo "99 in_progress null" ;;
+  "run cancel"*) [ "$GH_STUB" = stuck ] && exit 1; touch "$GH_LOG.cancelled" ;;
+  "run view"*) if [ -f "$GH_LOG.cancelled" ]; then echo completed; else echo in_progress; fi ;;
+  "run rerun"*) exit 0 ;;
+  *) echo "fake gh: unexpected: gh $*" >&2; exit 1 ;;
+esac
+GH
+  printf '#!/bin/sh\nexit 0\n' > "$bin/sleep"
+  printf '#!/bin/sh\nexit 0\n' > "$bin/cargo"
+  printf '#!/bin/sh\n[ "$1" = fetch ] && exit 1\nexec "%s" "$@"\n' "$real_git" > "$bin/git"
+  chmod +x "$bin"/*
+  export GH_LOG="$tmp/gh.log"
+  stubbed() { rm -f "$GH_LOG" "$GH_LOG.cancelled"; GH_STUB=$1; shift; env GH_STUB="$GH_STUB" PATH="$bin:$PATH" "$@"; }
+
+  # release-macos.sh: every subcommand, GitHub unreachable -> non-zero.
+  for sub in stage verify publish discard; do
+    expect nonzero "release-macos:" "release-macos.sh $sub, GitHub unreachable: non-zero" \
+      stubbed down /bin/bash "$root/scripts/release-macos.sh" "$sub" v0.0.0-test.1
+  done
+
+  # ci-local.sh: in a scratch repository whose commit already passed (no cargo run).
+  repo="$tmp/repo"
+  mkdir -p "$repo/.github/workflows"
+  printf '# agstew hand edit\n# agstew hand edit\n# agstew hand edit\n' > "$repo/.github/workflows/release.yml"
+  (cd "$repo" && "$real_git" init -q && "$real_git" add -A &&
+    "$real_git" -c user.name=t -c user.email=t@example.invalid commit -q -m t)
+  sha=$(cd "$repo" && "$real_git" rev-parse HEAD)
+  mkdir -p "$repo/.git/agstew-ci-local"
+  echo "test stamp" > "$repo/.git/agstew-ci-local/$sha"
+  ci() { (cd "$repo" && stubbed "$1" /bin/bash "$root/scripts/ci-local.sh"); }
+  expect nonzero "could not" "ci-local.sh, GitHub unreachable: non-zero" ci down
+  expect 0 "not on GitHub yet" "ci-local.sh, commit not pushed: exit 0" ci unpushed
+  expect nonzero "finish by hand" "ci-local.sh, the CI (macOS) run will not stop: non-zero" ci stuck
+  expect 0 "re-ran CI (macOS) run 99" "ci-local.sh, normal run: cancels, re-runs, exit 0" ci ok
+  expect 0 "already passed" "ci-local.sh --no-post, commit already passed: exit 0" \
+    sh -c 'cd "$1" && shift && exec "$@"' _ "$repo" env PATH="$bin:$PATH" GH_STUB=down /bin/bash "$root/scripts/ci-local.sh" --no-post
+fi
+
+if [ "$failures" != 0 ]; then
+  echo "test-scripts: $failures failed" >&2
+  exit 1
+fi
+echo "test-scripts: all passed"

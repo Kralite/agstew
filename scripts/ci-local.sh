@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run CI's macOS checks on this Mac for the current commit, instead of GitHub's macOS runners.
 #
-#   scripts/ci-local.sh             # check, clippy -D warnings, test --workspace; then publish
+#   scripts/ci-local.sh             # check, clippy -D warnings, test --workspace, the script
+#                                   # tests (scripts/test-scripts.sh); then publish
 #   scripts/ci-local.sh --no-post   # only run the checks (e.g. before the commit is pushed)
 #   scripts/ci-local.sh --force     # run them again even if this commit already passed
 #
@@ -31,6 +32,16 @@ for a in "$@"; do
 done
 
 die() { echo "ci-local: $*" >&2; exit 1; }
+# Runs a command up to 4 times: GitHub's API (or a proxy) drops a connection now and then. Only for
+# calls that are safe to repeat and print nothing when they fail.
+retry() {
+  local i
+  for i in 1 2 3 4; do
+    "$@" && return 0
+    [ "$i" = 4 ] || sleep $((i * 2))
+  done
+  return 1
+}
 # shellcheck disable=SC1091 # rustup's env file, when cargo is not on PATH yet
 command -v cargo >/dev/null || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; } || true
 command -v cargo >/dev/null || die "cargo not found (install Rust with rustup)"
@@ -62,47 +73,88 @@ else
       die "cargo $step failed on $sha (full log: $log)"
     fi
   done
+  echo "ci-local: scripts/test-scripts.sh"
+  if ! scripts/test-scripts.sh >> "$log" 2>&1; then
+    tail -40 "$log" >&2
+    die "scripts/test-scripts.sh failed on $sha (full log: $log)"
+  fi
   passed=$(grep -E '^test result: ok\. [0-9]+ passed' "$log" | awk '{s += $4} END {print s + 0}')
   echo "$os, $(rustc --version | cut -d' ' -f1-2), $passed tests passed, $(date -u +%Y-%m-%dT%H:%MZ)" > "$stamps/$sha"
   echo "ci-local: passed: $(cat "$stamps/$sha")"
 fi
 
 [ "$post" = 1 ] || exit 0
-repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
-if ! gh api "repos/$repo/commits/$sha" --silent 2>/dev/null; then
-  echo "ci-local: $sha is not on GitHub yet: push it, then run scripts/ci-local.sh again to publish the result"
-  exit 0
-fi
+# From here on every step talks to GitHub: a step that still fails after its retries stops the
+# script with a non-zero status and says how to finish by hand (running the script again is safe).
+repo=$(retry gh repo view --json nameWithOwner --jq .nameWithOwner) || die "could not reach GitHub (gh repo view)"
+# Is the commit on GitHub? Only a 404 means "not pushed yet"; any other failure is an error.
+on_github=""
+for i in 1 2 3 4; do
+  if err=$(gh api "repos/$repo/commits/$sha" --silent 2>&1); then on_github=yes; break; fi
+  case "$err" in *"HTTP 404"* | *"HTTP 422"*) on_github=no; break ;; esac
+  [ "$i" = 4 ] || sleep $((i * 2))
+done
+case "$on_github" in
+  no)
+    echo "ci-local: $sha is not on GitHub yet: push it, then run scripts/ci-local.sh again to publish the result"
+    exit 0 ;;
+  yes) ;;
+  *) die "could not check $sha on GitHub: ${err:-no answer} (run scripts/ci-local.sh again)" ;;
+esac
 desc="$(cat "$stamps/$sha")"
-gh api -X POST "repos/$repo/statuses/$sha" -f state=success -f context="macos (local)" \
-  -f description="${desc:0:120}: check, clippy -D warnings, test" --silent
+# Posting the same status again is harmless.
+retry gh api -X POST "repos/$repo/statuses/$sha" -f state=success -f context="macos (local)" \
+  -f description="${desc:0:120}: check, clippy -D warnings, test" --silent ||
+  die "could not post the 'macos (local)' status on $sha (run scripts/ci-local.sh again)"
 echo "ci-local: posted status 'macos (local)' on $sha"
 
-pr=$(gh pr list --repo "$repo" --state open --json number,headRefOid \
-  --jq ".[] | select(.headRefOid == \"$sha\") | .number" | head -1)
+prs=$(retry gh pr list --repo "$repo" --state open --json number,headRefOid \
+  --jq ".[] | select(.headRefOid == \"$sha\") | .number") || die "could not list the open pull requests"
+pr=$(printf '%s\n' "$prs" | head -1)
 if [ -z "$pr" ]; then
   echo "ci-local: no open pull request has $sha as its head (nothing to label)"
   exit 0
 fi
-gh label list --repo "$repo" --json name --jq '.[].name' | grep -qx macos-local ||
-  gh label create macos-local --repo "$repo" --color 5319e7 \
-    --description "macOS checks run on the maintainer's Mac (scripts/ci-local.sh)" >/dev/null
-gh pr edit "$pr" --repo "$repo" --add-label macos-local >/dev/null
+labels=$(retry gh label list --repo "$repo" --json name --jq '.[].name') || die "could not list the labels"
+if ! printf '%s\n' "$labels" | grep -qx macos-local; then
+  retry gh label create macos-local --repo "$repo" --color 5319e7 --force \
+    --description "macOS checks run on the maintainer's Mac (scripts/ci-local.sh)" >/dev/null ||
+    die "could not create the macos-local label"
+fi
+retry gh pr edit "$pr" --repo "$repo" --add-label macos-local >/dev/null ||
+  die "could not label PR #$pr macos-local (gh pr edit $pr --add-label macos-local)"
 echo "ci-local: labelled PR #$pr macos-local"
 
-# Re-run this PR's GitHub macOS run for the commit so it reads the label and skips.
-gh run list --repo "$repo" --workflow ci-macos.yml --commit "$sha" --event pull_request \
-  --json databaseId,status,conclusion --jq '.[] | "\(.databaseId) \(.status) \(.conclusion)"' |
-  while read -r id status conclusion; do
-    if [ "$status" = completed ] && [ "$conclusion" = success ]; then
-      continue
-    fi
-    if [ "$status" != completed ]; then
-      gh run cancel "$id" --repo "$repo" >/dev/null 2>&1 || true
-      for _ in $(seq 1 30); do
-        [ "$(gh run view "$id" --repo "$repo" --json status --jq .status)" = completed ] && break
-        sleep 2
-      done
-    fi
-    gh run rerun "$id" --repo "$repo" >/dev/null && echo "ci-local: re-ran CI (macOS) run $id: it will skip"
+# Re-run this PR's GitHub macOS run for the commit so it reads the label and skips: cancel it if
+# it is still going (asking again while it does not stop), wait until it has stopped, re-run it.
+runs=$(retry gh run list --repo "$repo" --workflow ci-macos.yml --commit "$sha" --event pull_request \
+  --json databaseId,status,conclusion --jq '.[] | "\(.databaseId) \(.status) \(.conclusion)"') ||
+  die "could not list the CI (macOS) runs of $sha"
+while read -r id status conclusion; do
+  [ -n "$id" ] || continue
+  if [ "$status" = completed ] && [ "$conclusion" = success ]; then
+    continue
+  fi
+  manual="finish by hand: gh run cancel $id; once it has stopped, gh run rerun $id"
+  if [ "$status" != completed ]; then
+    stopped=""
+    for n in $(seq 1 60); do
+      [ $((n % 10)) = 1 ] && { gh run cancel "$id" --repo "$repo" >/dev/null 2>&1 || true; }
+      if [ "$(gh run view "$id" --repo "$repo" --json status --jq .status 2>/dev/null)" = completed ]; then
+        stopped=yes
+        break
+      fi
+      sleep 2
+    done
+    [ -n "$stopped" ] || die "CI (macOS) run $id did not stop; $manual"
+  fi
+  # A re-run whose answer was lost leaves the run queued again: that counts as done.
+  rerun=""
+  for i in 1 2 3 4; do
+    if gh run rerun "$id" --repo "$repo" >/dev/null 2>&1; then rerun=yes; break; fi
+    [ "$(gh run view "$id" --repo "$repo" --json status --jq .status 2>/dev/null)" != completed ] && { rerun=yes; break; }
+    sleep $((i * 2))
   done
+  [ -n "$rerun" ] || die "could not re-run CI (macOS) run $id; $manual"
+  echo "ci-local: re-ran CI (macOS) run $id: it will skip"
+done <<< "$runs"
