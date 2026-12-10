@@ -30,7 +30,47 @@ cargo test --workspace
 
 **Every code change maintains the end-to-end tests too** (bug fix or feature alike): add e2e tests that cover the new behavior or reproduce the fixed bug, and adjust existing tests the change affects. Do not change code without its tests. How to write them: [docs/testing.md §6](./docs/testing.md#6-writing-a-new-e2e-test).
 
-## 3. Detailed docs (read as needed)
+## 3. CI, releases and local macOS runs
+
+**Default: everything runs on GitHub, for everyone.** Pull requests and pushes to main run `CI` (Ubuntu, `ci.yml`) and `CI (macOS)` (`ci-macos.yml`); a release builds all four targets on GitHub. The maintainer may move the macOS half to their own Mac, **one PR or one release at a time, only when the user asks for it** (e.g. GitHub's macOS runners are queueing). Nothing is switched off globally.
+
+**Before any push, merge or tag** the three commands of §2 pass locally (on a Mac they also cover macOS for `scripts/ci-local.sh`).
+
+### Commit identity (every commit, every push)
+
+- Commit with the repository-local identity (`git config --local user.name` / `user.email`, the maintainer's personal account); never edit `~/.gitconfig`.
+- Before every push: `git log --format='%an <%ae> | %cn <%ce>' origin/main..HEAD` lists only that identity; no company name or email anywhere in commits, PR titles or bodies.
+- Never force-push main or change the repository ruleset; `--force-with-lease` only on your own PR branch.
+- If `git fetch/push` cannot reach github.com through the configured proxy, override it for that one command (`git -c http.https://github.com/.proxy=<proxy> push ...`), never in a config file.
+
+### Local macOS checks for a PR (opt-in)
+
+1. On a Mac, with the change committed (clean worktree): `scripts/ci-local.sh --no-post` (check, clippy `-D warnings`, test; the result is recorded for the commit).
+2. Push the branch (open the PR), then `scripts/ci-local.sh` again: it does not repeat the checks; it posts the commit status `macos (local)` (success, macOS and rustc versions, test count) on the head, labels the PR `macos-local`, and cancels + re-runs the PR's `CI (macOS)` run, which now skips (grey, not a failure).
+3. Every new push: repeat 1-2 (the label skips GitHub's macOS run; the status shows which commit the Mac checked). In the PR description write "macOS checked locally (`scripts/ci-local.sh`) on <sha>".
+4. Merge (merge commit) only with an up-to-date branch: the push to main then skips GitHub's macOS run too (its gate sees the merged head's `macos (local)` status and the same tree, and posts the status on the merge commit). Otherwise main's macOS run happens as usual. To return a PR to GitHub's macOS runners, remove the label and re-run `CI (macOS)`.
+
+### Releases
+
+Bump PR first: `Cargo.toml` version, `Cargo.lock`, a `## <version>` section in `CHANGELOG.md` and `CHANGELOG_zh.md` (the release notes are the English section), merged with CI green. Then an annotated tag on the merge commit: `git tag -a vX.Y.Z -m "agstew vX.Y.Z" <sha> && git push origin vX.Y.Z`. Pushing the tag starts nothing: choose one path, once, when starting it.
+
+- **Default, on GitHub** (anyone with write access, no Mac needed): `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z` (`macos` defaults to `github`). It refuses a tag that already has a release or draft, builds all four targets and publishes (Latest). Then check it: `scripts/release-macos.sh verify vX.Y.Z` on a Mac (or at least `gh release view vX.Y.Z`).
+- **macOS from this Mac** (only when the user asks): `scripts/release-macos.sh stage vX.Y.Z` builds both macOS archives (after `scripts/ci-local.sh` on the tag), creates the draft (title from dist, notes from `CHANGELOG.md`), stages the archives on it and starts `release.yml` with `macos=local`; GitHub then builds Linux, the installer, `sha256.sum`, `dist-manifest.json` and the source tarball for all four targets into the draft. When that run is green: `scripts/release-macos.sh publish vX.Y.Z` verifies the draft and publishes it. The release is never public before the macOS archives are in it.
+
+Watch the Release run in the background (Monitor / `run_in_background`), covering success and failure; never block on it. GitHub's macOS runners can sit in the queue for 15 minutes and get cancelled: `gh run rerun <id> --failed` (nothing is published until every build succeeded).
+
+Verification checklist (`scripts/release-macos.sh verify <tag>` runs all of it, for either path, draft or published): the 13 assets (four `agstew-cli-<target>.tar.xz` + `.sha256`, `agstew-cli-installer.sh`, `sha256.sum`, `source.tar.gz` + `.sha256`, `dist-manifest.json`); every `.sha256`, `sha256.sum`, the installer and `dist-manifest.json` agree on every archive's checksum; each archive holds exactly `agstew`, `LICENSE`, `README.md`, `CHANGELOG.md`; both macOS binaries report the version (x86_64 under Rosetta); Linux binaries are ELF for their architecture needing glibc <= 2.35; the installer installs into an isolated HOME; the previous release's binary upgrades itself with `agstew update`. Never run these against `~/.local/bin/agstew` or the user's daemon: isolated `HOME` / `AGSTEW_SOCKET` only (the script does this).
+
+Failure and cleanup:
+- `stage` failed or the `macos=local` run failed before publishing: `scripts/release-macos.sh discard vX.Y.Z` deletes the draft (it refuses a published release), then start again (either path).
+- A default-path run failed: fix, then `gh run rerun <id> --failed` or a new `gh workflow run`; the guard refuses if a release or draft already exists.
+- Deleting or moving a pushed tag, editing or deleting a published release: ask first (`agstew report --status blocked`). Rehearsals use a pre-release version (`X.Y.Z-rehearsal.N`, never Latest) and you delete only the releases and tags you created for them.
+
+Tools for the local paths: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`; dist at the version in `dist-workspace.toml` (`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh`); Rosetta for the x86_64 check (`softwareupdate --install-rosetta`); `gh` logged in with write access; python3, xz.
+
+`release.yml` is generated by `dist generate` from `dist-workspace.toml` with three hand edits marked `agstew hand edit` (the `macos` input, the custom job's path, the host step); after regenerating, re-apply them (`scripts/ci-local.sh` refuses to pass without them). The builds are in `release-build.yml` (dist custom job).
+
+## 4. Detailed docs (read as needed)
 
 - Architecture, crate boundaries, dual-path PTY output pipeline and worktrees: [docs/architecture.md](./docs/architecture.md)
 - Event mailbox protocol, dynamic context injection, built-in agent adapters and extension guide: [docs/coordination-and-agents.md](./docs/coordination-and-agents.md)

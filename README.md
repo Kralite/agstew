@@ -117,6 +117,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 - [docs/tui-and-layout.md](./docs/tui-and-layout.md) — TUI layout, pages, splits, menus, themes and the full key/mouse reference
 - [docs/testing.md](./docs/testing.md) — end-to-end test system: hermetic environment, fake agents, wake-up matrix, headless TUI
 - [CHANGELOG.md](./CHANGELOG.md) — what changed in each release
+- [Contributing: CI and releases](./docs/testing.md#7-continuous-integration-githubworkflowsciyml-ci-macosyml) — GitHub runs everything by default; maintainers can run the macOS part on a Mac (`scripts/ci-local.sh`, `scripts/release-macos.sh`)
 - [AGENTS.md](./AGENTS.md) — engineering rules for AI coding agents working on this repo
 
 The screenshots are rendered from the real TUI renderer with demo data: `cargo run -p agstew-tui --example screenshots -- docs/images`.

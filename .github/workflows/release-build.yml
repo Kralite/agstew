@@ -1,0 +1,205 @@
+# dist custom job (`local-artifacts-jobs` in dist-workspace.toml), called by release.yml in place
+# of dist's built-in build jobs. Where the macOS archives come from is the run's `macos` input:
+# - github (default): built here on GitHub's macOS runners, as dist's built-in jobs did;
+# - local: a Mac built them and staged them on the draft release as `staging-*`
+#   (`scripts/release-macos.sh stage`); they are handed on like a build, so the installer,
+#   sha256.sum and dist-manifest.json cover all four targets either way.
+# Linux is always built here, on Ubuntu 22.04 (the glibc baseline of every release so far).
+name: Release builds
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+env:
+  # A real release: started by hand with a tag (not a pull request, not a dry run).
+  PUBLISHING: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != 'dry-run' }}
+  MACOS: ${{ github.event.inputs.macos || 'github' }}
+
+jobs:
+  # One tag, one path: `github` refuses a tag that already has a release or draft; `local`
+  # requires the Mac's draft with its staged archives and nothing else.
+  guard:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != 'dry-run' }}
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event.inputs.tag }}
+    steps:
+      - name: Check the release state of the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"")
+          if [ "$MACOS" != local ]; then
+            if [ -n "$releases" ]; then
+              echo "::error::$TAG already has a release or draft ($releases): one tag is released by one path only"
+              exit 1
+            fi
+            echo "$TAG: no release yet; building all four targets here"
+            exit 0
+          fi
+          if [ "$(printf '%s\n' "$releases" | grep -c .)" != 1 ] || [ "${releases#* }" != true ]; then
+            echo "::error::macos=local needs exactly one draft release for $TAG, made by scripts/release-macos.sh stage (found: ${releases:-none})"
+            exit 1
+          fi
+          id=${releases% *}
+          names=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" --jq '.[].name' | sort)
+          want=$(for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            printf 'staging-agstew-cli-%s.tar.xz\nstaging-agstew-cli-%s.tar.xz.sha256\nstaging-%s-dist-manifest.json\n' "$t" "$t" "$t"
+          done | sort)
+          if [ "$names" != "$want" ]; then
+            echo "::error::the draft for $TAG must hold exactly the staged macOS files; it has:"
+            echo "$names"
+            exit 1
+          fi
+          echo "$TAG: draft $id with the staged macOS archives"
+
+  linux:
+    name: build-local-artifacts (${{ matrix.target }})
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.result != 'failure' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUILD_MANIFEST_NAME: target/distrib/${{ matrix.target }}-dist-manifest.json
+      TAG_FLAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != 'dry-run' && format('--tag={0}', github.event.inputs.tag) || '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install dist
+        shell: bash
+        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v${{ fromJson(inputs.plan).dist_version }}/cargo-dist-installer.sh | sh"
+      - name: Fetch the plan
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: target/distrib/
+          merge-multiple: true
+      - name: Build artifacts
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086 # TAG_FLAG is empty or one word
+          dist build $TAG_FLAG --print=linkage --output-format=json --artifacts=local "--target=${{ matrix.target }}" > dist-manifest.json
+          echo "dist ran successfully"
+      - id: cargo-dist
+        name: Post-build
+        shell: bash
+        run: |
+          {
+            echo "paths<<EOF"
+            dist print-upload-files-from-manifest --manifest dist-manifest.json
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: |
+            ${{ steps.cargo-dist.outputs.paths }}
+            ${{ env.BUILD_MANIFEST_NAME }}
+
+  macos:
+    name: build-local-artifacts (${{ matrix.target }})
+    needs: guard
+    # Same steps as `linux`; skipped (grey, not failed) when the Mac supplies these archives.
+    if: ${{ !cancelled() && needs.guard.result != 'failure' && github.event.inputs.macos != 'local' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUILD_MANIFEST_NAME: target/distrib/${{ matrix.target }}-dist-manifest.json
+      TAG_FLAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != 'dry-run' && format('--tag={0}', github.event.inputs.tag) || '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install dist
+        shell: bash
+        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v${{ fromJson(inputs.plan).dist_version }}/cargo-dist-installer.sh | sh"
+      - name: Fetch the plan
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: target/distrib/
+          merge-multiple: true
+      - name: Build artifacts
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086 # TAG_FLAG is empty or one word
+          dist build $TAG_FLAG --print=linkage --output-format=json --artifacts=local "--target=${{ matrix.target }}" > dist-manifest.json
+          echo "dist ran successfully"
+      - id: cargo-dist
+        name: Post-build
+        shell: bash
+        run: |
+          {
+            echo "paths<<EOF"
+            dist print-upload-files-from-manifest --manifest dist-manifest.json
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: |
+            ${{ steps.cargo-dist.outputs.paths }}
+            ${{ env.BUILD_MANIFEST_NAME }}
+
+  macos-staged:
+    name: staged macOS archives (macos=local)
+    needs: guard
+    if: ${{ needs.guard.result == 'success' && github.event.inputs.macos == 'local' }}
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.event.inputs.tag }}
+    steps:
+      - name: Take the staged archives from the draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id")
+          mkdir -p out
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' |
+            while read -r asset name; do
+              gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "out/${name#staging-}"
+            done
+          cd out
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            a="agstew-cli-$t.tar.xz"
+            want=$(cut -d' ' -f1 "$a.sha256")
+            got=$(sha256sum "$a" | cut -d' ' -f1)
+            if [ "$want" != "$got" ]; then
+              echo "::error::$a: sha256 $got does not match its .sha256 ($want)"
+              exit 1
+            fi
+            echo "$a $got"
+          done
+          ls -l
+      - name: Hand them on
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-local-macos-staged
+          path: out/*

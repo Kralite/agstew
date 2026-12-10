@@ -1,0 +1,80 @@
+name: CI (macOS)
+
+# macOS half of CI. Runs on GitHub for every pull request and every push to main, unless the
+# maintainer ran the same checks on a Mac for that commit (`scripts/ci-local.sh`, see AGENTS.md,
+# "Local macOS checks"):
+# - a pull request labelled `macos-local` skips it (grey "skipped", never a failure). The label is
+#   read when the run starts, so a run re-run after labelling skips too; the script labels the PR,
+#   posts a `macos (local)` commit status on the head and re-runs that PR's macOS run;
+# - a push to main skips it when it is the merge of a PR head that has a successful
+#   `macos (local)` status and already contained the previous main (so the merge commit has the
+#   head's tree); the gate then posts the same status on the merge commit.
+# Labels and statuses need write access to the repository: only maintainers can opt out.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    name: macOS on GitHub or local?
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = pull_request ]; then
+            if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx macos-local; then
+              echo "PR #$PR is labelled macos-local: macOS is checked on the maintainer's Mac (status \`macos (local)\`)"
+              run=false
+            fi
+          elif [ "$EVENT" = push ]; then
+            read -r p1 p2 < <(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '[.parents[].sha] | join(" ")')
+            if [ -n "${p2:-}" ]; then
+              local_ok=$(gh api "repos/$GITHUB_REPOSITORY/commits/$p2/status" \
+                --jq '[.statuses[] | select(.context == "macos (local)")][0].state // ""')
+              contains=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p1...$p2" --jq .status)
+              echo "merged head $p2: macos (local)=${local_ok:-none}, head vs previous main: $contains"
+              if [ "$local_ok" = success ] && { [ "$contains" = ahead ] || [ "$contains" = identical ]; }; then
+                run=false
+                gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+                  -f state=success -f context="macos (local)" \
+                  -f description="Covered by ${p2:0:7}: merged PR head checked on a Mac, same tree" >/dev/null
+              fi
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "run macOS on GitHub: $run"
+
+  check:
+    name: check / clippy / test (macos-latest)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
