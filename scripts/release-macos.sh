@@ -186,7 +186,14 @@ stage() {
   local title pre=()
   title=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["announcement_title"])' "$work/plan.json")
   [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["announcement_is_prerelease"])' "$work/plan.json")" = True ] && pre=(--prerelease)
-  gh release create "$tag" --repo "$repo" --draft "${pre[@]}" --target "$commit" --title "$title" --notes-file "$work/notes.md" >/dev/null
+  # Writes are retried, but never twice: a dropped response may hide a request that succeeded.
+  local i
+  for i in 1 2 3 4; do
+    [ -z "$(releases_of "$tag")" ] || break
+    gh release create "$tag" --repo "$repo" --draft "${pre[@]}" --target "$commit" --title "$title" \
+      --notes-file "$work/notes.md" >/dev/null || sleep $((i * 2))
+  done
+  [ "$(releases_of "$tag" | grep -c .)" = 1 ] || die "could not create the draft for $tag"
   say "created draft $tag ($title${pre[*]:+, pre-release})"
   mkdir -p "$work/staging"
   for t in "${MACS[@]}"; do
@@ -194,19 +201,25 @@ stage() {
       cp "$work/out/$f" "$work/staging/staging-$f"
     done
   done
-  gh release upload "$tag" --repo "$repo" "$work/staging"/* >/dev/null ||
-    die "upload failed; clean up with: scripts/release-macos.sh discard $tag"
+  for i in 1 2 3 4 5; do
+    gh release upload "$tag" --repo "$repo" --clobber "$work/staging"/* >/dev/null && break
+    [ "$i" = 5 ] && die "upload failed; clean up with: scripts/release-macos.sh discard $tag"
+    sleep $((i * 2))
+  done
   say "uploaded $(find "$work/staging" -type f | wc -l | tr -d ' ') staged files"
 
   local before id=""
   before=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  gh workflow run release.yml --repo "$repo" --ref "$ref" -f tag="$tag" -f macos=local
-  for _ in $(seq 1 20); do
-    id=$(gh run list --repo "$repo" --workflow release.yml --event workflow_dispatch --json databaseId,createdAt \
-      --jq "[.[] | select(.createdAt >= \"$before\")][0].databaseId // empty")
-    [ -n "$id" ] && break
-    sleep 3
+  for i in 1 2 3 4; do
+    gh workflow run release.yml --repo "$repo" --ref "$ref" -f tag="$tag" -f macos=local || true
+    for _ in $(seq 1 10); do
+      id=$(gh run list --repo "$repo" --workflow release.yml --event workflow_dispatch --json databaseId,createdAt \
+        --jq "[.[] | select(.createdAt >= \"$before\")][0].databaseId // empty" 2>/dev/null || true)
+      [ -n "$id" ] && break 2
+      sleep 3
+    done
   done
+  [ -n "$id" ] || die "could not start the Release workflow; retry: gh workflow run release.yml --ref $ref -f tag=$tag -f macos=local"
   say "started the Release workflow (macos=local): https://github.com/$repo/actions/runs/${id:-?}"
   say "when it is green: scripts/release-macos.sh publish $tag   (on failure: scripts/release-macos.sh discard $tag)"
 }
@@ -330,13 +343,20 @@ publish() {
   verify
   local staged
   staged=$(ghapi "repos/$repo/releases/$id/assets?per_page=100" --jq '.[] | select(.name | startswith("staging-")) | .id')
-  for a in $staged; do gh api -X DELETE "repos/$repo/releases/assets/$a" --silent; done
+  for a in $staged; do
+    if ! ghapi -X DELETE "repos/$repo/releases/assets/$a" --silent >/dev/null; then
+      # The delete may have succeeded with the response lost: only fail if the asset is still there.
+      if gh api "repos/$repo/releases/assets/$a" --silent >/dev/null 2>&1; then die "could not delete staging asset $a"; fi
+    fi
+  done
   say "removed $(echo "$staged" | grep -c . || true) staging files"
-  if [ "$prerelease" = true ]; then
-    gh release edit "$tag" --repo "$repo" --draft=false >/dev/null
-  else
-    gh release edit "$tag" --repo "$repo" --draft=false --latest >/dev/null
-  fi
+  local flags=(--draft=false) i
+  [ "$prerelease" = true ] || flags+=(--latest)
+  for i in 1 2 3 4; do
+    gh release edit "$tag" --repo "$repo" "${flags[@]}" >/dev/null && break
+    [ "$i" = 4 ] && die "could not publish $tag (still a draft; run publish again)"
+    sleep $((i * 2))
+  done
   say "published https://github.com/$repo/releases/tag/$tag"
   local n public
   n=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets | length')
