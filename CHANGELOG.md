@@ -2,6 +2,15 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## 0.1.3
+
+- **Four-line task cards**: each card now shows its title, then the task's directory on a row of its own (with the `⎇` worktree tag), then the status with the agent (`▶ RUN · Claude Code`; a plain shell shows only its status), then the latest activity: the launch command, the last `agstew card --summary`, report, or line sent to the task. On short terminals the activity row is dropped first.
+- **Status bar no longer runs into the key hint**: the group directory is shortened from the left (`…/parent/dir`, keeping the last directory) and always leaves a space before `Ctrl-b q Detach`; when that would leave the directory fewer than 12 columns, the hint gives way instead. Widths are measured in display columns, so Chinese and emoji paths line up too.
+- **`agstew screenshot`**: captures the TUI as text, ANSI or SVG without a terminal (`--size`, `--group`, `--format`, `-o`), using the same renderer as `agstew tui` against the running daemon. Without input actions it is strictly read-only (it never marks a group as seen); with actions (`key:`, `type:`, `click:`, `resize:`, `wait:` …, or `--script`) it drives the TUI before the capture. See `agstew screenshot --help`.
+- **README rewritten**: new Features, Concepts (daemon, WorkGroup, task, session, page) and Functionality chapters, with the CLI reference and the agents table folded in and screenshots next to what they show.
+- **Release archives** now always ship the English `CHANGELOG.md` (some 0.1.2 archives carried `CHANGELOG_zh.md`), and the release notes are the English changelog section. Asset names, checksums and the installer are unchanged, so `agstew update` from 0.1.2 works as before.
+- Maintainers: CI runs on Ubuntu and macOS separately, releases are started by hand (`gh workflow run release.yml`) and can optionally build the macOS archives on a maintainer's Mac (`scripts/release-macos.sh`, AGENTS.md §3); a flaky "Text file busy" test failure on Linux is fixed.
+
 ## 0.1.2
 
 - **Agent names on task cards**: each card's second line now starts with the agent that runs the task (`Claude Code · …`, `Codex · …`, `Antigravity · …`, `OpenCode · …`, `Shell · …`; custom adapters show their id). On narrow cards the label is shortened or dropped so the title and summary keep their room.
