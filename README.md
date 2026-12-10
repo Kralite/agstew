@@ -6,7 +6,9 @@ English | [简体中文](./README_zh.md)
 
 It is a persistent multiplexer like `tmux` (sessions live in a background daemon; detach and re-attach at will) combined with a small **plain-text coordination protocol**: subtasks report through mailboxes, the Main agent is woken through each agent's native mechanism, and nothing is ever typed into a terminal behind your back.
 
-![agstew workspace: task cards on top, live agent sessions below](./docs/images/overview.svg)
+![agstew workspace: WorkGroup tabs shop-api and web-ui (red dot = unseen updates); task cards for Main (Claude Code) and subtasks running Claude Code, Shell and Antigravity, one marked with worktree ⎇ api-refactor; below, the Main session spawning subtasks and handling their reports next to a column split between two subtask sessions](./docs/images/overview.svg)
+
+*The screenshot shows one WorkGroup (`shop-api`) next to a second tab (`web-ui`) with unseen updates. Main (`t1`, Claude Code) has spawned subtasks on different agents, one of them in its own worktree. Their cards sit above the live sessions; Main's session shows `agstew watch` delivering a `done` and a `blocked` report and Main answering with `agstew reply`.*
 
 ---
 
@@ -24,10 +26,6 @@ It is a persistent multiplexer like `tmux` (sessions live in a background daemon
 - **Hot upgrade** — `agstew update` downloads a new release and switches the running daemon onto it in the same process (`agstew reload` does the same for a binary you installed yourself); every terminal, agent and layout keeps running across the upgrade.
 - **One-step install** — a single shell command installs a prebuilt binary; shims, context injection and the `agy` hook are set up on first launch, with no configuration files to write.
 
-| Page layout popup | Right-click menu (Violet theme) | New task with worktree |
-|---|---|---|
-| ![page layout popup](./docs/images/page-layout.svg) | ![context menu](./docs/images/context-menu.svg) | ![new task panel](./docs/images/new-task.svg) |
-
 ---
 
 ## Concepts
@@ -43,6 +41,8 @@ daemon (socket ~/.agstew/agstew.sock)
         ├── page 1: column [t1] | column [t2 / t3]
         └── page 2: column [t4]
 ```
+
+In the screenshot at the top, each tab is a WorkGroup, each card a task and each pane in the `Sessions` zone a session; the page layout popup under [Sessions and layout](#sessions-and-layout) shows the pages of a WorkGroup.
 
 - **Daemon (service)** — the background process (`agstew daemon run`) that owns all state: every task's PTY and screen, the plain-text output logs, the task tree, mailboxes, layout and settings. The TUI and every CLI command are clients that talk to it over a Unix socket (`~/.agstew/agstew.sock` by default). It starts automatically when `agstew` or any command that needs it runs, and keeps running until `agstew stop`; `agstew reload` replaces its binary without stopping it.
 - **WorkGroup** — a unit of work shown as one tab. A WorkGroup has a Main task, any number of subtasks, its own card order and session layout; it has an id (`g1`, `g2`, …) and numbers its tasks from `t1`. It has no fixed directory: it follows the live working directory of its Main terminal, and new subtasks and worktrees start there. Closing the Main task closes the whole WorkGroup.
@@ -129,11 +129,17 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - Type into a session after clicking it or pressing `Enter` (`Ctrl-\` leaves); keys including `Cmd+Enter` / `Ctrl+Enter` are passed through. Scroll the history with the wheel or `PgUp` / `PgDn`; select text with the mouse to copy it (also over SSH, via OSC 52).
 - Every layout and lifecycle command sits behind the `Ctrl-b` prefix, so stray typing cannot close or move anything. Right-click menus on tabs, cards and panes offer the common actions.
 
+| Page layout popup | Right-click menu on a session pane (Violet theme) |
+|---|---|
+| ![Page layout popup: page 1 holds the Main session; page 2 holds a column split between t2 and t3 and a second column with t4; sessions are dragged between pages or onto a new page](./docs/images/page-layout.svg) | ![Right-click menu on the Main session pane with Copy, Split Right, Split Down, Unpin, Rename and Close Group](./docs/images/context-menu.svg) |
+
 ### Git worktrees
 
 - Tick **Git Worktree** in the new-task panel or pass `agstew spawn --worktree <name>` to run the task in `<repo>/.agstew/worktrees/<name>` on branch `agstew/<name>` (an existing worktree or branch of that name is reused).
 - `.agstew/` is added to `.git/info/exclude`; files listed in a `.worktreeinclude` at the repo root (e.g. `.env`) are copied into new worktrees.
 - Closing a task removes a clean worktree and its branch; one with changes is kept unless you choose to remove it (`agstew kill <id> --cleanup-worktree` on the CLI). A worktree shared with another open task is always kept.
+
+![New Subtask panel: title "checkout flow", agent claude, a prompt, the Git Worktree checkbox ticked with name checkout-flow (branch agstew/checkout-flow) and Pin Session ticked](./docs/images/new-task.svg)
 
 ### Daemon, upgrade and diagnostics
 

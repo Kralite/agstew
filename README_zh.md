@@ -6,7 +6,9 @@
 
 它像 `tmux` 一样是常驻的终端复用器（会话驻留在后台 Daemon，随时脱离、随时重连），再加上一套轻量的**纯文本协同协议**：子任务通过信箱汇报，Main 通过各 Agent 原生的机制被唤醒，绝不会背着你往终端里敲字。
 
-![agstew 工作台：上方任务卡片，下方实时 Agent 会话](./docs/images/overview.svg)
+![agstew 工作台：顶部是 shop-api 与 web-ui 两个工作组标签页（红点表示有未查看的更新）；任务卡片包括 Main（Claude Code）和分别运行 Claude Code、Shell、Antigravity 的子任务，其中一个带 ⎇ api-refactor Worktree 标记；下方左侧是 Main 会话派生子任务并处理其汇报，右侧一列上下分屏显示两个子任务的会话](./docs/images/overview.svg)
+
+*截图中是工作组 `shop-api`，旁边的 `web-ui` 标签页有未查看的更新。Main（`t1`，Claude Code）在不同 Agent 上派生了子任务，其中一个使用独立 Worktree。子任务卡片位于实时会话上方；Main 的会话中，`agstew watch` 送达了一条 `done` 和一条 `blocked` 汇报，Main 用 `agstew reply` 作出答复。*
 
 ---
 
@@ -24,10 +26,6 @@
 - **热升级**——`agstew update` 下载新版本，并让运行中的 Daemon 在同一进程内切换到新二进制（对自行安装的二进制，`agstew reload` 完成同样的切换）；升级过程中所有终端、Agent 和布局都持续运行。
 - **一键安装直接使用**——一条 Shell 命令即可安装预编译二进制；Shim、上下文注入和 `agy` 钩子在首次启动时自动完成，不需要编写任何配置文件。
 
-| 多页布局浮窗 | 右键菜单（Violet 主题） | 新建任务（含 Worktree） |
-|---|---|---|
-| ![多页布局浮窗](./docs/images/page-layout.svg) | ![右键菜单](./docs/images/context-menu.svg) | ![新建任务面板](./docs/images/new-task.svg) |
-
 ---
 
 ## 概念
@@ -43,6 +41,8 @@ Daemon（Socket：~/.agstew/agstew.sock）
         ├── 第 1 页：列 [t1] | 列 [t2 / t3]
         └── 第 2 页：列 [t4]
 ```
+
+在本文开头的截图中，每个标签页是一个工作组，每张卡片是一个任务，`Sessions` 区中的每个窗格是一个会话；[会话与布局](#会话与布局)一节的多页布局浮窗展示了一个工作组的各个页面。
 
 - **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动，一直运行到 `agstew stop`；`agstew reload` 可以在不停止它的情况下替换其二进制。
 - **工作组（WorkGroup）**——一个工作单元，在 TUI 中显示为一个标签页。工作组包含一个 Main 任务、任意多个子任务，拥有自己的卡片顺序和会话布局；工作组有自己的 ID（`g1`、`g2`……），其中的任务从 `t1` 开始编号。它没有固定目录，而是跟随 Main 终端的实时工作目录，新建的子任务和 Worktree 都从该目录开始。关闭 Main 任务即关闭整个工作组。
@@ -129,11 +129,17 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - 点击会话或按 `Enter` 后即可在其中输入（`Ctrl-\` 退出）；`Cmd+Enter` / `Ctrl+Enter` 等组合键会原样透传。用滚轮或 `PgUp` / `PgDn` 查看历史；用鼠标选中文本即可复制（SSH 下通过 OSC 52 同样可用）。
 - 所有改布局、改生命周期的命令都在 `Ctrl-b` 前缀之后，误敲字符不会关闭或移动任何东西。标签页、卡片和窗格的右键菜单提供常用操作。
 
+| 多页布局浮窗 | 会话窗格的右键菜单（Violet 主题） |
+|---|---|
+| ![多页布局浮窗：第 1 页是 Main 会话；第 2 页有一列上下分屏显示 t2 与 t3，另一列显示 t4；可把会话拖到其他页面或新页面](./docs/images/page-layout.svg) | ![Main 会话窗格的右键菜单：Copy、Split Right、Split Down、Unpin、Rename、Close Group](./docs/images/context-menu.svg) |
+
 ### Git Worktree
 
 - 在新建任务面板中勾选 **Git Worktree**，或执行 `agstew spawn --worktree <名称>`，任务将在 `<repo>/.agstew/worktrees/<名称>` 中、`agstew/<名称>` 分支上运行（同名 Worktree 或分支已存在时直接复用）。
 - `.agstew/` 会被加入 `.git/info/exclude`；仓库根目录下 `.worktreeinclude` 中列出的文件（如 `.env`）会被复制到新 Worktree。
 - 关闭任务时，干净的 Worktree 及其分支会被删除；有改动的会保留，除非你选择一并删除（命令行为 `agstew kill <id> --cleanup-worktree`）。仍被其他打开任务使用的 Worktree 始终保留。
+
+![新建子任务面板：标题 checkout flow，Agent 为 claude，填写了提示词，勾选 Git Worktree 并命名为 checkout-flow（分支 agstew/checkout-flow），勾选 Pin Session](./docs/images/new-task.svg)
 
 ### Daemon、升级与诊断
 
