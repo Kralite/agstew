@@ -21,6 +21,7 @@ pub fn tests() -> Vec<Test> {
         activity_detection_and_explicit_card_updates,
         group_unseen_updates_count_main_mail_not_replies,
         resize_redraws_are_not_updates,
+        reload_redraws_are_not_updates,
         idle_fallback_event_is_not_a_second_update,
     ]
 }
@@ -461,6 +462,58 @@ pub fn resize_redraws_are_not_updates() {
     e.send(&w.id, "echo REAL_WORK");
     e.wait_log(&w.id, "\nREAL_WORK");
     e.wait_until("work → idle counted", || e.group(&g).activity_seq > base);
+}
+
+/// `agstew reload` nudges every restored PTY with SIGWINCH so full-screen apps repaint. That
+/// redraw made every live task look busy for a moment, so each reload lit the red dot of every
+/// group (one update per task) and could send Main a "went idle without reporting" event, with
+/// nothing new to see. It is a redraw, like a TUI resize: no update, no event.
+pub fn reload_redraws_are_not_updates() {
+    let e = E2e::new("reload-redraw");
+    let (g, s) = shell_group(&e);
+    let st = as_task(&g, &s, None);
+    // Prints on every SIGWINCH (portable: dash, unlike bash, does not redraw its prompt).
+    let w = e.spawn(
+        Some(st),
+        &["-t", "repaints", "--", "/bin/sh", "-c", "trap 'printf R' WINCH; while :; do sleep 0.1; done"],
+    );
+    let (g2, s2) = e.group_new("other", None, &["/bin/sh"]);
+    for t in [&s, &w.id, &s2] {
+        e.wait_task(t, "settled", |t| t.status == TaskStatus::Idle);
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    e.mark_group_seen(&g, u64::MAX);
+    e.mark_group_seen(&g2, u64::MAX);
+    let base = (e.group(&g).activity_seq, e.group(&g2).activity_seq);
+    let mail_before = e.peek(&s).len();
+
+    assert!(e.ok(&["reload"]).contains("sessions kept"));
+    // Longer than the idle threshold plus the idle-event quiet period.
+    let mut saw_redraw = false;
+    let until = Instant::now() + Duration::from_millis(8000);
+    while Instant::now() < until {
+        saw_redraw |= e.task(&w.id).status == TaskStatus::Running;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(saw_redraw, "the reload's SIGWINCH made the task repaint");
+    let (gi, gi2) = (e.group(&g), e.group(&g2));
+    assert_eq!(
+        (gi.activity_seq, gi2.activity_seq),
+        base,
+        "a reload redraw is not an update"
+    );
+    assert!(!gi.has_unseen_updates() && !gi2.has_unseen_updates());
+    assert_eq!(
+        e.peek(&s).len(),
+        mail_before,
+        "no idle fallback event for a reload redraw: {:?}",
+        e.peek(&s)
+    );
+
+    // Real work after the reload still counts.
+    e.send(&s, "echo AFTER_RELOAD");
+    e.wait_log(&s, "\nAFTER_RELOAD");
+    e.wait_until("work → idle counted", || e.group(&g).activity_seq > base.0);
 }
 
 /// A worker that works, then goes quiet without reporting, is one update (leaving `running`);

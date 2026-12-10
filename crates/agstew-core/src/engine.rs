@@ -2032,6 +2032,7 @@ impl StewardEngine {
                 }
                 None => None,
             };
+            let has_pty = pty.is_some();
             tasks.insert(
                 tid,
                 TaskRecord {
@@ -2043,7 +2044,9 @@ impl StewardEngine {
                     agent_pid: t.agent_pid,
                     busy_ms: 0,
                     observed_status: None,
-                    resized_at_ms: 0,
+                    // Restoring nudges every PTY with SIGWINCH so full-screen apps repaint; that
+                    // redraw is no update (no red dot, no idle event), like a TUI resize.
+                    resized_at_ms: if has_pty { now_ms() } else { 0 },
                     running_is_redraw: false,
                 },
             );
