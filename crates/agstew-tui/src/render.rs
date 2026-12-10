@@ -1129,9 +1129,18 @@ fn render_plus_card(frame: &mut Frame, rect: Rect) {
                 .add_modifier(Modifier::BOLD),
         ))]
     };
+    // Vertically centred in the content area; with an odd spare row the extra blank goes below
+    // (the optical centre sits slightly above the geometric one). The click target stays the
+    // whole card (`add_task_card_rect`).
+    let top = inner.height.saturating_sub(lines.len() as u16) / 2;
+    let area = Rect {
+        y: inner.y + top,
+        height: (lines.len() as u16).min(inner.height),
+        ..inner
+    };
     frame.render_widget(
         Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
-        inner,
+        area,
     );
 }
 
@@ -4457,6 +4466,36 @@ mod tests {
             handled_reason: (!open).then(|| "done by Main".to_string()),
             handled_at_ms: (!open).then_some(0),
         }
+    }
+
+    /// The `＋ New Task` card's content is centred vertically in its box at every card height
+    /// (4 content rows down to 1), never spilling out of it.
+    #[test]
+    fn plus_card_content_is_vertically_centred() {
+        let render = |h: u16| -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(20, h)).unwrap();
+            terminal
+                .draw(|f| render_plus_card(f, Rect { x: 0, y: 0, width: 20, height: h }))
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..h)
+                .map(|y| (0..20).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .collect()
+        };
+        // (card height, row of `＋`, row of `New Task`); rows 0 and h-1 are the border.
+        for (h, plus_row, text_row) in [(6u16, 2usize, 3usize), (5, 1, 2), (4, 1, 2), (3, 1, 1)] {
+            let rows = render(h);
+            let shown = rows.join("\n");
+            assert!(rows[0].starts_with('┌') && rows[h as usize - 1].starts_with('└'), "{shown}");
+            assert!(rows[plus_row].contains('＋'), "h={h}: ＋ not on row {plus_row}:\n{shown}");
+            assert!(rows[text_row].contains("New Task"), "h={h}: text not on row {text_row}:\n{shown}");
+            let content: Vec<usize> = (1..h as usize - 1).filter(|&r| !rows[r].trim_matches(|c| c == '│' || c == ' ').is_empty()).collect();
+            let blanks_above = content.first().unwrap() - 1;
+            let blanks_below = h as usize - 2 - content.last().unwrap();
+            assert!(blanks_above <= blanks_below && blanks_below - blanks_above <= 1, "h={h}: not centred:\n{shown}");
+        }
+        // Too small to draw anything inside: only the border, nothing overflows.
+        assert!(render(2).iter().all(|r| !r.contains('＋')));
     }
 
     #[test]
