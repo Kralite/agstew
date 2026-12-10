@@ -174,6 +174,10 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
             .find("When to spawn vs. do it yourself")
             .unwrap_or_else(|| panic!("{agent} steward guide lacks the delegation rule:\n{steward}"));
         for needle in [
+            "assess before you start. If the task holds two or more pieces of work that do not depend on each other, or you expect to keep working yourself for more than a few minutes in a row, spawn subtasks to run in parallel by default",
+            "keep to splitting the work, combining the results and making the judgment calls yourself",
+            "right after spawning, tell the user what you spawned",
+            "Do it yourself only when it takes just a few steps, or when each step strictly depends on the result of the one before",
             "Split by independently checkable deliverables",
             "A subtask sees only its `--prompt`",
             "`--worktree <name>` whenever subtasks may edit the same files",

@@ -2,6 +2,10 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## Unreleased
+
+- **Main delegates by default**: the steward guide (every agent) now tells Main to assess a task before it starts. Two or more independent pieces of work, or more than a few minutes of continuous work of its own, mean it spawns subtasks to run in parallel and keeps to splitting, combining and judging, telling you right away what it spawned; it does the work itself only when it takes just a few steps or each step strictly depends on the previous one.
+
 ## 0.1.4 - 2026-12-10
 
 - **Notification center** replaces the unseen-updates red dot. Notifications are explicit records in the daemon, raised only for what needs you: an *info* when a subtask's `done` report reaches Main or a task exits with a non-zero code before reporting done, a *decision* when a `blocked` question to Main stays unanswered for 10 minutes or when Main asks you with `agstew notify raise --kind decision`. Terminal output, idle/running changes, progress reports, normal exits, redraws and `agstew reload` no longer mark anything.
