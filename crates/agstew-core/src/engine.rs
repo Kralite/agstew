@@ -31,10 +31,12 @@ use tokio::sync::{broadcast, Notify};
 pub const DONE_SETTLE_MAX_MS: u64 = 60_000;
 
 /// Status-event poll period, and the thresholds for an `event=status status=idle` wake-up: a
-/// worker that was busy for at least `IDLE_EVENT_MIN_BUSY_MS` and then stayed quiet for
-/// `IDLE_EVENT_QUIET_MS` (or the idle threshold, if longer) without reporting.
+/// worker that produced output continuously (no gap longer than the idle threshold) for at
+/// least `IDLE_EVENT_MIN_BUSY_MS` and then stayed quiet for `IDLE_EVENT_QUIET_MS` (or the idle
+/// threshold, if longer) without reporting. A byte of output, a short burst or a periodic tick
+/// is not work worth waking Main for.
 pub const STATUS_POLL_MS: u64 = 500;
-const IDLE_EVENT_MIN_BUSY_MS: u64 = 2_000;
+const IDLE_EVENT_MIN_BUSY_MS: u64 = 10_000;
 const IDLE_EVENT_QUIET_MS: u64 = 5_000;
 /// A `running` phase starting this soon after a PTY resize is the program redrawing.
 const RESIZE_REDRAW_MS: u64 = 1_500;
@@ -74,8 +76,11 @@ struct TaskRecord {
     /// Process that registered `info.agent_id` from inside the pane (in-pane shim). `None` for
     /// agents launched directly as the task command, whose registration lives as long as the task.
     agent_pid: Option<u32>,
-    /// Time spent `Running` since the last idle event / report (drives `event=status` idle).
-    busy_ms: u64,
+    /// When the current (non-redraw) `running` phase was first seen; `0` outside one.
+    run_started_ms: u64,
+    /// A `running` phase with at least `IDLE_EVENT_MIN_BUSY_MS` of continuous output happened
+    /// since the last idle event / report: going quiet now earns Main an `event=status` idle.
+    idle_event_armed: bool,
     /// Status seen by the last status poll, to detect a task leaving `running`.
     observed_status: Option<TaskStatus>,
     /// When a client last changed this PTY's size (the program redraws in response).
@@ -1041,7 +1046,8 @@ impl StewardEngine {
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
-                busy_ms: 0,
+                run_started_ms: 0,
+                idle_event_armed: false,
                 observed_status: None,
                 resized_at_ms: 0,
                 running_is_redraw: false,
@@ -1249,7 +1255,8 @@ impl StewardEngine {
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
-                busy_ms: 0,
+                run_started_ms: 0,
+                idle_event_armed: false,
                 observed_status: None,
                 resized_at_ms: 0,
                 running_is_redraw: false,
@@ -1381,24 +1388,34 @@ impl StewardEngine {
                     )
                 };
                 let rec = guard.tasks.get_mut(&tid).expect("checked above");
+                let now = now_ms();
                 match status {
                     TaskStatus::Running => {
-                        if !rec.running_is_redraw {
-                            rec.busy_ms += STATUS_POLL_MS;
+                        if rec.running_is_redraw {
+                            continue;
+                        }
+                        if rec.run_started_ms == 0 {
+                            rec.run_started_ms = now;
+                        }
+                        // Continuous output so far: from the phase start to the last output.
+                        let last_output = now.saturating_sub(quiet);
+                        if last_output.saturating_sub(rec.run_started_ms) >= IDLE_EVENT_MIN_BUSY_MS {
+                            rec.idle_event_armed = true;
                         }
                         continue;
                     }
-                    TaskStatus::Idle => {}
+                    TaskStatus::Idle => rec.run_started_ms = 0,
                     // Reported (done / blocked): nothing to fall back on.
                     _ => {
-                        rec.busy_ms = 0;
+                        rec.run_started_ms = 0;
+                        rec.idle_event_armed = false;
                         continue;
                     }
                 }
-                if rec.busy_ms < IDLE_EVENT_MIN_BUSY_MS || quiet < quiet_needed {
+                if !rec.idle_event_armed || quiet < quiet_needed {
                     continue;
                 }
-                rec.busy_ms = 0;
+                rec.idle_event_armed = false;
                 let Some(to) = Self::nearest_live_ancestor(&guard, &group_id, parent.as_deref())
                     .or_else(|| guard.groups.get(&group_id).map(|g| g.steward_id.clone()))
                 else {
@@ -2383,7 +2400,8 @@ impl StewardEngine {
                     explicit_quiet_status_at_ms: t.explicit_quiet_status_at_ms,
                     pty,
                     agent_pid: t.agent_pid,
-                    busy_ms: 0,
+                    run_started_ms: 0,
+                    idle_event_armed: false,
                     observed_status: None,
                     // Restoring nudges every PTY with SIGWINCH so full-screen apps repaint; that
                     // redraw is no update (no red dot, no idle event), like a TUI resize.

@@ -11,7 +11,7 @@
 
 use crate::support::{as_task, runner::Test, E2e};
 use agstew_proto::{
-    MailboxKind, Notification, NotificationHandler, NotificationKind, NotificationSource, TaskStatus,
+    Notification, NotificationHandler, NotificationKind, NotificationSource, TaskStatus,
 };
 
 pub fn tests() -> Vec<Test> {
@@ -21,7 +21,7 @@ pub fn tests() -> Vec<Test> {
         unanswered_blocked_question_becomes_a_decision,
         cli_raise_list_ack_reopen_and_errors,
         resize_and_reload_redraws_raise_nothing,
-        idle_fallback_event_raises_no_notification,
+        idle_fallback_needs_ten_seconds_of_continuous_output,
         closing_tasks_and_groups_settles_their_notifications,
         reload_round_trip_with_older_daemons,
     ]
@@ -275,18 +275,46 @@ pub fn resize_and_reload_redraws_raise_nothing() {
     tab_unmarked(&e, "1:redraw", "after a reload");
 }
 
-/// Sources (none). A worker that works, then goes quiet without reporting, wakes Main with the
-/// daemon's fallback `event=status status=idle`; that is no notification for the user.
-pub fn idle_fallback_event_raises_no_notification() {
+/// Idle fallback. Main's `event=status status=idle` ("went idle without reporting") needs at
+/// least 10 s of continuous output first: one byte, a short burst and a periodic tick wake
+/// nobody; a worker that really worked does — and even that is no notification for the user.
+/// The long worker finishes last, so its event proves the others' would have come by then.
+pub fn idle_fallback_needs_ten_seconds_of_continuous_output() {
     let e = E2e::new("notify-idle-fallback");
     let (g, s) = shell_group(&e, "idle");
-    let w = e.spawn(
-        Some(as_task(&g, &s, None)),
-        &["-t", "busy", "--", "/bin/sh", "-c", "i=0; while [ $i -lt 8 ]; do echo tick$i; sleep 0.4; i=$((i+1)); done; exec sleep 60"],
+    let main = as_task(&g, &s, None);
+    let watch = e.spawn_bg(Some(main), &["watch", "--persistent"]);
+    e.wait_task(&s, "watcher attached", |t| t.waiting_on_mailbox);
+    let byte = e.spawn(Some(main), &["-t", "byte", "--", "/bin/sh", "-c", "printf x; exec sleep 60"]);
+    let burst = e.spawn(
+        Some(main),
+        &["-t", "burst", "--", "/bin/sh", "-c", "i=0; while [ $i -lt 12 ]; do echo b$i; sleep 0.25; i=$((i+1)); done; exec sleep 60"],
     );
-    e.wait_until("idle fallback event reached Main", || {
-        e.peek(&s).iter().any(|m| m.kind == MailboxKind::Status && m.from_task_id == w.id)
-    });
+    let ticks = e.spawn(
+        Some(main),
+        &["-t", "ticks", "--", "/bin/sh", "-c", "for i in 1 2 3; do printf t$i; sleep 2.2; done; exec sleep 60"],
+    );
+    let long = e.spawn(
+        Some(main),
+        &["-t", "long", "--", "/bin/sh", "-c", "i=0; while [ $i -lt 44 ]; do echo step$i; sleep 0.25; i=$((i+1)); done; echo LONG_FINAL; exec sleep 60"],
+    );
+    let line = watch.wait_line(&format!("event=status from={}", long.id));
+    assert!(line.contains("status=idle") && line.contains("LONG_FINAL"), "[idle/long] {line}");
+    for quiet in [&byte, &burst, &ticks] {
+        assert!(
+            !watch.lines().iter().any(|l| l.contains("event=status") && l.contains(&format!("from={}", quiet.id))),
+            "[idle/short] {} ({}) woke Main: {:#?}",
+            quiet.id,
+            quiet.title,
+            watch.lines()
+        );
+    }
+    assert_eq!(
+        watch.lines().iter().filter(|l| l.contains("event=status")).count(),
+        1,
+        "[idle/watch] only the long worker's event: {:#?}",
+        watch.lines()
+    );
     none_raised(&e, &g, "the idle fallback event");
 }
 

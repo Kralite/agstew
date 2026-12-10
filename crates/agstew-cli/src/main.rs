@@ -313,7 +313,7 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
     },
 
     /// Stream real-time single-line plain-text mailbox events (auto-exits 0 when watched subtasks close/exit so Claude `Monitor` terminates in lockstep)
-    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.\n\nEvents:\n  One line per event: reports (`status=working|blocked|done`), replies, `event=exited`, and `event=status status=idle` when a subtask that was busy goes quiet WITHOUT reporting (once per busy period; check `agstew logs <id> --tail 80`).")]
+    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.\n\nEvents:\n  One line per event: reports (`status=working|blocked|done`), replies, `event=exited`, and `event=status status=idle` when a subtask that produced output continuously for at least 10 s goes quiet WITHOUT reporting (once per busy period; a byte of output, a short burst or a periodic tick does not count; check `agstew logs <id> --tail 80`).")]
     Watch {
         /// Filter by WorkGroup ID (defaults to $AGSTEW_GROUP_ID if set)
         #[arg(long, short = 'g')]
