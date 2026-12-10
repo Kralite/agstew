@@ -190,7 +190,7 @@ stage() {
   local i
   for i in 1 2 3 4; do
     [ -z "$(releases_of "$tag")" ] || break
-    gh release create "$tag" --repo "$repo" --draft "${pre[@]}" --target "$commit" --title "$title" \
+    gh release create "$tag" --repo "$repo" --draft ${pre[@]+"${pre[@]}"} --target "$commit" --title "$title" \
       --notes-file "$work/notes.md" >/dev/null || sleep $((i * 2))
   done
   [ "$(releases_of "$tag" | grep -c .)" = 1 ] || die "could not create the draft for $tag"
