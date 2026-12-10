@@ -135,17 +135,25 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
             format!("{} · agy worker", sid(&agy.id)),
             format!("{} · oc worker", sid(&oc.id)),
             "⎇ feat-x".to_string(),
-            // Agent label at the start of each card's directory row (friendly adapter name).
-            "Claude Code · ".to_string(),
-            "Codex · ".to_string(),
-            "Antigravity · ".to_string(),
-            "OpenCode · ⎇ feat-x".to_string(),
-            "▲ BLOCK".to_string(),
+            // Agent label after each card's status tag (friendly adapter name).
+            " · Claude Code".to_string(),
+            " · Codex".to_string(),
+            " · OpenCode".to_string(),
+            "▲ BLOCK · Antigravity".to_string(),
             "need creds".to_string(),
             "New Task".to_string(),
         ] {
             assert!(t.contains(&needle), "missing {needle:?}:\n{}", t.text());
         }
+        // The directory row holds only the path (no agent label in front of it), and the
+        // latest command / summary sits on its own row below the status.
+        assert!(!t.contains("Codex · /") && !t.contains("Codex · ~"), "{}", t.text());
+        assert!(!t.contains("BLOCK · need creds"), "{}", t.text());
+        assert!(
+            t.lines().iter().any(|l| l.contains("│need creds")),
+            "summary on its own card row:\n{}",
+            t.text()
+        );
         // Session panes: steward home column + pinned codex, both showing live PTY content.
         assert!(t.contains(&format!("🏠 {} · Main", sid(&s))) && t.contains(&format!("📌 {} · codex worker", sid(&codex.id))), "{}", t.text());
         see(&mut t, &format!("[fake:claude] READY task={s} role=steward")).await;
@@ -165,7 +173,7 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         e.ok_as(Some(as_task(&g, &codex.id, Some(&s))), &["update", "--status", "done", "--summary", "all green"]);
         e.ok(&["inbox", "--task", &s]);
         until(&mut t, "done", |t| {
-            t.contains("✓ DONE") && t.contains("all green") && t.contains("1:alpha !1")
+            t.contains("✓ DONE · Codex") && t.contains("│all green") && t.contains("1:alpha !1")
         })
         .await;
         assert!(
@@ -469,6 +477,12 @@ pub fn drag_reorders_cards_splits_panes_and_resizes_columns() {
         let card_b = t.hit_map().cards.iter().find(|c| c.task_id == b).cloned().unwrap();
         let cs = t.hit_map().cards.iter().find(|c| c.task_id == s).unwrap().rect;
         let cb = card_b.rect;
+        // A plain shell task has no agent: its status row (3rd inside the box) shows only the
+        // status tag, with no dangling ` · ` separator.
+        let status_row = &t.lines()[(cb.y + 3) as usize];
+        let status_cell: String = status_row.chars().skip(cb.x as usize).take(cb.width as usize).collect();
+        assert!(status_cell.contains("● IDLE") || status_cell.contains("▶ RUN"), "{status_cell:?}");
+        assert!(!status_cell.contains(" · "), "{status_cell:?}");
         let before = e.group(&g).card_grid.rows.concat();
         t.drag((cb.x + cb.width / 2, cb.y + 3), (cs.x + 1, cs.y + 1)).await.unwrap();
         t.tick().await.unwrap();
