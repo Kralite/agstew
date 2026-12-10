@@ -23,6 +23,7 @@ pub fn tests() -> Vec<Test> {
         resize_and_reload_redraws_raise_nothing,
         idle_fallback_needs_ten_seconds_of_continuous_output,
         closing_tasks_and_groups_settles_their_notifications,
+        turned_off_nothing_is_raised_and_the_switch_persists,
         reload_round_trip_with_older_daemons,
     ]
 }
@@ -358,6 +359,83 @@ pub fn closing_tasks_and_groups_settles_their_notifications() {
     assert_eq!(e.notifications(&g, true).len(), 3, "[lifecycle/close-group] other groups untouched");
 }
 
+fn status_json(e: &E2e) -> serde_json::Value {
+    serde_json::from_str(&e.ok(&["notify", "status", "--json"])).expect("notify status --json")
+}
+
+/// The on/off switch (CLI side; the TUI side is in `tui`). On by default. Off: notifications
+/// already open are kept (listed, hidden from the TUI's markers), `raise` is refused with a clear
+/// error, and no source raises anything (a done report, a failed exit, a blocked question,
+/// whether asked before or while off); `list` and `status` say it is off. On again: nothing
+/// that happened while off is caught up on, new events notify again. The switch is kept in
+/// `~/.agstew/settings.json` and survives `agstew reload` and a daemon restart.
+pub fn turned_off_nothing_is_raised_and_the_switch_persists() {
+    let e = E2e::new("notify-off");
+    let (g, s) = shell_group(&e, "quiet");
+    let main = as_task(&g, &s, None);
+    let settings_file = e.home.join(".agstew").join("settings.json");
+    assert_eq!(e.ok(&["notify", "status"]).trim(), "notifications: on (0 open)", "[switch/default]");
+    assert_eq!(status_json(&e), serde_json::json!({"enabled": true, "open": 0}), "[switch/default]");
+
+    // Open before turning off (kept), and a question whose clock runs before turning off.
+    e.ok_as(Some(main), &["notify", "raise", "-k", "decision", "Kept while off"]);
+    e.set_blocked_escalation(600_000);
+    let ask = |title: &str| {
+        let script = e.script(&format!("{title}.sh"), &format!("agstew report --status blocked \"{title}?\"\nexec sleep 60"));
+        let t = e.spawn(Some(main), &["-t", title, "--", "/bin/sh", &script]);
+        e.wait_task(&t.id, &format!("{title} blocked"), |t| t.status == TaskStatus::Blocked);
+        t
+    };
+    ask("early");
+    let off = e.ok(&["notify", "off"]);
+    assert!(off.starts_with("notifications: off") && off.contains("1 open, kept hidden"), "[switch/off] {off}");
+    assert_eq!(status_json(&e), serde_json::json!({"enabled": false, "open": 1}), "[switch/status]");
+    let file = std::fs::read_to_string(&settings_file).expect("[switch/persist] settings file written");
+    assert!(file.contains("\"notifications_enabled\": false"), "[switch/persist] {file}");
+    let l = e.ok(&["notify", "list"]);
+    assert!(l.starts_with("notifications: off") && l.contains("#1\t") && l.contains("Kept while off"), "[cli/list] {l}");
+    let top = e.ok(&["screenshot", "--size", "140x30"]).lines().next().unwrap_or_default().to_string();
+    assert!(top.contains(" 🔕 ") && !top.contains("🔔") && !top.contains("1:quiet !"), "[display/off] {top}");
+
+    // `raise` is refused, not dropped silently.
+    let r = e.run_as(Some(main), &["notify", "raise", "-k", "decision", "Anyone there?"]);
+    assert_eq!(r.code, Some(1), "[switch/raise] exit 1: {r:?}");
+    assert!(r.stderr.contains("not raised: the user turned notifications off"), "[switch/raise] {r:?}");
+
+    // Every source while off: a done report, a failed exit, a blocked question past the limit.
+    e.set_blocked_escalation(1500);
+    let w = e.spawn(Some(main), &["-t", "worker", "--", "/bin/sh"]);
+    e.ok_as(Some(as_task(&g, &w.id, Some(&s))), &["report", "-s", "done", "done while off"]);
+    let bad = e.spawn(Some(main), &["-t", "bad", "--", "/bin/sh", "-c", "echo BOOM; exit 7"]);
+    e.wait_task(&bad.id, "exit 7 recorded", |t| t.exit_code == Some(7));
+    ask("late");
+    // Escalation is the one timed source: wait well past the limit (several status polls).
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let n = e.notifications(&g, true);
+    assert_eq!(n.len(), 1, "[source/off] nothing raised while off: {n:#?}");
+
+    // On again: nothing is caught up on (neither question escalates), new events notify.
+    assert_eq!(e.ok(&["notify", "on"]).trim(), "notifications: on (1 open)", "[switch/on]");
+    assert!(!e.ok(&["notify", "list"]).contains("notifications: off"), "[cli/list] on");
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let n = e.notifications(&g, true);
+    assert_eq!(n.len(), 1, "[switch/on] no catch-up for what happened while off: {n:#?}");
+    e.ok_as(Some(as_task(&g, &w.id, Some(&s))), &["report", "-s", "done", "done after on"]);
+    e.ok_as(Some(main), &["notify", "raise", "Raised again"]);
+    let titles: Vec<String> = e.notifications(&g, true).into_iter().map(|n| n.title).collect();
+    assert_eq!(titles, ["Kept while off", "done after on", "Raised again"], "[switch/on]");
+
+    // Kept across `agstew reload` and a daemon restart (the settings file).
+    e.ok(&["notify", "off"]);
+    assert!(e.ok(&["reload"]).contains("sessions kept"));
+    assert_eq!(status_json(&e)["enabled"], false, "[switch/reload]");
+    e.ok(&["daemon", "stop"]);
+    assert_eq!(status_json(&e)["enabled"], false, "[switch/restart] a new daemon reads the file");
+    e.ok(&["notify", "on"]);
+    e.ok(&["daemon", "stop"]);
+    assert_eq!(status_json(&e)["enabled"], true, "[switch/restart]");
+}
+
 /// Persistence across binaries. Set `AGSTEW_E2E_OLD_BINS` to `:`-separated older `agstew`
 /// builds (e.g. 0.1.3 and the build before notifications) to run it; skipped otherwise. For
 /// each: a daemon started by the old build, with groups, tasks and old unseen-update state,
@@ -402,6 +480,7 @@ pub fn reload_round_trip_with_older_daemons() {
         e.wait_log(&w.id, "\nUPGRADED_4");
         e.ok_as(Some(as_task("g1", "g1.t1", None)), &["notify", "raise", "-k", "decision", "After upgrade"]);
         e.ok(&["notify", "ack", "1", "--by", "steward", "--reason", "fine"]);
+        e.ok(&["notify", "off"]);
 
         // Down: the old build takes the new hand-off.
         let down = run_old(&["reload"]);
@@ -415,5 +494,6 @@ pub fn reload_round_trip_with_older_daemons() {
         assert!(e.ok(&["reload"]).contains("sessions kept"), "[persist/re-upgrade] {old}");
         assert_eq!(e.ok(&["daemon", "status"]), before, "[persist/re-upgrade] {old}");
         assert!(e.notifications("g1", true).is_empty(), "[persist/re-upgrade] {old}: the old build dropped them");
+        assert_eq!(status_json(&e)["enabled"], false, "[persist/re-upgrade] {old}: still off (settings file)");
     }
 }

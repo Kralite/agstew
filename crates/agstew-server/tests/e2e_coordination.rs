@@ -223,7 +223,7 @@ async fn e2e_daemon_detach_mailbox_watch_wait_logs_layout_and_worktree() {
         })
         .await
         .unwrap();
-    if let RpcResponse::State { groups } = client2
+    if let RpcResponse::State { groups, .. } = client2
         .request(&RpcRequest::GetState {
             group_id: Some(group_id.clone()),
         })
@@ -370,7 +370,7 @@ async fn e2e_daemon_detach_mailbox_watch_wait_logs_layout_and_worktree() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    if let RpcResponse::State { groups } = client2
+    if let RpcResponse::State { groups, .. } = client2
         .request(&RpcRequest::GetState {
             group_id: Some(group_id.clone()),
         })

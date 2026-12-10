@@ -356,6 +356,9 @@ pub struct UiPreferences {
     pub auto_copy_selection: bool,
     /// Mirror of `DaemonSettings::pin_new_tasks`.
     pub pin_new_tasks: bool,
+    /// Mirror of `DaemonSettings::notifications_enabled`: off hides every marker (tabs, cards,
+    /// the bell's count) and shows a muted bell.
+    pub notifications_enabled: bool,
 }
 
 impl Default for UiPreferences {
@@ -365,6 +368,7 @@ impl Default for UiPreferences {
             mouse_wheel_always_scrollback: false,
             auto_copy_selection: true,
             pin_new_tasks: true,
+            notifications_enabled: true,
         }
     }
 }
@@ -652,6 +656,8 @@ pub struct HitMap {
     /// Notification center: popup, its Open / Handled tabs and its rows (by notification id).
     pub notif_popup_rect: Option<Rect>,
     pub notif_tab_rects: Vec<(bool, Rect)>,
+    /// The notification center's on/off switch.
+    pub notif_switch_rect: Option<Rect>,
     pub notif_row_rects: Vec<(u64, Rect)>,
     pub notif_list_rect: Option<Rect>,
     pub notif_detail_rect: Option<Rect>,
@@ -800,8 +806,8 @@ pub fn brand_label(avail: u16, tabs_w: u16) -> String {
 
 /// A group tab's label without the info dot, as `(" <n>:<name>", "[ !decisions] ")`; the dot
 /// goes between the two.
-fn group_tab_parts(idx: usize, g: &WorkGroupInfo) -> (String, String) {
-    let decisions = g.open_decisions();
+fn group_tab_parts(idx: usize, g: &WorkGroupInfo, notifications: bool) -> (String, String) {
+    let decisions = if notifications { g.open_decisions() } else { 0 };
     let badge = if decisions > 0 {
         format!(" !{decisions} ")
     } else {
@@ -810,8 +816,12 @@ fn group_tab_parts(idx: usize, g: &WorkGroupInfo) -> (String, String) {
     (format!(" {}:{}", idx + 1, g.name), badge)
 }
 
-/// The top bar's notification button: `" 🔔 N "`, or `" 🔔 "` with nothing open.
-pub fn bell_label(groups: &[WorkGroupInfo]) -> String {
+/// The top bar's notification button: `" 🔔 N "`, `" 🔔 "` with nothing open, or a muted
+/// `" 🔕 "` when the user turned notifications off (no count).
+pub fn bell_label(groups: &[WorkGroupInfo], notifications: bool) -> String {
+    if !notifications {
+        return " 🔕 ".to_string();
+    }
     let open: usize = groups.iter().map(|g| g.open_infos() + g.open_decisions()).sum();
     if open == 0 {
         " 🔔 ".to_string()
@@ -828,7 +838,8 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
         .x
         .saturating_add(area.width.saturating_sub(detach_w + 1));
     // Notification bell, left of the detach button.
-    let bell = bell_label(view.groups);
+    let notifications = view.prefs.notifications_enabled;
+    let bell = bell_label(view.groups, notifications);
     let bell_w = display_width(&bell) as u16;
     if area.width > detach_w + bell_w + 24 {
         let rect = Rect {
@@ -837,8 +848,8 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
             width: bell_w,
             height: 1,
         };
-        let any_decision = view.groups.iter().any(|g| g.open_decisions() > 0);
-        let any_open = any_decision || view.groups.iter().any(|g| g.open_infos() > 0);
+        let any_decision = notifications && view.groups.iter().any(|g| g.open_decisions() > 0);
+        let any_open = any_decision || (notifications && view.groups.iter().any(|g| g.open_infos() > 0));
         let style = if any_decision {
             Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)
         } else if any_open {
@@ -880,7 +891,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
         .iter()
         .enumerate()
         .map(|(idx, g)| {
-            let (name, badge) = group_tab_parts(idx, g);
+            let (name, badge) = group_tab_parts(idx, g, notifications);
             (display_width(&name) + display_width(&badge)) as u16 + 1
         })
         .sum::<u16>()
@@ -898,12 +909,13 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
     x_cursor += 1;
 
     for (idx, g) in view.groups.iter().enumerate() {
-        let (name, badge) = group_tab_parts(idx, g);
+        let (name, badge) = group_tab_parts(idx, g, notifications);
         let dot_w = display_width(TAB_UNSEEN_DOT) as u16;
         let base_w = (display_width(&name) + display_width(&badge)) as u16;
         // Red dot for open infos (an open decision shows `!N` instead); dropped rather than
         // pushing the group's name off a full tab bar.
-        let show_dot = g.open_decisions() == 0
+        let show_dot = notifications
+            && g.open_decisions() == 0
             && g.open_infos() > 0
             && x_cursor + base_w + dot_w <= left_limit;
         let width = base_w + if show_dot { dot_w } else { 0 };
@@ -1266,7 +1278,8 @@ fn render_single_card(
     let marker = view
         .groups
         .get(view.active_group_idx)
-        .and_then(|g| g.task_open_kind(&task.id));
+        .and_then(|g| g.task_open_kind(&task.id))
+        .filter(|_| view.prefs.notifications_enabled);
     if let Some(kind) = marker.filter(|_| title_w > 4) {
         let glyph = if kind == NotificationKind::Decision { "! " } else { "● " };
         frame.render_widget(
@@ -2249,7 +2262,7 @@ fn keybindings_lines() -> Vec<Line<'static>> {
         row("Tab / S-Tab / 1-9", "Switch WorkGroup"),
         row("^B g / ^B G", "New / Rename WorkGroup"),
         row("? / S  (F1 / F2)", "Shortcuts / Settings"),
-        row("m (F3) or click 🔔", "Notifications (● info, !N decisions)"),
+        row("m (F3) or click 🔔", "Notifications (● info, !N decisions; o inside: on/off)"),
         row("^B q  or  click ⎋", "Detach (sessions keep running)"),
         Line::from(""),
         head("Task cards"),
@@ -2296,9 +2309,15 @@ pub fn format_age(at_ms: u64) -> String {
     }
 }
 
-const NOTIF_HINT_OPEN: &str =
-    " ↑↓ select · Enter go to task · Space handled · a all infos handled · Tab Handled · Esc";
-const NOTIF_HINT_HANDLED: &str = " ↑↓ select · Enter go to task · u reopen · Tab Open · Esc";
+/// The center's key hint; `o` names what it does now (turn notifications off, or on).
+fn notif_hint(handled_tab: bool, notifications: bool) -> String {
+    let o = if notifications { "o turn off" } else { "o turn on" };
+    if handled_tab {
+        format!(" ↑↓ select · Enter go to task · u reopen · Tab Open · {o} · Esc")
+    } else {
+        format!(" ↑↓ select · Enter go to task · Space handled · a all infos handled · Tab Handled · {o} · Esc")
+    }
+}
 
 /// Notification center: Open / Handled tabs, the list grouped by WorkGroup, and the selected
 /// notification's full text below it.
@@ -2355,11 +2374,37 @@ fn render_notifications(
         hit.notif_tab_rects.push((handled, r));
         x += w + 1;
     }
+    // Right of the pages: the on/off switch (a click flips it, like `o`).
+    let notifications = view.prefs.notifications_enabled;
+    let switch = if notifications { " 🔔 On " } else { " 🔕 Off " };
+    let sw = display_width(switch) as u16;
+    if inner.x + inner.width > x + sw + 1 {
+        let r = Rect { x: inner.x + inner.width - sw - 1, y: inner.y, width: sw, height: 1 };
+        let style = if notifications {
+            Style::default().fg(th().surface_fg).bg(th().button_bg)
+        } else {
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)
+        };
+        frame.render_widget(Paragraph::new(Span::styled(switch, style)), r);
+        hit.notif_switch_rect = Some(r);
+    }
+    if !notifications {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_str(
+                    " Notifications are off: nothing new is raised and no markers show. o turns them on.",
+                    inner.width as usize,
+                ),
+                Style::default().fg(Color::Yellow),
+            )),
+            Rect { y: inner.y + 1, height: 1, ..inner },
+        );
+    }
 
     let footer = Rect { y: inner.y + inner.height - 1, height: 1, ..inner };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_str(if panel.handled_tab { NOTIF_HINT_HANDLED } else { NOTIF_HINT_OPEN }, inner.width as usize),
+            truncate_str(&notif_hint(panel.handled_tab, notifications), inner.width as usize),
             Style::default().fg(th().muted),
         )),
         footer,
@@ -3091,6 +3136,10 @@ fn render_modal(
                 format!(
                     "Pin New Tasks by Default           < {} >",
                     if prefs.pin_new_tasks { "On" } else { "Off" }
+                ),
+                format!(
+                    "Notifications                      < {} >",
+                    if prefs.notifications_enabled { "On" } else { "Off" }
                 ),
                 "Clear Active Text Selection        [ Enter ]".to_string(),
             ];
@@ -4377,7 +4426,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, g)| {
-                let (name, badge) = group_tab_parts(i, g);
+                let (name, badge) = group_tab_parts(i, g, true);
                 (display_width(&name) + display_width(&badge)) as u16 + 1
             })
             .sum::<u16>()

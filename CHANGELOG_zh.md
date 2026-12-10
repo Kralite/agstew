@@ -5,6 +5,8 @@
 ## 未发布
 
 - **Main 默认派子任务**：steward 指南（所有 Agent）现在要求 Main 开工前先评估：任务包含两块以上互不依赖的工作，或预计自己要连续工作超过几分钟时，默认先派子任务并行，自己只做拆分、汇总和判断，并在派出后立即告诉你派了什么；只有几步就能完成、或后一步严格依赖前一步结果时才自己做。
+- **通知可以关闭**：Settings → *Notifications*、通知中心内按 `o`（按键提示和 `🔔 On` / `🔕 Off` 开关会显示当前状态），或 `agstew notify off` / `on` / `status`。一个开关对所有工作组生效。关闭期间不产生任何通知（done 汇报、失败退出、未答复的 `blocked` 问题），`agstew notify raise` 会失败并提示 "not raised: the user turned notifications off"（Main 的指南要求它此时改在对话里询问），TUI 不显示标记，只保留一个弱化的 `🔕`，单击仍可打开通知中心。已有的未处理通知保留、隐藏，重新打开后再次显示；关闭期间发生的事不会补发。关闭时 `agstew notify list` 第一行为 `notifications: off`。
+- **设置在重启 Daemon 后保留**：Daemon 设置（主题、静默阈值、Pin 默认值、通知开关）保存在 `~/.agstew/settings.json`，因此重启 Daemon 和升级后都保留，不再只在 `agstew reload` 时保留。
 
 ## 0.1.4 - 2026-12-10
 

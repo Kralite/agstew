@@ -482,6 +482,11 @@ pub struct DaemonSettings {
     /// long becomes a `decision` notification for the user. `0` turns it off.
     #[serde(default = "default_blocked_escalation_ms")]
     pub blocked_escalation_ms: u64,
+    /// Notifications for the user (the 🔔 center). Off: nothing raises new ones (done reports,
+    /// failed exits, unanswered `blocked` questions; `agstew notify raise` is refused), and the
+    /// TUI shows no markers; the ones already open are kept, hidden, for when it is on again.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 fn default_blocked_escalation_ms() -> u64 {
@@ -500,6 +505,7 @@ impl Default for DaemonSettings {
             theme: default_theme(),
             pin_new_tasks: true,
             blocked_escalation_ms: default_blocked_escalation_ms(),
+            notifications_enabled: true,
         }
     }
 }
@@ -678,6 +684,9 @@ pub enum RpcRequest {
         /// See `DaemonSettings::blocked_escalation_ms`.
         #[serde(default)]
         blocked_escalation_ms: Option<u64>,
+        /// See `DaemonSettings::notifications_enabled`.
+        #[serde(default)]
+        notifications_enabled: Option<bool>,
     },
     SetPin {
         task_id: TaskId,
@@ -877,6 +886,10 @@ pub enum RpcResponse {
     Pong,
     State {
         groups: Vec<WorkGroupInfo>,
+        /// `DaemonSettings::notifications_enabled`, so clients follow a change made elsewhere
+        /// (CLI, another TUI) with the state they already poll. Absent from older daemons: on.
+        #[serde(default = "default_true")]
+        notifications_enabled: bool,
     },
     GroupCreated {
         group: WorkGroupInfo,

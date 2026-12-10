@@ -31,12 +31,23 @@ struct RestartRequest {
 }
 
 pub async fn run_uds_daemon(socket_path: PathBuf) -> Result<()> {
-    run_uds_daemon_with_resume(socket_path, None).await
+    run_uds_daemon_with_resume(socket_path, None, None).await
+}
+
+/// The user's settings file, `~/.agstew/settings.json` (the `agstew daemon` keeps its settings
+/// there; see [`StewardEngine::use_settings_file`]).
+pub fn default_settings_path() -> PathBuf {
+    agstew_core::agents::submit::default_home_dir().join(".agstew").join("settings.json")
 }
 
 /// Run the daemon; with `resume`, first rebuild state (and re-attach PTYs) from a live-restart
-/// hand-off file written by the previous daemon process.
-pub async fn run_uds_daemon_with_resume(socket_path: PathBuf, resume: Option<PathBuf>) -> Result<()> {
+/// hand-off file written by the previous daemon process. With `settings_file`, settings are
+/// read from it at start and written to it on every change (without, they live in memory only).
+pub async fn run_uds_daemon_with_resume(
+    socket_path: PathBuf,
+    resume: Option<PathBuf>,
+    settings_file: Option<PathBuf>,
+) -> Result<()> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create socket parent dir {:?}", parent))?;
@@ -61,17 +72,22 @@ pub async fn run_uds_daemon_with_resume(socket_path: PathBuf, resume: Option<Pat
     );
 
     let engine = StewardEngine::new(socket_path.clone());
+    let mut restored = false;
     if let Some(path) = resume {
         let outcome = std::fs::read(&path)
             .map_err(anyhow::Error::from)
             .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
             .and_then(|h| engine.import_handoff(h));
         let _ = std::fs::remove_file(&path);
+        restored = outcome.is_ok();
         let msg = match outcome {
             Ok(()) => "live restart: state and sessions restored".to_string(),
             Err(err) => format!("live restart: could not restore state: {err:#}"),
         };
         append_log(&socket_path, LogFileKind::Daemon, "INFO", &msg);
+    }
+    if let Some(path) = settings_file {
+        engine.use_settings_file(path, restored);
     }
     let shutdown = Arc::new(Notify::new());
     let restart = Arc::new(RestartRequest::default());
@@ -368,6 +384,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
             RpcRequest::Ping => Ok(RpcResponse::Pong),
             RpcRequest::GetState { group_id } => Ok(RpcResponse::State {
                 groups: engine.get_state(group_id.as_deref()),
+                notifications_enabled: engine.notifications_enabled(),
             }),
             RpcRequest::CreateGroup(params) => Ok(RpcResponse::GroupCreated {
                 group: engine.create_group(params)?,
@@ -474,20 +491,20 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
             }),
             RpcRequest::UpdateSettings {
                 idle_threshold_ms,
-                group_id,
-                preferred_card_rows,
+                group_id: _,
+                preferred_card_rows: _,
                 theme,
                 pin_new_tasks,
                 blocked_escalation_ms,
+                notifications_enabled,
             } => Ok(RpcResponse::Settings {
-                settings: engine.update_settings(
+                settings: engine.update_settings(agstew_core::engine::SettingsChange {
                     idle_threshold_ms,
-                    group_id.as_deref(),
-                    preferred_card_rows,
                     theme,
                     pin_new_tasks,
                     blocked_escalation_ms,
-                )?,
+                    notifications_enabled,
+                })?,
             }),
             RpcRequest::SetPin { task_id, pinned } => Ok(RpcResponse::TaskUpdated {
                 task: engine.set_pin(&task_id, pinned)?,

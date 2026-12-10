@@ -407,6 +407,7 @@ impl E2e {
             theme: None,
             pin_new_tasks: None,
             blocked_escalation_ms: Some(ms),
+            notifications_enabled: None,
         });
         assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
     }

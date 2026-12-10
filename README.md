@@ -130,6 +130,7 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - The tab shows `●` for open infos and `!N` for N open decisions, the task's card shows the same marker, and the `🔔 N` bell left of `⎋` counts every group. Switching to a group does not clear them.
 - The notification center (`m`, `F3` or click `🔔`) groups open notifications by WorkGroup with decisions first and shows the selected one in full. `Enter` goes to the task, `Space` marks it handled, `a` marks every info handled, `Tab` shows the Handled page (who handled it and why), `u` reopens. An info counts as handled once you have selected it; a decision only when you say so.
 - Answering a blocked question (`reply`, `send`), closing a task or closing a group settles its notifications automatically, with the reason recorded and a way to reopen.
+- **Too much?** Turn notifications off: Settings → *Notifications*, `o` in the center, or `agstew notify off`. Nothing new is raised and no markers show (a muted `🔕` stays); the open ones are kept for when you turn them back on, and Main is told to ask in chat instead. The switch is kept in `~/.agstew/settings.json`.
 - `agstew notify list` / `raise` / `ack` / `reopen` do the same from the CLI (`--json` for scripts); Main's injected guide uses `raise` and `ack`. Details: [docs/coordination-and-agents.md](./docs/coordination-and-agents.md#notifications-for-the-user).
 
 ![Notification center: the Open page lists shop-api's decision "Ship the order API refactor behind a feature flag?" (selected, from t2) above an info "README updated" from t4, then web-ui's info "Dark mode shipped"; below, the decision's full text with its two options; the tab bar shows shop-api !1 and web-ui ●](./docs/images/notifications.svg)
@@ -196,7 +197,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew status` / `inbox` / `logs <id> --tail 30` | Plain-text status, unread mail, ANSI-stripped output tail |
 | `agstew screenshot [-g <group>] [-f text\|ansi\|svg] [-o <file>] [ACTION…]` | Capture the TUI without a terminal: read-only by default; actions (`key:C-b c`, `click:@text`, `wait:<text>` …) drive it for real to capture dialogs and menus |
 | `agstew reply <id> "<msg>"` / `send <id> "<text>"` | Answer a blocked subtask / type into a live task and submit |
-| `agstew notify list` / `raise [-k decision] "<title>" ["<details>"]` / `ack <id> [--reason …]` / `reopen <id>` | List, raise, mark handled and reopen notifications for the user |
+| `agstew notify list` / `raise [-k decision] "<title>" ["<details>"]` / `ack <id> [--reason …]` / `reopen <id>` / `on` / `off` / `status` | List, raise, mark handled and reopen notifications for the user; turn them on or off |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | Session and layout control, close a subtask |
 | `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | Your preferences for agents (global / this project), added to every new task's guide |
 | `agstew agents` / `context` / `install` | List adapters, print the injected guide, optional manual install |

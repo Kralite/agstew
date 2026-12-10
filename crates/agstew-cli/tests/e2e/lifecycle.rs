@@ -238,6 +238,10 @@ pub fn help_contract_covers_every_subcommand() {
         (&["prefs", "clear"], &[".bak"]),
         (&["notify", "raise"], &["--kind", "--task", "$AGSTEW_TASK_ID"]),
         (&["notify", "resolve"], &["--by", "--reason"]),
+        (&["notify"], &["agstew notify off", "agstew notify status", "~/.agstew/settings.json", "notifications: off"]),
+        (&["notify", "off"], &["--json"]),
+        (&["notify", "on"], &["--json"]),
+        (&["notify", "status"], &["\"enabled\": bool"]),
     ];
     for (sub, needles) in cases {
         let mut args: Vec<&str> = sub.to_vec();

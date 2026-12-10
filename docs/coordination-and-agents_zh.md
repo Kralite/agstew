@@ -57,7 +57,16 @@ agstew notify raise [-k info|decision] [--task <id>] "<标题>" ["<详情>"]
 agstew notify ack <id>... [--by user|steward] [--reason "<理由>"]
                                        # 即 `resolve`；在任务内 --by 默认为 steward，此时必须给出 --reason
 agstew notify reopen <id>...
+agstew notify status | on | off [--json]   # 见下面的开关
 ```
+
+**关闭通知。** 对所有工作组生效的同一个开关，默认打开：`agstew notify off` / `on`、TUI 设置里的 *Notifications* 一行，或通知中心内按 `o`。关闭期间：
+- 上表中的任何来源都不产生通知；关闭前或关闭期间提出的 blocked 问题之后也不会升级，重新打开通知不会补发关闭期间发生的事；
+- `agstew notify raise` 以退出码 1 失败，提示 `not raised: the user turned notifications off (…); tell the user in the chat instead`，主任务指南要求 Main 此时只在对话里询问；
+- 已有的未处理通知保留，不清空。TUI 隐藏它们的标记、显示弱化的 `🔕`；通知中心仍列出它们，也可以照常处理。重新打开后它们再次显示，因为它们仍未处理。如果清空，就等于替用户把尚未决定的 decision 标成已处理；
+- `agstew notify status` 输出 `notifications: off …`（`--json`：`{"enabled": false, "open": N}`），`agstew notify list` 第一行是 `notifications: off`（其 `--json` 输出不变）。
+
+开关是 Daemon 设置，和 TUI 的其他 Daemon 设置（主题、静默阈值、Pin 默认值）一起保存在 `~/.agstew/settings.json`，因此 `agstew reload`、重启 Daemon 和升级后都保持；热重载经过不认识该设置的旧版本时也会保留。
 
 id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以退出码 1 失败，整批都不做改动。主任务指南要求 Main 在需要用户做决定时发起一条 decision，事情解决后用 `ack` 附理由处理；done 汇报、未答复的问题和失败退出会自动产生通知，Main 不必重复。
 

@@ -193,7 +193,10 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
             steward.contains("agstew notify raise --kind decision \"<one-line question>\"")
                 && steward.contains("agstew notify ack <id> --reason")
                 && steward.contains("`agstew notify list` shows the ids")
-                && steward.contains("so do not raise those again"),
+                && steward.contains("so do not raise those again")
+                && steward.contains(
+                    "If the user has turned notifications off, `raise` fails with \"not raised: the user turned notifications off\": then ask only in the chat."
+                ),
             "{agent} steward guide lacks the notification sentence:\n{steward}"
         );
         let worker = context(&e, agent, &g, "g1.t9", Some(&s));

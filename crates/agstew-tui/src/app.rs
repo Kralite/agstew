@@ -119,6 +119,7 @@ impl TuiApp {
             prefs.idle_threshold_ms = settings.idle_threshold_ms;
             set_theme(&settings.theme);
             prefs.pin_new_tasks = settings.pin_new_tasks;
+            prefs.notifications_enabled = settings.notifications_enabled;
         }
 
         let mut groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
@@ -181,7 +182,7 @@ impl TuiApp {
             .request_raw(&RpcRequest::GetState { group_id: None })
             .await?
         {
-            RpcResponse::State { groups } => Ok(groups),
+            RpcResponse::State { groups, .. } => Ok(groups),
             _ => Ok(Vec::new()),
         }
     }
@@ -574,6 +575,9 @@ impl TuiApp {
                     .collect();
                 self.resolve_notifications_by_user(ids).await;
             }
+            KeyCode::Char('o') => {
+                self.set_notifications_enabled(!self.prefs.notifications_enabled).await;
+            }
             KeyCode::Char('u') => {
                 if let Some(n) = panel.selected().filter(|n| !n.is_open()) {
                     let id = n.id;
@@ -605,6 +609,10 @@ impl TuiApp {
         let (x, y) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.last_hit.notif_switch_rect.is_some_and(|r| rect_contains(r, x, y)) {
+                    self.set_notifications_enabled(!self.prefs.notifications_enabled).await;
+                    return Ok(());
+                }
                 if let Some(&(handled, _)) = self
                     .last_hit
                     .notif_tab_rects
@@ -668,10 +676,12 @@ impl TuiApp {
     }
 
     async fn refresh_state_and_screens(&mut self) -> Result<()> {
-        if let Some(RpcResponse::State { groups }) =
+        if let Some(RpcResponse::State { groups, notifications_enabled }) =
             self.rpc(&RpcRequest::GetState { group_id: None }).await
         {
             self.groups = groups;
+            // Follows a change made elsewhere (`agstew notify on|off`, another TUI).
+            self.prefs.notifications_enabled = notifications_enabled;
         }
         if self.groups.is_empty() {
             self.active_group_idx = 0;
@@ -1537,6 +1547,7 @@ impl TuiApp {
                         theme: Some(next.id.to_string()),
                         pin_new_tasks: None,
                         blocked_escalation_ms: None,
+                        notifications_enabled: None,
                     })
                     .await;
             }
@@ -1558,6 +1569,7 @@ impl TuiApp {
                         theme: None,
                         pin_new_tasks: None,
                         blocked_escalation_ms: None,
+                        notifications_enabled: None,
                     })
                     .await;
             }
@@ -1579,16 +1591,41 @@ impl TuiApp {
                         theme: None,
                         pin_new_tasks: Some(self.prefs.pin_new_tasks),
                         blocked_escalation_ms: None,
+                        notifications_enabled: None,
                     })
                     .await;
             }
-            5 => {
+            5 => self.set_notifications_enabled(!self.prefs.notifications_enabled).await,
+            6 => {
                 self.selection = None;
                 self.status_notice = Some("Selection cleared".to_string());
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Turn notifications on or off for everyone (a daemon setting, like the Settings row).
+    async fn set_notifications_enabled(&mut self, on: bool) {
+        let resp = self
+            .rpc(&RpcRequest::UpdateSettings {
+                idle_threshold_ms: None,
+                group_id: None,
+                preferred_card_rows: None,
+                theme: None,
+                pin_new_tasks: None,
+                blocked_escalation_ms: None,
+                notifications_enabled: Some(on),
+            })
+            .await;
+        if let Some(RpcResponse::Settings { settings }) = resp {
+            self.prefs.notifications_enabled = settings.notifications_enabled;
+            self.status_notice = Some(if settings.notifications_enabled {
+                "Notifications on".to_string()
+            } else {
+                "Notifications off: no new ones, no markers (o in the center, or Settings, turns them on)".to_string()
+            });
+        }
     }
 
     /// Mouse handling inside the page layout popup: drag mini panes to rearrange sessions across
@@ -3010,7 +3047,7 @@ const SESSION_MIN_RESIZE_HEIGHT: u16 = crate::render::SESSION_MIN_BOX_HEIGHT;
 
 /// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
 /// clear selection).
-const SETTINGS_ROWS: usize = 6;
+const SETTINGS_ROWS: usize = 7;
 
 /// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
 /// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.

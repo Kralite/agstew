@@ -57,7 +57,16 @@ agstew notify raise [-k info|decision] [--task <id>] "<title>" ["<details>"]
 agstew notify ack <id>... [--by user|steward] [--reason "<why>"]
                                        # alias of `resolve`; inside a task --by defaults to steward, which needs --reason
 agstew notify reopen <id>...
+agstew notify status | on | off [--json]   # the switch below
 ```
+
+**Turning notifications off.** One switch for every WorkGroup, on by default: `agstew notify off` / `on`, the TUI's Settings row *Notifications*, or `o` in the notification center. While it is off:
+- no source in the table above raises anything; a blocked question asked before or while off never escalates later, and turning notifications on does not catch up on what happened in between;
+- `agstew notify raise` fails with exit code 1 and `not raised: the user turned notifications off (…); tell the user in the chat instead`, and the steward guide tells Main to ask only in the chat then;
+- the notifications already open are kept, not cleared. The TUI hides their markers and shows a muted `🔕`; the center still lists them and they can still be handled. They show again once notifications are on, because they are still unanswered. Clearing them would have marked undecided decisions handled on the user's behalf;
+- `agstew notify status` prints `notifications: off …` (`--json`: `{"enabled": false, "open": N}`) and `agstew notify list` starts with a `notifications: off` line (its `--json` output is unchanged).
+
+The switch is a daemon setting kept in `~/.agstew/settings.json` (with the TUI's other daemon settings: theme, idle threshold, pin default), so it survives `agstew reload`, a daemon restart and upgrades; a reload through an older build that does not know it keeps it too.
 
 An unknown id, an id that is already handled (`ack`) or still open (`reopen`) fails with exit code 1 and changes nothing, for the whole batch. The steward guide tells Main to raise a decision when the user has to decide something and to `ack` it with a reason once it is settled; done reports, unanswered questions and failed exits notify by themselves, so Main does not repeat them.
 
