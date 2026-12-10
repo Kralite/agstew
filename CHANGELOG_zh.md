@@ -2,7 +2,7 @@
 
 [English](./CHANGELOG.md) | 中文
 
-## 未发布
+## 0.1.4 - 2026-12-10
 
 - **通知中心**取代了未读更新红点。通知是 Daemon 中明确记录的条目，只为需要你处理的事情产生：子任务的 `done` 汇报送达 Main，或任务在汇报 done 之前以非 0 退出码退出时，产生 *info*；向 Main 提出的 `blocked` 问题 10 分钟仍未答复，或 Main 用 `agstew notify raise --kind decision` 请你决定时，产生 *decision*。终端输出、空闲 / 运行切换、进度汇报、正常退出、重绘和 `agstew reload` 都不再产生标记。
   - 工作组标签页上 `●` 表示有未处理的 info，`!N` 表示有 N 条未处理的 decision（单纯处于 blocked 的任务不再显示 `!N`），卡片上显示同样的标记，`⎋` 左侧的 `🔔 N` 统计所有工作组。切换到某个组不再清除任何标记。
@@ -11,6 +11,7 @@
   - 新增 `agstew notify list | raise | ack (resolve) | reopen`（支持 `--json`）；注入给 Main 的指南说明了何时发起 decision，以及如何附理由 `ack`。
   - 通知在 `agstew reload` 后保留。0.1.3 的未读状态不会迁移过来（列表从空开始）；热重载回 0.1.3 会保留全部会话，但丢失通知。
 - **空闲兜底事件需要 10 秒输出**：子任务未汇报就安静下来时的 `event=status status=idle` 唤醒，现在要求一段运行期内至少持续输出 10 秒，单个字节、一小段输出或周期性刷新不再唤醒 Main。
+- **`agstew reload` 后恢复的任务不再显得忙碌**：热重载时发给每个恢复终端的重绘信号不再算作输出，因此一次热重载不再标记所有工作组，也不再为每个存活任务向 Main 发送“安静下来但未汇报”的事件。
 - `＋ New Task` 卡片的内容垂直居中，终端较矮时同样如此。
 - **本地偏好（`agstew prefs`）**：保存在本机 `~/.agstew/` 下的自由格式 Markdown 偏好，分全局（`preferences.md`）与按项目（Git 仓库根目录；Worktree 归属其主仓库；从不写进仓库）两层。agstew 启动的每个任务（Main 与子任务，任何 Agent）都会在指南中收到适用的偏好，标明为用户偏好：优先于仓库的默认做法，但不授予任何权限；每个文件最多 8 KiB，超出部分截断并提示。`agstew prefs show | path | edit | set | append | clear | list` 无需 Daemon 即可管理；Main 的指南要求它用 `agstew prefs append` 记下用户的长期偏好。热重载、升级和回滚都不影响这些文件。
 
