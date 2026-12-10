@@ -6,7 +6,7 @@ English | [简体中文](./README_zh.md)
 
 It is a persistent multiplexer like `tmux` (sessions live in a background daemon; detach and re-attach at will) combined with a small **plain-text coordination protocol**: subtasks report through mailboxes, the Main agent is woken through each agent's native mechanism, and nothing is ever typed into a terminal behind your back.
 
-![agstew workspace: WorkGroup tabs shop-api and web-ui (red dot = unseen updates); task cards for Main (Claude Code) and subtasks running Claude Code, Shell and Antigravity, one marked with worktree ⎇ api-refactor; below, the Main session spawning subtasks and handling their reports next to a column split between two subtask sessions](./docs/images/overview.svg)
+![agstew workspace: WorkGroup tabs shop-api and web-ui (red dot = unseen updates); task cards (title / directory / status · agent / latest activity) for Main (Claude Code) and subtasks running Claude Code, a plain shell, Codex and Antigravity, one with the worktree marker ⎇ api-refactor; below, the Main session spawning subtasks and handling their reports next to a column split between two subtask sessions](./docs/images/overview.svg)
 
 *The screenshot shows one WorkGroup (`shop-api`) next to a second tab (`web-ui`) with unseen updates. Main (`t1`, Claude Code) has spawned subtasks on different agents, one of them in its own worktree. Their cards sit above the live sessions; Main's session shows `agstew watch` delivering a `done` and a `blocked` report and Main answering with `agstew reply`.*
 
@@ -20,7 +20,7 @@ It is a persistent multiplexer like `tmux` (sessions live in a background daemon
 - **Agents spawn tasks themselves** — an agent started inside agstew is given the coordination guide automatically, so it can split work and start subtasks with `agstew spawn` (choosing the agent, prompt and an optional worktree) without you creating them by hand.
 - **Communication between tasks** — subtasks send progress, blocking questions and final results to their parent's mailbox with `agstew report`; the parent is woken through the agent's own mechanism (`agstew watch` / `agstew wait`) and answers with `agstew reply` or `agstew send`. Nothing is typed into a terminal behind your back.
 - **Multiple workspaces** — each WorkGroup is a separate tab with its own Main task, subtasks, layout and working directory, so unrelated projects or streams of work run side by side in one daemon. A red dot `●` marks tabs with updates you have not looked at.
-- **One view of tasks and sessions** — the upper zone shows a card per task (title, agent, directory, status and summary); the lower zone shows the live terminals of those tasks. Clicking a card previews or focuses its terminal, so task state and output are never in separate places.
+- **One view of tasks and sessions** — the upper zone shows a card per task (title; working directory; status and agent; latest command or activity); the lower zone shows the live terminals of those tasks. Clicking a card previews or focuses its terminal, so task state and output are never in separate places.
 - **Flexible layout** — sessions are arranged in columns that can be split vertically, resized by dragging borders and spread over several pages; cards and panes are rearranged by drag and drop, from the page layout popup, or with `agstew layout`.
 - **Git worktrees** — a task can get its own `agstew/<name>` branch and worktree directory (a checkbox in the TUI, or `--worktree` on the CLI), so parallel agents do not edit the same checkout. Clean worktrees are removed when the task closes.
 - **Hot upgrade** — `agstew update` downloads a new release and switches the running daemon onto it in the same process (`agstew reload` does the same for a binary you installed yourself); every terminal, agent and layout keeps running across the upgrade.
@@ -111,7 +111,7 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - Create a WorkGroup from the `[+]` tab, `Ctrl-b g` or `agstew group new --name <n> [--agent <id>]`; rename and close it from the tab's right-click menu, `Ctrl-b G` or `agstew group rename` / `close`.
 - Create a task from the `＋ New Task` card or `Ctrl-b c` (title, agent, launch command or prompt, Git worktree, pin), with one click from the card's right-click menu (Claude, Codex, Antigravity, OpenCode, Shell), with `Split Right` / `Split Down` on a pane, or with `agstew spawn`.
 - Rename (`Ctrl-b r`, `agstew card --title`), close (`Ctrl-b x`, `✕`, `agstew kill`) and reorder tasks (drag a card, `Ctrl-b H/L/K/J`, `agstew layout move-card`).
-- Task cards show the running agent (detected even when you start it by typing its command in a shell), the live working directory, a `⎇` worktree marker, the status and the summary. Status switches between `RUNNING` and `IDLE` from terminal activity (idle threshold configurable) and to `BLOCKED` / `DONE` / `EXITED` from reports and exit codes.
+- Each task card has four lines: the title with its pin and close buttons; the live working directory (with a `⎇ <name>` marker for a task in its own worktree); the status followed by the running agent, e.g. `● IDLE · Claude Code` (the agent is detected even when you start it by typing its command in a shell; a plain shell shows only the status); and the latest command or activity, i.e. the task's summary: its launch command at first, then the latest `agstew card --summary`, `report` message or line sent with `agstew send`. Status switches between `RUNNING` and `IDLE` from terminal activity (idle threshold configurable) and to `BLOCKED` / `DONE` / `EXITED` from reports and exit codes.
 
 ### Coordination between agents
 
@@ -147,6 +147,7 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - `agstew start` / `stop` / `restart` manage the daemon; `stop` and `restart` close every session.
 - `agstew update [--check]` downloads the latest release, verifies its checksum and hot-reloads the daemon; `agstew reload` hot-reloads onto an already installed binary. Both keep every session.
 - `agstew logs --daemon` / `--tui` / `--crash` read the diagnostic logs under `~/.agstew/logs/`.
+- `agstew screenshot` renders what the TUI shows, without a terminal, as text, ANSI or SVG (`-f`, `-o`, `-g`, `--size`). Without actions it is strictly read-only (no input, layout, focus, resize or seen-state changes). With input actions (`key:C-b c`, `type:…`, `click:@text`, `rclick:…`, `drag:…`, `wait:<text>`, or a `--script` file) it drives the TUI for real, so dialogs and menus can be captured; point it at an isolated daemon (`--socket`) for anything you do not want to happen. It never starts a daemon.
 
 ### Agents and configuration
 
@@ -179,6 +180,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew card [--title …] [--status …] [--summary …]` | Edit a task card (formerly `agstew update`, which still forwards card flags) |
 | `agstew watch` / `agstew wait --any` | Stream events (Claude `Monitor`) / block until the next event (`agy` Background Task) |
 | `agstew status` / `inbox` / `logs <id> --tail 30` | Plain-text status, unread mail, ANSI-stripped output tail |
+| `agstew screenshot [-g <group>] [-f text\|ansi\|svg] [-o <file>] [ACTION…]` | Capture the TUI without a terminal: read-only by default; actions (`key:C-b c`, `click:@text`, `wait:<text>` …) drive it for real to capture dialogs and menus |
 | `agstew reply <id> "<msg>"` / `send <id> "<text>"` | Answer a blocked subtask / type into a live task and submit |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | Session and layout control, close a subtask |
 | `agstew agents` / `context` / `install` | List adapters, print the injected guide, optional manual install |

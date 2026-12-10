@@ -6,7 +6,7 @@
 
 它像 `tmux` 一样是常驻的终端复用器（会话驻留在后台 Daemon，随时脱离、随时重连），再加上一套轻量的**纯文本协同协议**：子任务通过信箱汇报，Main 通过各 Agent 原生的机制被唤醒，绝不会背着你往终端里敲字。
 
-![agstew 工作台：顶部是 shop-api 与 web-ui 两个工作组标签页（红点表示有未查看的更新）；任务卡片包括 Main（Claude Code）和分别运行 Claude Code、Shell、Antigravity 的子任务，其中一个带 ⎇ api-refactor Worktree 标记；下方左侧是 Main 会话派生子任务并处理其汇报，右侧一列上下分屏显示两个子任务的会话](./docs/images/overview.svg)
+![agstew 工作台：顶部是 shop-api 与 web-ui 两个工作组标签页（红点表示有未查看的更新）；任务卡片（标题 / 目录 / 状态 · Agent / 最近活动）包括 Main（Claude Code）和分别运行 Claude Code、普通 Shell、Codex、Antigravity 的子任务，其中一个带 ⎇ api-refactor Worktree 标记；下方左侧是 Main 会话派生子任务并处理其汇报，右侧一列上下分屏显示两个子任务的会话](./docs/images/overview.svg)
 
 *截图中是工作组 `shop-api`，旁边的 `web-ui` 标签页有未查看的更新。Main（`t1`，Claude Code）在不同 Agent 上派生了子任务，其中一个使用独立 Worktree。子任务卡片位于实时会话上方；Main 的会话中，`agstew watch` 送达了一条 `done` 和一条 `blocked` 汇报，Main 用 `agstew reply` 作出答复。*
 
@@ -20,7 +20,7 @@
 - **自动派生任务**——在 agstew 中启动的 Agent 会自动获得协同指南，因此能够自行拆分工作，用 `agstew spawn` 启动子任务（指定 Agent、提示词和可选的 Worktree），不需要你手动逐个创建。
 - **任务间通信**——子任务用 `agstew report` 把进展、阻塞问题和最终结果写入父任务信箱；父任务通过 Agent 自身的机制（`agstew watch` / `agstew wait`）被唤醒，再用 `agstew reply` 或 `agstew send` 答复。agstew 不会背着你往终端里输入任何内容。
 - **多工作区**——每个工作组是一个独立的标签页，拥有各自的 Main 任务、子任务、布局和工作目录，不相关的项目或工作线可以在同一个 Daemon 中并行运行。有未查看更新的标签页会显示红点 `●`。
-- **任务和会话的统一视图**——上半区为每个任务显示一张卡片（标题、Agent、目录、状态、摘要），下半区显示这些任务的实时终端。点击卡片即可预览或聚焦对应终端，任务状态与输出始终在同一处查看。
+- **任务和会话的统一视图**——上半区为每个任务显示一张卡片（标题；工作目录；状态与 Agent；最近执行的命令或活动），下半区显示这些任务的实时终端。点击卡片即可预览或聚焦对应终端，任务状态与输出始终在同一处查看。
 - **灵活布局**——会话按列排布，列内可上下分屏，可拖动边框调整大小，并可分布在多个会话页上；卡片和窗格可以拖放重排，也可以通过会话页布局浮窗或 `agstew layout` 调整。
 - **Git Worktree**——可以为任务创建独立的 `agstew/<name>` 分支和 Worktree 目录（TUI 中勾选复选框，或命令行传 `--worktree`），使并行的 Agent 不会修改同一份检出。干净的 Worktree 在任务关闭时自动删除。
 - **热升级**——`agstew update` 下载新版本，并让运行中的 Daemon 在同一进程内切换到新二进制（对自行安装的二进制，`agstew reload` 完成同样的切换）；升级过程中所有终端、Agent 和布局都持续运行。
@@ -111,7 +111,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - 新建工作组：点击 `[+]` 标签、`Ctrl-b g`，或 `agstew group new --name <名称> [--agent <id>]`；通过标签页右键菜单、`Ctrl-b G` 或 `agstew group rename` / `close` 重命名和关闭。
 - 新建任务：点击 `＋ New Task` 卡片或 `Ctrl-b c`（可设置标题、Agent、启动命令或提示词、Git Worktree、是否 Pin）；在该卡片的右键菜单中一键创建（Claude、Codex、Antigravity、OpenCode、Shell）；在窗格上使用 `Split Right` / `Split Down`；或执行 `agstew spawn`。
 - 重命名（`Ctrl-b r`、`agstew card --title`）、关闭（`Ctrl-b x`、`✕`、`agstew kill`）和重排任务（拖动卡片、`Ctrl-b H/L/K/J`、`agstew layout move-card`）。
-- 任务卡片显示正在运行的 Agent（在 Shell 中直接输入命令启动的 Agent 也能识别）、实时工作目录、`⎇` Worktree 标记、状态和摘要。状态根据终端活动在 `RUNNING` 与 `IDLE` 之间切换（空闲阈值可配置），并根据汇报和退出码变为 `BLOCKED` / `DONE` / `EXITED`。
+- 每张任务卡片有四行：标题及 Pin、关闭按钮；实时工作目录（使用独立 Worktree 的任务前面带 `⎇ <name>` 标记）；状态加正在运行的 Agent，如 `● IDLE · Claude Code`（在 Shell 中直接输入命令启动的 Agent 也能识别；普通 Shell 只显示状态）；最近执行的命令或活动，即任务的摘要：起初是启动命令，之后是最近一次 `agstew card --summary`、`report` 消息或 `agstew send` 发送的那行内容。状态根据终端活动在 `RUNNING` 与 `IDLE` 之间切换（空闲阈值可配置），并根据汇报和退出码变为 `BLOCKED` / `DONE` / `EXITED`。
 
 ### Agent 间协同
 
@@ -147,6 +147,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `agstew start` / `stop` / `restart` 管理 Daemon；`stop` 与 `restart` 会关闭全部会话。
 - `agstew update [--check]` 下载最新发布版、校验校验和并热重载 Daemon；`agstew reload` 热重载到已安装的二进制。两者都保留全部会话。
 - `agstew logs --daemon` / `--tui` / `--crash` 读取 `~/.agstew/logs/` 下的诊断日志。
+- `agstew screenshot` 无需终端即可把 TUI 当前显示的内容输出为文本、ANSI 或 SVG（`-f`、`-o`、`-g`、`--size`）。不带动作时严格只读（不发送输入，不改变布局、焦点、PTY 尺寸或已读状态）。带输入动作（`key:C-b c`、`type:…`、`click:@文本`、`rclick:…`、`drag:…`、`wait:<文本>`，或 `--script` 文件）时会真实驱动 TUI，可用来截取弹窗和菜单；不希望真正生效的操作应指向隔离的 Daemon（`--socket`）。它不会启动 Daemon。
 
 ### Agent 与配置
 
@@ -179,6 +180,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew card [--title …] [--status …] [--summary …]` | 修改任务卡片（原 `agstew update`，旧写法带卡片参数时仍会自动转发） |
 | `agstew watch` / `agstew wait --any` | 流式事件（Claude `Monitor`）/ 阻塞到下一个事件（`agy` Background Task） |
 | `agstew status` / `inbox` / `logs <id> --tail 30` | 纯文本状态、未读消息、剥离 ANSI 的输出尾部 |
+| `agstew screenshot [-g <组>] [-f text\|ansi\|svg] [-o <文件>] [动作…]` | 不需要终端即可截取 TUI 画面：默认只读；动作（`key:C-b c`、`click:@文本`、`wait:<文本>` 等）会真实驱动 TUI，用来截取弹窗和菜单 |
 | `agstew reply <id> "<消息>"` / `send <id> "<文本>"` | 答复阻塞中的子任务 / 向运行中的任务输入并提交 |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | 会话与布局控制、关闭子任务 |
 | `agstew agents` / `context` / `install` | 列出适配器、输出注入的指南、可选的手动安装 |
