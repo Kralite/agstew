@@ -1,3 +1,5 @@
+mod prefs_cmd;
+
 use agstew_core::{
     agents::AgentRegistry,
     logging::{
@@ -174,6 +176,13 @@ enum Commands {
     Group {
         #[command(subcommand)]
         action: GroupAction,
+    },
+
+    /// Your local preferences for agents (global and per project), added to every new task's guide
+    #[command(after_help = prefs_cmd::PREFS_AFTER_HELP)]
+    Prefs {
+        #[command(subcommand)]
+        action: prefs_cmd::PrefsAction,
     },
 
     /// User notifications: list, raise (info / decision), mark handled, reopen
@@ -1003,6 +1012,7 @@ async fn async_main() -> Result<()> {
                 }
             }
         },
+        Some(Commands::Prefs { action }) => prefs_cmd::run(action)?,
         Some(Commands::Notify { action }) => {
             ensure_daemon(&socket_path).await?;
             let mut client = UdsClient::connect(&socket_path).await?;

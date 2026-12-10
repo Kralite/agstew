@@ -12,6 +12,7 @@
   - 通知在 `agstew reload` 后保留。0.1.3 的未读状态不会迁移过来（列表从空开始）；热重载回 0.1.3 会保留全部会话，但丢失通知。
 - **空闲兜底事件需要 10 秒输出**：子任务未汇报就安静下来时的 `event=status status=idle` 唤醒，现在要求一段运行期内至少持续输出 10 秒，单个字节、一小段输出或周期性刷新不再唤醒 Main。
 - `＋ New Task` 卡片的内容垂直居中，终端较矮时同样如此。
+- **本地偏好（`agstew prefs`）**：保存在本机 `~/.agstew/` 下的自由格式 Markdown 偏好，分全局（`preferences.md`）与按项目（Git 仓库根目录；Worktree 归属其主仓库；从不写进仓库）两层。agstew 启动的每个任务（Main 与子任务，任何 Agent）都会在指南中收到适用的偏好，标明为用户偏好：优先于仓库的默认做法，但不授予任何权限；每个文件最多 8 KiB，超出部分截断并提示。`agstew prefs show | path | edit | set | append | clear | list` 无需 Daemon 即可管理；Main 的指南要求它用 `agstew prefs append` 记下用户的长期偏好。热重载、升级和回滚都不影响这些文件。
 
 ## 0.1.3
 

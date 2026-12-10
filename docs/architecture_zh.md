@@ -41,7 +41,7 @@ agstew logs --crash     # 查看崩溃堆栈回溯日志 (~/.agstew/logs/crash.l
 | Crate | 分层 | 核心职责与依赖约束 |
 |---|---|---|
 | `agstew-proto` | 协议契约层 | 定义 `WorkGroupInfo`、`TaskInfo`、`CardGridLayout`、`SessionColumn` / `PaneSlot`、`MailboxMessage`、`ScreenSnapshot`、`AgentAdapterInfo`、`DaemonSettings` 及 `RpcRequest` / `RpcResponse`。仅依赖 `serde`，零系统 I/O。 |
-| `agstew-core` | 运行时引擎层 | `engine.rs`（工作组与任务生命周期、信箱唤醒）、`agents/`（多厂商 `AgentAdapter` 插件与注册表）、`layout.rs`（单一有序卡片序列、会话列、纵向 Split、会话分页与拖拽尺寸权重）、`pty.rs`（`portable-pty` + `vt100`）、`log_ring.rs`（纯文本日志环）、`shims.rs`（窗格 `PATH` Shim 与 `ZDOTDIR` 代理）、`worktree.rs`（按需 Git Worktree）、`presets.rs`（默认 Shell 与启动命令解析）、`logging.rs`（`~/.agstew/logs/` 诊断与崩溃日志）。 |
+| `agstew-core` | 运行时引擎层 | `engine.rs`（工作组与任务生命周期、信箱唤醒）、`agents/`（多厂商 `AgentAdapter` 插件与注册表）、`layout.rs`（单一有序卡片序列、会话列、纵向 Split、会话分页与拖拽尺寸权重）、`pty.rs`（`portable-pty` + `vt100`）、`log_ring.rs`（纯文本日志环）、`shims.rs`（窗格 `PATH` Shim 与 `ZDOTDIR` 代理）、`worktree.rs`（按需 Git Worktree）、`presets.rs`（默认 Shell 与启动命令解析）、`prefs.rs`（用户本机偏好文件 `~/.agstew/preferences.md` 及按项目的偏好，附加到每份指南）、`logging.rs`（`~/.agstew/logs/` 诊断与崩溃日志）。 |
 | `agstew-server` | 传输服务层 | 本地 Unix Domain Socket 多连接服务端与异步 `UdsClient`，支持常规请求响应与 `WatchEvents` 长连接事件流。 |
 | `agstew-tui` | 终端界面层 | 基于 `ratatui` + `crossterm` 的多工作组标签、双区动态布局（按宽度换行的卡片流 + 分页会话列）、鼠标拖放与落点预览、拖动边框调整大小、配色主题与终端按键直通客户端。严禁绕过协议层直接持有私有业务状态。 |
 | `agstew-cli` | 统一入口层 | 基于 `clap` 的命令行入口、Daemon 自动自举、`install` 全局安装器及毫秒级 `shim` / `hook` 执行入口。 |

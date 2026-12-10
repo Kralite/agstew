@@ -86,6 +86,30 @@ id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以�
    - `agy` 交互态不提供类似 `--append-system-prompt` 的命令行参数，因此首次启动时（存在 `~/.gemini` 目录且未设置 `AGSTEW_NO_AUTO_SETUP=1` 时；或显式执行 `agstew install`）agstew 会在 `~/.gemini/config/hooks.json` 中无损合并一条 `agstew-session-context` 钩子，调用 `agstew hook session-start`。
    - 在 `agstew` 外部终端运行 `agy` 时，因不存在 `$AGSTEW_TASK_ID`，钩子直接返回 `{}`（零上下文注入、零 Token 消耗）；在 `agstew` 窗格内运行 `agy` 时，钩子自动返回 `injectSteps.systemMessage`，静默注入当前身份与协同规范。
 
+4. **你的偏好（`agstew prefs`）**：每份指南末尾附上适用于该任务的用户本机偏好：先是全局文件，再是任务所属项目的文件。偏好是自由格式的 Markdown，保存在 `~/.agstew/` 下，从不写进仓库（无需提交，也无需 gitignore）：
+
+   | 层级 | 文件 |
+   |---|---|
+   | 全局 | `~/.agstew/preferences.md` |
+   | 项目 | `~/.agstew/projects/<name>-<hash>/preferences.md`（旁边的 `root` 文件记录项目路径） |
+
+   - **项目**：任务目录所在的 Git 仓库根目录；关联的 Worktree（如 `agstew spawn --worktree` 创建的）归属其主仓库，子模块是独立的项目，不在 Git 中时目录本身就是项目。这里的目录指 Agent 启动时所在的目录：直接启动时为任务目录，在 Shell 中启动（Shim）或经 `SessionStart` 钩子注入时为窗格的当前目录。
+   - **Agent 如何对待**：指南把它们标为用户在本机的偏好，优先于仓库文档中描述的默认做法，但不是越权许可（原本需要批准的操作仍需批准）。每个文件最多注入 8 KiB，超出部分截断，并提示用 `agstew prefs show` 查看全文。
+   - **生效时机**：Agent 启动时读取。已在运行的任务不会被更新；每份指南都说明 `agstew prefs show` 可查看当前偏好，`agstew context` 会重新生成指南。没有偏好时，指南里只有一行说明。
+   - **记录**：Main 的指南要求它在用户表达长期偏好（“以后都……”）时用 `agstew prefs append`（当前项目，或加 `--global`）记下来，并告知用户。
+   - **独立于 Daemon**：这些文件不属于 Daemon 状态，`agstew reload`、升级和回滚都不会影响它们；`agstew prefs` 命令不需要 Daemon。
+   - **不要放密钥**：Agent 能看到全文，不要写入 token、密码或密钥。
+
+   ```bash
+   agstew prefs show [--global | --project] [-C <dir>] [--json]   # 默认：此处适用的偏好（先全局，后项目）
+   agstew prefs path [--global | --project] [-C <dir>]            # 文件路径，不论是否存在（默认：项目）
+   agstew prefs append [--global] "<偏好>"                         # 单行文本会成为 `- ` 列表项；`-` 读取 stdin
+   agstew prefs set [--global] "<markdown>" | -                   # 替换；原内容保存在 preferences.md.bak
+   agstew prefs edit [--global]                                   # $VISUAL / $EDITOR（默认 vi）
+   agstew prefs clear [--global]                                  # 删除（原内容保存在 .bak）
+   agstew prefs list                                              # 列出所有偏好文件
+   ```
+
 ---
 
 ## 3. 内置 4 家主流 Agent 适配矩阵

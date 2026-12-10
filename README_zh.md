@@ -25,6 +25,7 @@
 - **灵活布局**——会话按列排布，列内可上下分屏，可拖动边框调整大小，并可分布在多个会话页上；卡片和窗格可以拖放重排，也可以通过会话页布局浮窗或 `agstew layout` 调整。
 - **Git Worktree**——可以为任务创建独立的 `agstew/<name>` 分支和 Worktree 目录（TUI 中勾选复选框，或命令行传 `--worktree`），使并行的 Agent 不会修改同一份检出。干净的 Worktree 在任务关闭时自动删除。
 - **热升级**——`agstew update` 下载新版本，并让运行中的 Daemon 在同一进程内切换到新二进制（对自行安装的二进制，`agstew reload` 完成同样的切换）；升级过程中所有终端、Agent 和布局都持续运行。
+- **偏好留在你的机器上**——`agstew prefs append "..."` 记下你希望 Agent 遵循的做法（全局或按项目，保存在 `~/.agstew/` 下，从不写进仓库）；agstew 启动的每个任务都会在指南中收到它们，你说“以后都这样”时 Main 会帮你记下来。
 - **一键安装直接使用**——一条 Shell 命令即可安装预编译二进制；Shim、上下文注入和 `agy` 钩子在首次启动时自动完成，不需要编写任何配置文件。
 
 ---
@@ -172,9 +173,10 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | 自定义 | — | `~/.agstew/agents/<id>.json` |
 
 - `agstew agents` 列出已注册的适配器及其二进制是否找到；`agstew context` 输出注入当前窗格的协同指南。
+- **偏好**（`agstew prefs show | path | edit | set | append | clear | list`）：自由格式的 Markdown，保存在 `~/.agstew/preferences.md`（全局）和 `~/.agstew/projects/<name>-<hash>/preferences.md`（按项目：Git 仓库根目录，Worktree 归属其主仓库，否则为目录本身）。agstew 启动的每个任务（Main 与子任务）都会在指南中收到它们，标明是用户在本机的偏好：优先于仓库的默认做法，但不授予任何权限。每个文件最多注入 8 KiB；已在运行的任务可用 `agstew prefs show` 查看。不要在其中存放密钥。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#2-单二进制动态上下文注入无需外置-skill)。
 - 协同指南只注入到 agstew 的窗格中（PATH Shim / `SessionStart` 钩子），在其他终端中启动的同一 Agent 不受影响。
 - **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin。主题、空闲阈值和默认 Pin 保存在 Daemon 中，所有 TUI 共享。
-- **文件与环境变量**：`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
+- **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
 
 ### CLI 速查
 
@@ -196,6 +198,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew reply <id> "<消息>"` / `send <id> "<文本>"` | 答复阻塞中的子任务 / 向运行中的任务输入并提交 |
 | `agstew notify list` / `raise [-k decision] "<标题>" ["<详情>"]` / `ack <id> [--reason …]` / `reopen <id>` | 列出、发起、处理和重新打开给用户的通知 |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | 会话与布局控制、关闭子任务 |
+| `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | 你给 Agent 的偏好（全局 / 当前项目），注入每个新任务的指南 |
 | `agstew agents` / `context` / `install` | 列出适配器、输出注入的指南、可选的手动安装 |
 | `agstew logs --daemon` / `--crash` / `--tui` | `~/.agstew/logs/` 下的诊断日志 |
 

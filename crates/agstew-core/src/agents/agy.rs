@@ -112,7 +112,7 @@ impl AgentAdapter for AgyAdapter {
         "Conditional `SessionStart` hook (`hooks.json`) + in-pane `--add-dir` socket shim"
     }
 
-    fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
+    fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · agy] group={} task={}\n\

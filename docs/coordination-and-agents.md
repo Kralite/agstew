@@ -86,6 +86,30 @@ All coordination instruction templates are compiled directly into the `agstew` b
    - Interactive `agy` offers no command-line flag like `--append-system-prompt`, so on first launch (when `~/.gemini` exists, unless `AGSTEW_NO_AUTO_SETUP=1`; or explicitly via `agstew install`) agstew non-destructively merges an `agstew-session-context` hook into `~/.gemini/config/hooks.json` that calls `agstew hook session-start`.
    - When `agy` runs in a terminal outside `agstew`, `$AGSTEW_TASK_ID` is absent, so the hook just returns `{}` (zero context injected, zero tokens spent); when `agy` runs inside an `agstew` pane, the hook returns `injectSteps.systemMessage`, silently injecting the current identity and coordination conventions.
 
+4. **Your preferences (`agstew prefs`)**: every guide ends with the user's local preferences that apply to the task: the global file, then the file of the task's project. They are free-form Markdown kept under `~/.agstew/`, never in a repository (nothing to commit or gitignore):
+
+   | Layer | File |
+   |---|---|
+   | global | `~/.agstew/preferences.md` |
+   | project | `~/.agstew/projects/<name>-<hash>/preferences.md` (a `root` file next to it records the project path) |
+
+   - **Project**: the Git repository root of the task's directory; a linked worktree (such as one from `agstew spawn --worktree`) belongs to its main repository, a submodule is its own project, and outside Git the directory itself is the project. The directory is where the agent starts: the task's directory for a direct launch, the pane's current directory for an agent started in a shell (shim) or by the `SessionStart` hook.
+   - **How agents read them**: the guide labels them as the user's preferences on this machine, which take precedence over the default practices described in the repository's docs but are not a permission grant (anything that needs approval still does). Each file adds at most 8 KiB; the rest is cut with a note pointing to `agstew prefs show`.
+   - **When**: they are read when the agent starts. Tasks already running keep their guide; every guide says `agstew prefs show` prints the current preferences, and `agstew context` renders the guide again. With no preferences, the guide says so in one line.
+   - **Recording**: Main's guide tells it to record a lasting preference the user states ("from now on…") with `agstew prefs append` (this project, or `--global`) and to tell the user.
+   - **Independent of the daemon**: the files are not daemon state, so `agstew reload`, upgrades and rollbacks never touch them; the `agstew prefs` commands work without a daemon.
+   - **No secrets**: agents see the text, so do not put tokens, passwords or keys in it.
+
+   ```bash
+   agstew prefs show [--global | --project] [-C <dir>] [--json]   # default: what applies here (global, then project)
+   agstew prefs path [--global | --project] [-C <dir>]            # the file, whether or not it exists (default: project)
+   agstew prefs append [--global] "<preference>"                  # a one-line text becomes a `- ` list item; `-` reads stdin
+   agstew prefs set [--global] "<markdown>" | -                   # replace; the previous text is kept in preferences.md.bak
+   agstew prefs edit [--global]                                   # $VISUAL / $EDITOR (default vi)
+   agstew prefs clear [--global]                                  # delete (kept in .bak)
+   agstew prefs list                                              # every preferences file
+   ```
+
 ---
 
 ## 3. Built-In Adapter Matrix for 4 Mainstream Agents

@@ -959,6 +959,7 @@ impl StewardEngine {
             parent_id: None,
             role: TaskRole::Steward,
             socket_path: Some(self.socket_path.clone()),
+            cwd: Some(PathBuf::from(&canonical_root)),
         };
         let (launch_plan, guide) = resolve_launch_plan(
             &registry,
@@ -1168,6 +1169,7 @@ impl StewardEngine {
             parent_id: parent_id.clone(),
             role: TaskRole::Worker,
             socket_path: Some(self.socket_path.clone()),
+            cwd: Some(PathBuf::from(&effective_cwd)),
         };
         let (launch_plan, guide) = resolve_launch_plan(
             &registry,

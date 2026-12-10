@@ -12,6 +12,7 @@ English | [中文](./CHANGELOG_zh.md)
   - Notifications survive `agstew reload`. The unseen state of 0.1.3 is not carried over (the list starts empty), and reloading back onto 0.1.3 keeps every session but drops the notifications.
 - **Idle fallback event needs 10 seconds of output**: the `event=status status=idle` wake-up for a worker that went quiet without reporting now needs one running stretch with at least 10 seconds of continuous output, so a single byte, a short burst or a periodic ticker no longer wakes Main.
 - The `＋ New Task` card's content is centred vertically, also on short terminals.
+- **Local preferences (`agstew prefs`)**: free-form Markdown preferences kept on your machine under `~/.agstew/`, globally (`preferences.md`) and per project (the Git repository root; worktrees count as their main repository; never written into the repository). Every task agstew launches, Main and subtasks of every agent, gets the ones that apply in its guide, marked as the user's preferences that take precedence over a repository's default practices without granting permissions; 8 KiB per file at most, cut with a note. `agstew prefs show | path | edit | set | append | clear | list` manage them without a daemon, and Main's guide tells it to record a lasting preference with `agstew prefs append`. Reload, upgrade and rollback do not touch them.
 
 ## 0.1.3
 

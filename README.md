@@ -25,6 +25,7 @@ It is a persistent multiplexer like `tmux` (sessions live in a background daemon
 - **Flexible layout** — sessions are arranged in columns that can be split vertically, resized by dragging borders and spread over several pages; cards and panes are rearranged by drag and drop, from the page layout popup, or with `agstew layout`.
 - **Git worktrees** — a task can get its own `agstew/<name>` branch and worktree directory (a checkbox in the TUI, or `--worktree` on the CLI), so parallel agents do not edit the same checkout. Clean worktrees are removed when the task closes.
 - **Hot upgrade** — `agstew update` downloads a new release and switches the running daemon onto it in the same process (`agstew reload` does the same for a binary you installed yourself); every terminal, agent and layout keeps running across the upgrade.
+- **Your preferences, on your machine** — `agstew prefs append "..."` records how you want agents to work (globally or per project, kept under `~/.agstew/`, never in the repository); every task agstew starts gets them in its guide, and Main records new ones when you say "from now on…".
 - **One-step install** — a single shell command installs a prebuilt binary; shims, context injection and the `agy` hook are set up on first launch, with no configuration files to write.
 
 ---
@@ -172,9 +173,10 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 | custom | — | `~/.agstew/agents/<id>.json` |
 
 - `agstew agents` lists the registered adapters and whether each binary was found; `agstew context` prints the guide injected into the current pane.
+- **Preferences** (`agstew prefs show | path | edit | set | append | clear | list`): free-form Markdown in `~/.agstew/preferences.md` (global) and `~/.agstew/projects/<name>-<hash>/preferences.md` (per project: the Git repository root, a worktree counting as its main repository, else the directory). They are added to the guide of every task agstew launches, Main and subtasks, as the user's preferences on this machine: they take precedence over a repository's default practices but grant no permissions. Up to 8 KiB per file; tasks already running can read them with `agstew prefs show`. Do not store secrets there. Details: [docs/coordination-and-agents.md](./docs/coordination-and-agents.md#2-single-binary-dynamic-context-injection-no-external-skills).
 - The coordination guide is injected only inside agstew panes (PATH shim / `SessionStart` hook); the same agents started in other terminals are unaffected.
 - **Settings** (`S`): color theme (six themes), idle threshold, mouse-wheel policy for TUI apps in panes, auto-copy on select, and whether new tasks are pinned by default. Theme, idle threshold and pin default are stored in the daemon and shared by all TUIs.
-- **Files and environment**: `~/.agstew/agents/<id>.json` (custom agents), `~/.agstew/submit_keys.json` or `AGSTEW_SUBMIT_KEY_<AGENT>` (submit keys), `.worktreeinclude` (worktree files), `AGSTEW_NO_AUTO_SETUP=1` (skip the automatic `agy` hook), `AGSTEW_NO_REPORT_REMINDER=1` (no reminder on `send`), `GH_TOKEN` / `GITHUB_TOKEN` (GitHub quota for `agstew update`).
+- **Files and environment**: `~/.agstew/preferences.md` and `~/.agstew/projects/*/preferences.md` (your preferences), `~/.agstew/agents/<id>.json` (custom agents), `~/.agstew/submit_keys.json` or `AGSTEW_SUBMIT_KEY_<AGENT>` (submit keys), `.worktreeinclude` (worktree files), `AGSTEW_NO_AUTO_SETUP=1` (skip the automatic `agy` hook), `AGSTEW_NO_REPORT_REMINDER=1` (no reminder on `send`), `GH_TOKEN` / `GITHUB_TOKEN` (GitHub quota for `agstew update`).
 
 ### CLI reference
 
@@ -196,6 +198,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew reply <id> "<msg>"` / `send <id> "<text>"` | Answer a blocked subtask / type into a live task and submit |
 | `agstew notify list` / `raise [-k decision] "<title>" ["<details>"]` / `ack <id> [--reason …]` / `reopen <id>` | List, raise, mark handled and reopen notifications for the user |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | Session and layout control, close a subtask |
+| `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | Your preferences for agents (global / this project), added to every new task's guide |
 | `agstew agents` / `context` / `install` | List adapters, print the injected guide, optional manual install |
 | `agstew logs --daemon` / `--crash` / `--tui` | Diagnostic logs under `~/.agstew/logs/` |
 

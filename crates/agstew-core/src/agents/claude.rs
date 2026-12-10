@@ -59,7 +59,7 @@ impl AgentAdapter for ClaudeAdapter {
         "In-pane PATH shim (`--append-system-prompt`)"
     }
 
-    fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
+    fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · claude] group={} task={}\n\

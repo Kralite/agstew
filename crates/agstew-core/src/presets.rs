@@ -68,6 +68,7 @@ mod tests {
             parent_id: None,
             role: TaskRole::Steward,
             socket_path: Some(PathBuf::from("/tmp/agstew-test/agstew.sock")),
+            cwd: None,
         };
 
         // 1. claude -> --append-system-prompt + Monitor guide
