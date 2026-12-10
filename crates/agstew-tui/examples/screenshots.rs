@@ -9,11 +9,11 @@
 //! `agstew screenshot --format svg`), so the images always match the actual UI.
 
 use agstew_proto::{
-    CardGridLayout, PaneSlot, ScreenRun, ScreenSnapshot, SessionColumn, SessionMoveTarget,
+    CardGridLayout, Notification, NotificationKind, NotificationSource, NotificationStatus, PaneSlot, ScreenRun, ScreenSnapshot, SessionColumn, SessionMoveTarget,
     TaskInfo, TaskRole, TaskStatus, TermColor, WorkGroupInfo, CELL_BOLD,
 };
 use agstew_tui::render::{
-    draw_workspace, set_theme, ContextAction, ContextMenu, ContextMenuItem, InputMode,
+    draw_workspace, set_theme, ContextAction, ContextMenu, ContextMenuItem, InputMode, NotifPanel,
     PromptModal, RenderView, UiPreferences,
 };
 use agstew_tui::snapshot::buffer_to_svg;
@@ -71,7 +71,7 @@ fn demo_groups() -> Vec<WorkGroupInfo> {
     docs.pinned = false;
     let mut perf = task("t5", TaskRole::Worker, "Perf audit", TaskStatus::Blocked, "Needs DB access?", "agy");
     perf.pinned = false;
-    let shop = WorkGroupInfo {
+    let mut shop = WorkGroupInfo {
         id: "g1".into(),
         name: "shop-api".into(),
         root_dir: "~/code/shop-api".into(),
@@ -92,15 +92,66 @@ fn demo_groups() -> Vec<WorkGroupInfo> {
         preview_task_id: None,
         preview_weight: 100,
         created_at_ms: 0,
-        activity_seq: 0,
-        seen_seq: 0,
+        notifications: Vec::new(),
     };
     let mut web = shop.clone();
     web.id = "g2".into();
     web.name = "web-ui".into();
-    // A background group with updates the user has not looked at yet: its tab shows the red dot.
-    web.activity_seq = 1;
-    vec![shop, web]
+    // Done reports reaching Main become info notifications: a `●` on the tab and the card.
+    shop.notifications = vec![note(
+        1,
+        "g1.t4",
+        "Docs pass",
+        NotificationKind::Info,
+        NotificationSource::Report,
+        "README updated",
+        "README updated\n\nRewrote the Quick start and the CLI reference; every example was run against a fresh install.",
+        9,
+    )];
+    web.notifications = vec![note(
+        2,
+        "g2.t1",
+        "Main",
+        NotificationKind::Info,
+        NotificationSource::Report,
+        "Dark mode shipped",
+        "Dark mode shipped",
+        4,
+    )];
+        vec![shop, web]
+}
+
+/// A notification raised `minutes_ago` minutes before the capture.
+#[allow(clippy::too_many_arguments)]
+fn note(
+    id: u64,
+    task_id: &str,
+    task_title: &str,
+    kind: NotificationKind,
+    source: NotificationSource,
+    title: &str,
+    body: &str,
+    minutes_ago: u64,
+) -> Notification {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Notification {
+        id,
+        group_id: task_id.split('.').next().unwrap_or("g1").into(),
+        task_id: task_id.into(),
+        task_title: task_title.into(),
+        kind,
+        source,
+        title: title.into(),
+        body: body.into(),
+        created_at_ms: now.saturating_sub(minutes_ago * 60_000),
+        status: NotificationStatus::Open,
+        handled_by: None,
+        handled_reason: None,
+        handled_at_ms: None,
+    }
 }
 
 /// Build a screen from `(text, fg, bold)` lines.
@@ -261,6 +312,31 @@ fn main() {
         selected: 1,
     };
 
+    // The notification center: a decision Main raised for the user, above the infos.
+    let mut notified = groups.clone();
+    notified[0].notifications.insert(
+        0,
+        note(
+            3,
+            "g1.t2",
+            "API refactor",
+            NotificationKind::Decision,
+            NotificationSource::Steward,
+            "Ship the order API refactor behind a feature flag?",
+            "t2 split the order handlers into orders.rs and payments.rs (+182 −240) and all 128 tests pass.\n\
+             Two ways to release it:\n\
+             1. Behind the `new_orders` flag: safe rollback, but both paths stay in the code for a sprint.\n\
+             2. Directly: simpler code, rollback means a revert.\n\n\
+             Answer in Main's session; I'll mark this handled once you decide.",
+            2,
+        ),
+    );
+    let panel = NotifPanel {
+        selected_id: Some(3),
+        items: notified.iter().flat_map(|g| g.notifications.clone()).collect(),
+        ..NotifPanel::default()
+    };
+
     let scenes = vec![
         Scene {
             file: "overview.svg",
@@ -289,6 +365,16 @@ fn main() {
             groups: groups.clone(),
             modal: None,
             menu: Some(menu),
+            mode: InputMode::Normal,
+            notice: None,
+        },
+        Scene {
+            file: "notifications.svg",
+            title: "agstew — notifications",
+            theme: "slate",
+            groups: notified,
+            modal: Some(PromptModal::Notifications(panel)),
+            menu: None,
             mode: InputMode::Normal,
             notice: None,
         },

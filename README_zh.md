@@ -6,9 +6,9 @@
 
 它像 `tmux` 一样是常驻的终端复用器（会话驻留在后台 Daemon，随时脱离、随时重连），再加上一套轻量的**纯文本协同协议**：子任务通过信箱汇报，Main 通过各 Agent 原生的机制被唤醒，绝不会背着你往终端里敲字。
 
-![agstew 工作台：顶部是 shop-api 与 web-ui 两个工作组标签页（红点表示有未查看的更新）；任务卡片（标题 / 目录 / 状态 · Agent / 最近活动）包括 Main（Claude Code）和分别运行 Claude Code、普通 Shell、Codex、Antigravity 的子任务，其中一个带 ⎇ api-refactor Worktree 标记；下方左侧是 Main 会话派生子任务并处理其汇报，右侧一列上下分屏显示两个子任务的会话](./docs/images/overview.svg)
+![agstew 工作台：顶部是 shop-api 与 web-ui 两个工作组标签页（都带红点，表示各有一条未处理的通知），右上角是通知铃铛；任务卡片（标题 / 目录 / 状态 · Agent / 最近活动）包括 Main（Claude Code）和分别运行 Claude Code、普通 Shell、Codex、Antigravity 的子任务，其中一个带 ⎇ api-refactor Worktree 标记；下方左侧是 Main 会话派生子任务并处理其汇报，右侧一列上下分屏显示两个子任务的会话](./docs/images/overview.svg)
 
-*截图中是工作组 `shop-api`，旁边的 `web-ui` 标签页有未查看的更新。Main（`t1`，Claude Code）在不同 Agent 上派生了子任务，其中一个使用独立 Worktree。子任务卡片位于实时会话上方；Main 的会话中，`agstew watch` 送达了一条 `done` 和一条 `blocked` 汇报，Main 用 `agstew reply` 作出答复。*
+*截图中是工作组 `shop-api`，旁边是第二个标签页 `web-ui`；两个标签页都带红点，因为各有一条未处理的通知（子任务完成），右上角的 `🔔` 统计其数量。Main（`t1`，Claude Code）在不同 Agent 上派生了子任务，其中一个使用独立 Worktree。子任务卡片位于实时会话上方；Main 的会话中，`agstew watch` 送达了一条 `done` 和一条 `blocked` 汇报，Main 用 `agstew reply` 作出答复。*
 
 ---
 
@@ -19,7 +19,8 @@
 - **多种 Agent 支持**——内置 Claude Code、Antigravity（`agy`）、Codex、OpenCode 的适配器；任意命令或普通 Shell 都可以作为任务运行；其他 CLI Agent 只需在 `~/.agstew/agents/` 下写一个 JSON 文件即可接入，无需重新编译。
 - **自动派生任务**——在 agstew 中启动的 Agent 会自动获得协同指南，因此能够自行拆分工作，用 `agstew spawn` 启动子任务（指定 Agent、提示词和可选的 Worktree），不需要你手动逐个创建。
 - **任务间通信**——子任务用 `agstew report` 把进展、阻塞问题和最终结果写入父任务信箱；父任务通过 Agent 自身的机制（`agstew watch` / `agstew wait`）被唤醒，再用 `agstew reply` 或 `agstew send` 答复。agstew 不会背着你往终端里输入任何内容。
-- **多工作区**——每个工作组是一个独立的标签页，拥有各自的 Main 任务、子任务、布局和工作目录，不相关的项目或工作线可以在同一个 Daemon 中并行运行。有未查看更新的标签页会显示红点 `●`。
+- **通知中心**——需要你处理的事集中在一处（`🔔`、`m`）：完成的工作和失败退出是 *info*（标签页和卡片上的红色 `●`），等你答复的问题和 Main 请你做的决定是 *decision*（`!N`）。终端里的输出不会产生通知，按 Enter 即可跳到对应任务。
+- **多工作区**——每个工作组是一个独立的标签页，拥有各自的 Main 任务、子任务、布局和工作目录，不相关的项目或工作线可以在同一个 Daemon 中并行运行。
 - **任务和会话的统一视图**——上半区为每个任务显示一张卡片（标题；工作目录；状态与 Agent；最近执行的命令或活动），下半区显示这些任务的实时终端。点击卡片即可预览或聚焦对应终端，任务状态与输出始终在同一处查看。
 - **灵活布局**——会话按列排布，列内可上下分屏，可拖动边框调整大小，并可分布在多个会话页上；卡片和窗格可以拖放重排，也可以通过会话页布局浮窗或 `agstew layout` 调整。
 - **Git Worktree**——可以为任务创建独立的 `agstew/<name>` 分支和 Worktree 目录（TUI 中勾选复选框，或命令行传 `--worktree`），使并行的 Agent 不会修改同一份检出。干净的 Worktree 在任务关闭时自动删除。
@@ -84,6 +85,7 @@ claude            # 在 Main 窗格里运行你的 Agent，它会自动拿到协
 | `[` `]`，`w` | 上一个 / 下一个会话页，会话页布局浮窗 |
 | 拖动卡片 / 窗格标题 / 边框 | 排序、移动或分屏会话，调整列宽与窗格高度 |
 | `Cmd+C` 或右键 → Copy | 复制选中文本（选中后也会自动复制） |
+| `m` 或单击 `🔔` | 通知中心：`Enter` 跳到任务，`Space` 标为已处理 |
 | `?` / `S` | 快捷键面板 / 设置（主题、空闲阈值、默认 Pin……） |
 | `Ctrl-b q` 或 `⎋` | Detach——一切仍在 Daemon 中运行 |
 
@@ -119,7 +121,17 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - **唤醒**：`agstew watch` 为每个事件输出一行（供 Claude Code 的 `Monitor` 使用；被监视的子任务全部结束后自动退出）；`agstew wait --any` 阻塞到下一个事件（供 `agy` 的 Background Task 使用）。`done` 汇报会等子任务的输出停止后才送达，避免 Main 在子任务回答尚未写完时就开始总结。
 - **答复与追加指令**：`agstew reply <id> "<消息>"` 通过信箱答复阻塞中的子任务；`agstew send <id> "<文本>"` 向运行中的任务输入文本，并按该 Agent 配置的提交键提交（从其快捷键配置中读取，例如 `cmd+enter`）。
 - **查看**：`agstew status`（每个任务的状态、`alive`、`waiting_mailbox`）、`agstew inbox`（未读消息）、`agstew logs <id> --tail N`（剥离 ANSI 的输出）。
-- **兜底机制**：子任务未汇报就安静下来时会产生 `event=status status=idle` 事件；对 Agent 子任务执行 `agstew send` 时会附加一行“完成后汇报”的提醒。
+- **兜底机制**：子任务持续输出 10 秒以上、未汇报就安静下来时会产生 `event=status status=idle` 事件（单个字节、一小段输出或周期性刷新不会）；对 Agent 子任务执行 `agstew send` 时会附加一行“完成后汇报”的提醒。
+
+### 通知
+
+- 通知是需要用户查看的事情，与 Agent 的信箱分开。子任务的 `done` 汇报送达 Main，或任务在汇报 done 之前以非 0 退出码退出时，产生一条 **info**；向 Main 提出的 `blocked` 问题 10 分钟仍未答复，或 Main 执行 `agstew notify raise --kind decision` 时，产生一条 **decision**。其他情况都不产生通知：进度汇报、终端输出、空闲 / 运行切换、正常退出、重绘和热重载都不会。
+- 标签页上 `●` 表示有未处理的 info，`!N` 表示有 N 条未处理的 decision，任务卡片上显示同样的标记，`⎋` 左侧的 `🔔 N` 统计所有工作组。切换到该组不会清除它们。
+- 通知中心（`m`、`F3` 或单击 `🔔`）按工作组分组列出未处理通知，decision 在前，并显示选中通知的全文。`Enter` 跳到任务，`Space` 标为已处理，`a` 将所有 info 标为已处理，`Tab` 切到 Handled 页（显示处理人和理由），`u` 重新打开。info 选中即算处理；decision 只有你明确处理才算。
+- 答复 blocked 问题（`reply`、`send`）、关闭任务或关闭工作组时，相关通知会自动处理，并记录理由，可以重新打开。
+- `agstew notify list` / `raise` / `ack` / `reopen` 在命令行完成同样的操作（`--json` 供脚本使用）；注入给 Main 的指南会用到 `raise` 和 `ack`。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#给用户的通知)。
+
+![通知中心：Open 页列出 shop-api 的 decision“Ship the order API refactor behind a feature flag?”（选中，来自 t2）和 t4 的 info“README updated”，下面是 web-ui 的 info“Dark mode shipped”；下方显示该 decision 的全文及两个选项；标签栏显示 shop-api !1 与 web-ui ●](./docs/images/notifications.svg)
 
 ### 会话与布局
 
@@ -147,7 +159,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `agstew start` / `stop` / `restart` 管理 Daemon；`stop` 与 `restart` 会关闭全部会话。
 - `agstew update [--check]` 下载最新发布版、校验校验和并热重载 Daemon；`agstew reload` 热重载到已安装的二进制。两者都保留全部会话。
 - `agstew logs --daemon` / `--tui` / `--crash` 读取 `~/.agstew/logs/` 下的诊断日志。
-- `agstew screenshot` 无需终端即可把 TUI 当前显示的内容输出为文本、ANSI 或 SVG（`-f`、`-o`、`-g`、`--size`）。不带动作时严格只读（不发送输入，不改变布局、焦点、PTY 尺寸或已读状态）。带输入动作（`key:C-b c`、`type:…`、`click:@文本`、`rclick:…`、`drag:…`、`wait:<文本>`，或 `--script` 文件）时会真实驱动 TUI，可用来截取弹窗和菜单；不希望真正生效的操作应指向隔离的 Daemon（`--socket`）。它不会启动 Daemon。
+- `agstew screenshot` 无需终端即可把 TUI 当前显示的内容输出为文本、ANSI 或 SVG（`-f`、`-o`、`-g`、`--size`）。不带动作时严格只读（不发送输入，不改变布局、焦点或 PTY 尺寸，显示的通知也不会被标为已处理）。带输入动作（`key:C-b c`、`type:…`、`click:@文本`、`rclick:…`、`drag:…`、`wait:<文本>`，或 `--script` 文件）时会真实驱动 TUI，可用来截取弹窗和菜单；不希望真正生效的操作应指向隔离的 Daemon（`--socket`）。它不会启动 Daemon。
 
 ### Agent 与配置
 
@@ -182,6 +194,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew status` / `inbox` / `logs <id> --tail 30` | 纯文本状态、未读消息、剥离 ANSI 的输出尾部 |
 | `agstew screenshot [-g <组>] [-f text\|ansi\|svg] [-o <文件>] [动作…]` | 不需要终端即可截取 TUI 画面：默认只读；动作（`key:C-b c`、`click:@文本`、`wait:<文本>` 等）会真实驱动 TUI，用来截取弹窗和菜单 |
 | `agstew reply <id> "<消息>"` / `send <id> "<文本>"` | 答复阻塞中的子任务 / 向运行中的任务输入并提交 |
+| `agstew notify list` / `raise [-k decision] "<标题>" ["<详情>"]` / `ack <id> [--reason …]` / `reopen <id>` | 列出、发起、处理和重新打开给用户的通知 |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | 会话与布局控制、关闭子任务 |
 | `agstew agents` / `context` / `install` | 列出适配器、输出注入的指南、可选的手动安装 |
 | `agstew logs --daemon` / `--crash` / `--tui` | `~/.agstew/logs/` 下的诊断日志 |

@@ -11,6 +11,7 @@ use agstew_core::{
 use agstew_proto::{
     CardMoveTarget, CreateGroupParams, ReplyTaskParams, ReportTaskParams, RpcRequest, RpcResponse,
     SessionMoveTarget, SpawnTaskParams, TaskStatus, UpdateTaskParams, WaitEventsParams,
+    Notification, NotificationHandler, NotificationKind,
     ENV_GROUP_ID, ENV_TASK_ID,
 };
 use agstew_server::{default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
@@ -88,14 +89,16 @@ tests, docs, bug reports); to follow a task's progress use `agstew status` / `in
 
 Read-only by default: without ACTIONs (and --script) nothing that changes daemon state is ever
 sent: no input, no layout / focus / pin change, no PTY resize (panes are drawn at the size the
-user's TUI gave them), no WorkGroup creation, no read / seen state. Focus, selection and the
+user's TUI gave them), no WorkGroup creation, no mailbox read state, and showing a notification
+never marks it handled (not even in the notification center). Focus, selection and the
 shown WorkGroup are local to this capture. `resize:` and `wait:` actions keep it read-only.
 
 With input actions (key, type, click, rclick, drag, scroll-*) the capture DRIVES the TUI: they act
 exactly like a user at a TUI, for real: keys typed in a focused pane reach that program, clicks
 can pin / move / close sessions, Enter in a dialog spawns tasks. Use an isolated daemon
 (--socket / $AGSTEW_SOCKET) for anything you do not want to happen. Even then this command adds
-no implicit side effects of its own (still no PTY resize, no WorkGroup creation).
+no implicit side effects of its own (still no PTY resize, no WorkGroup creation, no notification
+handled by being shown; Space / `a` / `u` in the notification center do act).
 
 ACTIONS (one per argument, or per line of --script):
   key:C-b c            key presses, space separated: C- Ctrl, M-/A- Alt, S- Shift, D- Super/Cmd;
@@ -125,7 +128,7 @@ Examples:
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Launch or attach the dual-zone interactive TUI workspace (default when no subcommand is given)
-    #[command(after_help = "TUI Keys:\n  Tab/1-9:switch group | hjkl:select card | ,/.:scroll card rows | Enter/i:type into terminal (Ctrl-\\ or Ctrl-g exits)\n  [/]:session page | w:page layout | {/}:cycle pane | PgUp/PgDn/End:scrollback | ?:shortcuts | S:settings\n\nCtrl-b prefix (press Ctrl-b, then the key; also works while typing into a terminal):\n  c:new task | x:close | r:rename | p:pin/unpin | s/u:split/unsplit | </>:move column\n  H/L:move card one slot | K/J:move card one row | g/G:new/rename group | q or d:detach\n\nMouse: click a card to preview/focus it, drag cards/title bars to rearrange, drag borders to resize.")]
+    #[command(after_help = "TUI Keys:\n  Tab/1-9:switch group | hjkl:select card | ,/.:scroll card rows | Enter/i:type into terminal (Ctrl-\\ or Ctrl-g exits)\n  [/]:session page | w:page layout | {/}:cycle pane | PgUp/PgDn/End:scrollback | ?:shortcuts | S:settings\n  m or F3:notifications (Enter go to task, Space handled, a all infos handled, Tab Open/Handled, u reopen)\n\nCtrl-b prefix (press Ctrl-b, then the key; also works while typing into a terminal):\n  c:new task | x:close | r:rename | p:pin/unpin | s/u:split/unsplit | </>:move column\n  H/L:move card one slot | K/J:move card one row | g/G:new/rename group | q or d:detach\n\nMouse: click a card to preview/focus it, drag cards/title bars to rearrange, drag borders to resize.")]
     Tui {
         /// Directory the first WorkGroup's Main starts in when no WorkGroup exists yet (defaults to current working directory)
         #[arg(long)]
@@ -171,6 +174,13 @@ enum Commands {
     Group {
         #[command(subcommand)]
         action: GroupAction,
+    },
+
+    /// User notifications: list, raise (info / decision), mark handled, reopen
+    #[command(after_help = NOTIFY_AFTER_HELP)]
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
     },
 
     /// Spawn a new subtask (Worker) inside a WorkGroup
@@ -303,7 +313,7 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
     },
 
     /// Stream real-time single-line plain-text mailbox events (auto-exits 0 when watched subtasks close/exit so Claude `Monitor` terminates in lockstep)
-    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.\n\nEvents:\n  One line per event: reports (`status=working|blocked|done`), replies, `event=exited`, and `event=status status=idle` when a subtask that was busy goes quiet WITHOUT reporting (once per busy period; check `agstew logs <id> --tail 80`).")]
+    #[command(after_help = "Lifecycle:\n  By default, `agstew watch` exits 0 automatically once all watched subtasks in the WorkGroup close or exit (preventing 30-minute orphan `Monitor` processes). Pass `--persistent` to keep streaming indefinitely.\n\nEvents:\n  One line per event: reports (`status=working|blocked|done`), replies, `event=exited`, and `event=status status=idle` when a subtask that produced output continuously for at least 10 s goes quiet WITHOUT reporting (once per busy period; a byte of output, a short burst or a periodic tick does not count; check `agstew logs <id> --tail 80`).")]
     Watch {
         /// Filter by WorkGroup ID (defaults to $AGSTEW_GROUP_ID if set)
         #[arg(long, short = 'g')]
@@ -635,6 +645,97 @@ enum GroupAction {
     },
 }
 
+const NOTIFY_AFTER_HELP: &str = "\
+Notifications are what the TUI's notification center (🔔, key `m`) shows the user. The daemon \
+raises them only from explicit events:
+  - a subtask's `agstew report --status done` reaching Main      → info
+  - a task exiting with a non-zero code (without reporting done)  → info
+  - a `blocked` report Main has not answered (`agstew reply`, `agstew send`) within 10 min → decision
+  - Main's own `agstew notify raise`                              → info or decision
+Terminal output, running/idle changes, `agstew card`, progress reports and `agstew send` raise none.
+
+The tab shows ● for open infos and !N for N open decisions. The user handles an info by opening it; \
+a decision stays open until someone marks it handled.
+
+Examples:
+  agstew notify list                          # open notifications of $AGSTEW_GROUP_ID (else all)
+  agstew notify list --handled --json         # include handled ones, as JSON
+  agstew notify raise --kind decision \"Ship v2 today or wait for the API review?\" \"<details>\"
+  agstew notify resolve 12 --reason \"Answered in g1.t3: we wait for the review\"
+  agstew notify ack 12 --by user             # same as resolve
+  agstew notify reopen 12
+
+Handling an id that is unknown or already handled (reopening one that is open) is an error: \
+nothing changes and the exit code is 1. Closing a task marks its open notifications handled \
+(reason \"<task> was closed\"); closing a WorkGroup drops its notifications.
+
+Environment:
+  AGSTEW_GROUP_ID   default WorkGroup (list, raise)
+  AGSTEW_TASK_ID    default task for `raise`; when set, `resolve` defaults to --by steward";
+
+#[derive(Subcommand, Debug)]
+enum NotifyAction {
+    /// List notifications (open ones unless --handled)
+    List {
+        /// WorkGroup ID (defaults to $AGSTEW_GROUP_ID; every group when unset)
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+        /// Every group, even when $AGSTEW_GROUP_ID is set
+        #[arg(long, conflicts_with = "group")]
+        all_groups: bool,
+        /// Include handled notifications (with who handled them and why)
+        #[arg(long)]
+        handled: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Raise a notification for the user (`decision` = the user has to decide something)
+    Raise {
+        /// info | decision
+        #[arg(long, short = 'k', default_value = "info")]
+        kind: String,
+        /// Task the notification is about, marked on its card (defaults to $AGSTEW_TASK_ID, else the group's Main)
+        #[arg(long)]
+        task: Option<String>,
+        /// WorkGroup ID (defaults to the task's group, else $AGSTEW_GROUP_ID)
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// One-line title
+        title: String,
+        /// Full text shown when the user opens it (optional)
+        body: Option<String>,
+    },
+    /// Mark notifications handled (alias: ack)
+    #[command(visible_alias = "ack")]
+    Resolve {
+        /// Notification IDs
+        #[arg(required = true)]
+        ids: Vec<u64>,
+        /// Who handled it: user | steward (defaults to steward inside an agstew task, else user)
+        #[arg(long)]
+        by: Option<String>,
+        /// Why it is handled; required with --by steward
+        #[arg(long)]
+        reason: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reopen handled notifications
+    Reopen {
+        /// Notification IDs
+        #[arg(required = true)]
+        ids: Vec<u64>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 enum LayoutAction {
     /// Reorder a task card. Cards form one ordered sequence that the TUI wraps into rows by width
@@ -902,6 +1003,11 @@ async fn async_main() -> Result<()> {
                 }
             }
         },
+        Some(Commands::Notify { action }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            run_notify(&mut client, action).await?;
+        }
         Some(Commands::Group { action }) => {
             ensure_daemon(&socket_path).await?;
             let mut client = UdsClient::connect(&socket_path).await?;
@@ -2377,6 +2483,115 @@ fn card_compat_args(mut args: Vec<String>) -> Vec<String> {
         args[idx] = "card".to_string();
     }
     args
+}
+
+async fn run_notify(client: &mut UdsClient, action: NotifyAction) -> Result<()> {
+    let (req, json, listing) = match action {
+        NotifyAction::List {
+            group,
+            all_groups,
+            handled,
+            json,
+        } => {
+            let group_id = if all_groups { None } else { group.or_else(|| env_non_empty(ENV_GROUP_ID)) };
+            (
+                RpcRequest::ListNotifications {
+                    group_id,
+                    include_handled: handled,
+                },
+                json,
+                true,
+            )
+        }
+        NotifyAction::Raise {
+            kind,
+            task,
+            group,
+            json,
+            title,
+            body,
+        } => {
+            let kind = NotificationKind::parse(&kind)
+                .ok_or_else(|| anyhow!("invalid kind '{kind}' (expected info|decision)"))?;
+            let task_id = task.or_else(|| env_non_empty(ENV_TASK_ID));
+            let group_id = if task_id.is_some() { group } else { group.or_else(|| env_non_empty(ENV_GROUP_ID)) };
+            if task_id.is_none() && group_id.is_none() {
+                bail!("--task or --group is required outside an agstew task");
+            }
+            (
+                RpcRequest::RaiseNotification {
+                    group_id,
+                    task_id,
+                    kind,
+                    title,
+                    body: body.unwrap_or_default(),
+                },
+                json,
+                false,
+            )
+        }
+        NotifyAction::Resolve { ids, by, reason, json } => {
+            let by = match by {
+                Some(b) => NotificationHandler::parse(&b)
+                    .ok_or_else(|| anyhow!("invalid --by '{b}' (expected user|steward)"))?,
+                None if env_non_empty(ENV_TASK_ID).is_some() => NotificationHandler::Steward,
+                None => NotificationHandler::User,
+            };
+            if by == NotificationHandler::Steward && reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                bail!("--reason is required when Main (steward) marks a notification handled");
+            }
+            (RpcRequest::ResolveNotifications { ids, by, reason }, json, false)
+        }
+        NotifyAction::Reopen { ids, json } => (RpcRequest::ReopenNotifications { ids }, json, false),
+    };
+    let RpcResponse::Notifications { notifications } = client.request(&req).await? else {
+        bail!("unexpected daemon response");
+    };
+    if json {
+        println!("{}", serde_json::to_string(&notifications)?);
+    } else if listing && notifications.is_empty() {
+        println!("(no notifications)");
+    } else {
+        for n in &notifications {
+            println!("{}", format_notification_line(n));
+        }
+    }
+    Ok(())
+}
+
+fn format_notification_line(n: &Notification) -> String {
+    let mut line = format!(
+        "#{}\t{}\t{}\tgroup={}\ttask={}\tsource={}\tage={}\ttitle=\"{}\"",
+        n.id,
+        n.status.as_str(),
+        n.kind.as_str(),
+        n.group_id,
+        n.task_id,
+        n.source.as_str(),
+        format_age(n.created_at_ms),
+        n.title
+    );
+    if let Some(by) = n.handled_by {
+        line.push_str(&format!("\thandled_by={}", by.as_str()));
+        if let Some(r) = &n.handled_reason {
+            line.push_str(&format!("\treason=\"{r}\""));
+        }
+    }
+    line
+}
+
+fn format_age(at_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let s = now.saturating_sub(at_ms) / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86_399 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
 }
 
 fn env_non_empty(key: &str) -> Option<String> {

@@ -2,7 +2,8 @@ use crate::clipboard::{char_display_width, PaneSelection};
 use crate::text_input::TextInput;
 use agstew_proto::{
     short_task_id,
-    CardMoveTarget, ScreenSnapshot, SessionMoveTarget, TaskId, TaskInfo, TaskRole, TaskStatus,
+    CardMoveTarget, Notification, NotificationKind, ScreenSnapshot, SessionMoveTarget, TaskId,
+    TaskInfo, TaskRole, TaskStatus,
     TermColor, WorkGroupInfo, CELL_BOLD, CELL_INVERSE, CELL_ITALIC, CELL_UNDERLINE,
 };
 use ratatui::{
@@ -398,9 +399,37 @@ pub struct WorktreeClose {
     pub remove: bool,
 }
 
+/// State of the notification center popup. `items` is rebuilt by the app on every refresh, in
+/// display order (by WorkGroup, decisions first on the Open page).
+#[derive(Debug, Clone, Default)]
+pub struct NotifPanel {
+    /// `false` = Open page, `true` = Handled page.
+    pub handled_tab: bool,
+    pub selected_id: Option<u64>,
+    pub items: Vec<Notification>,
+    /// Handled while this Open page was showing: they stay listed (dimmed) until the page is
+    /// left, so the list does not jump under the cursor and `u` can undo.
+    pub sticky: Vec<u64>,
+    /// Scroll offset of the detail (full text) area.
+    pub detail_scroll: u16,
+}
+
+impl NotifPanel {
+    pub fn selected_index(&self) -> Option<usize> {
+        let id = self.selected_id?;
+        self.items.iter().position(|n| n.id == id)
+    }
+
+    pub fn selected(&self) -> Option<&Notification> {
+        self.selected_index().map(|i| &self.items[i])
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PromptModal {
     Keybindings,
+    /// Notification center (`m` / F3 / click 🔔).
+    Notifications(NotifPanel),
     /// Multi-page session layout overview with drag-and-drop arrangement.
     PageLayout,
     Settings {
@@ -618,6 +647,14 @@ pub struct HitMap {
     pub tab_rects: Vec<(usize, Rect)>,
     pub new_tab_rect: Option<Rect>,
     pub keybindings_btn_rect: Option<Rect>,
+    /// `🔔 N` in the top bar (opens the notification center).
+    pub bell_btn_rect: Option<Rect>,
+    /// Notification center: popup, its Open / Handled tabs and its rows (by notification id).
+    pub notif_popup_rect: Option<Rect>,
+    pub notif_tab_rects: Vec<(bool, Rect)>,
+    pub notif_row_rects: Vec<(u64, Rect)>,
+    pub notif_list_rect: Option<Rect>,
+    pub notif_detail_rect: Option<Rect>,
     /// Top-right icon button that detaches the TUI (same as `q`).
     pub detach_btn_rect: Option<Rect>,
     pub settings_btn_rect: Option<Rect>,
@@ -730,6 +767,9 @@ pub fn draw_workspace(frame: &mut Frame, view: &RenderView<'_>) -> HitMap {
         Some(PromptModal::PageLayout) => {
             render_page_layout(frame, area, active_group, view, &mut hit);
         }
+        Some(PromptModal::Notifications(panel)) => {
+            render_notifications(frame, area, panel, view, &mut hit);
+        }
         Some(modal) => render_modal(frame, area, modal, view.prefs, &mut hit),
         None => {}
     }
@@ -742,7 +782,8 @@ pub fn draw_workspace(frame: &mut Frame, view: &RenderView<'_>) -> HitMap {
     hit
 }
 
-/// Unseen-updates marker appended to a group tab's name (red, no count).
+/// Marker appended to a group tab's name while it has open `info` notifications (and no open
+/// decision, which shows as `!N` instead).
 pub const TAB_UNSEEN_DOT: &str = " ●";
 
 /// Top-left brand: `" agstew v<version> "` (this TUI binary's build version), or plain
@@ -757,29 +798,58 @@ pub fn brand_label(avail: u16, tabs_w: u16) -> String {
     }
 }
 
-/// A group tab's label without the unseen dot, as `(" <n>:<name>", "[ !blocked] ")`; the dot goes
-/// between the two.
+/// A group tab's label without the info dot, as `(" <n>:<name>", "[ !decisions] ")`; the dot
+/// goes between the two.
 fn group_tab_parts(idx: usize, g: &WorkGroupInfo) -> (String, String) {
-    let blocked_total = g
-        .tasks
-        .iter()
-        .filter(|t| t.status == TaskStatus::Blocked)
-        .count();
-    let badge = if blocked_total > 0 {
-        format!(" !{blocked_total} ")
+    let decisions = g.open_decisions();
+    let badge = if decisions > 0 {
+        format!(" !{decisions} ")
     } else {
         " ".to_string()
     };
     (format!(" {}:{}", idx + 1, g.name), badge)
 }
 
+/// The top bar's notification button: `" 🔔 N "`, or `" 🔔 "` with nothing open.
+pub fn bell_label(groups: &[WorkGroupInfo]) -> String {
+    let open: usize = groups.iter().map(|g| g.open_infos() + g.open_decisions()).sum();
+    if open == 0 {
+        " 🔔 ".to_string()
+    } else {
+        format!(" 🔔 {open} ")
+    }
+}
+
 fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mut HitMap) {
     // Icon-only Detach button pinned to the top-right corner (text glyph, filled background).
     let detach_label = " ⎋ ";
     let detach_w = display_width(detach_label) as u16;
-    let left_limit = area
+    let mut left_limit = area
         .x
         .saturating_add(area.width.saturating_sub(detach_w + 1));
+    // Notification bell, left of the detach button.
+    let bell = bell_label(view.groups);
+    let bell_w = display_width(&bell) as u16;
+    if area.width > detach_w + bell_w + 24 {
+        let rect = Rect {
+            x: left_limit.saturating_sub(bell_w),
+            y: area.y,
+            width: bell_w,
+            height: 1,
+        };
+        let any_decision = view.groups.iter().any(|g| g.open_decisions() > 0);
+        let any_open = any_decision || view.groups.iter().any(|g| g.open_infos() > 0);
+        let style = if any_decision {
+            Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if any_open {
+            Style::default().fg(Color::LightRed).bg(th().button_bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th().muted).bg(th().button_bg)
+        };
+        frame.render_widget(Paragraph::new(Span::styled(bell, style)), rect);
+        hit.bell_btn_rect = Some(rect);
+        left_limit = rect.x.saturating_sub(1);
+    }
     if area.width > detach_w + 20 {
         let rect = Rect {
             x: area.x + area.width - detach_w,
@@ -831,10 +901,10 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
         let (name, badge) = group_tab_parts(idx, g);
         let dot_w = display_width(TAB_UNSEEN_DOT) as u16;
         let base_w = (display_width(&name) + display_width(&badge)) as u16;
-        // Red dot for updates the user has not seen; never on the group being viewed, and dropped
-        // rather than pushing the group's name off a full tab bar.
-        let show_dot = idx != view.active_group_idx
-            && g.has_unseen_updates()
+        // Red dot for open infos (an open decision shows `!N` instead); dropped rather than
+        // pushing the group's name off a full tab bar.
+        let show_dot = g.open_decisions() == 0
+            && g.open_infos() > 0
             && x_cursor + base_w + dot_w <= left_limit;
         let width = base_w + if show_dot { dot_w } else { 0 };
         if x_cursor + width > left_limit {
@@ -865,7 +935,14 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, view: &RenderView<'_>, hit: &mu
                 style.fg(Color::LightRed).add_modifier(Modifier::BOLD),
             ));
         }
-        spans.push(Span::styled(badge, style));
+        if badge.trim().is_empty() {
+            spans.push(Span::styled(badge, style));
+        } else {
+            spans.push(Span::styled(
+                badge,
+                style.fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ));
+        }
         x_cursor += width;
         spans.push(Span::raw(" "));
         x_cursor += 1;
@@ -1052,9 +1129,18 @@ fn render_plus_card(frame: &mut Frame, rect: Rect) {
                 .add_modifier(Modifier::BOLD),
         ))]
     };
+    // Vertically centred in the content area; with an odd spare row the extra blank goes below
+    // (the optical centre sits slightly above the geometric one). The click target stays the
+    // whole card (`add_task_card_rect`).
+    let top = inner.height.saturating_sub(lines.len() as u16) / 2;
+    let area = Rect {
+        y: inner.y + top,
+        height: (lines.len() as u16).min(inner.height),
+        ..inner
+    };
     frame.render_widget(
         Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
-        inner,
+        area,
     );
 }
 
@@ -1174,11 +1260,29 @@ fn render_single_card(
 
     // Row 1 inside box: Title (its text is also the only drag handle for reordering).
     let mut title_drag_rect = None;
-    let title_w = inner.width.saturating_sub(right_btns_w) as usize;
+    let mut title_w = inner.width.saturating_sub(right_btns_w) as usize;
+    let mut title_x = inner.x;
+    // Open notifications about this task: `!` (a decision) or `●` (infos only).
+    let marker = view
+        .groups
+        .get(view.active_group_idx)
+        .and_then(|g| g.task_open_kind(&task.id));
+    if let Some(kind) = marker.filter(|_| title_w > 4) {
+        let glyph = if kind == NotificationKind::Decision { "! " } else { "● " };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                glyph,
+                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            )),
+            Rect { x: title_x, y: inner.y, width: 2, height: 1 },
+        );
+        title_x += 2;
+        title_w -= 2;
+    }
     if title_w > 0 {
         let raw_title = format!("{role_prefix}{} · {}", short_task_id(&task.id), task.title);
         let title_rect = Rect {
-            x: inner.x,
+            x: title_x,
             y: inner.y,
             width: title_w as u16,
             height: 1,
@@ -2145,6 +2249,7 @@ fn keybindings_lines() -> Vec<Line<'static>> {
         row("Tab / S-Tab / 1-9", "Switch WorkGroup"),
         row("^B g / ^B G", "New / Rename WorkGroup"),
         row("? / S  (F1 / F2)", "Shortcuts / Settings"),
+        row("m (F3) or click 🔔", "Notifications (● info, !N decisions)"),
         row("^B q  or  click ⎋", "Detach (sessions keep running)"),
         Line::from(""),
         head("Task cards"),
@@ -2174,6 +2279,253 @@ fn keybindings_lines() -> Vec<Line<'static>> {
             Style::default().fg(th().muted),
         )),
     ]
+}
+
+/// "3m ago"-style age of a millisecond timestamp.
+pub fn format_age(at_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let s = now.saturating_sub(at_ms) / 1000;
+    match s {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+const NOTIF_HINT_OPEN: &str =
+    " ↑↓ select · Enter go to task · Space handled · a all infos handled · Tab Handled · Esc";
+const NOTIF_HINT_HANDLED: &str = " ↑↓ select · Enter go to task · u reopen · Tab Open · Esc";
+
+/// Notification center: Open / Handled tabs, the list grouped by WorkGroup, and the selected
+/// notification's full text below it.
+fn render_notifications(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &NotifPanel,
+    view: &RenderView<'_>,
+    hit: &mut HitMap,
+) {
+    let popup_w = 104.min(area.width.saturating_sub(4));
+    let popup_h = 32.min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(popup_w) / 2,
+        y: area.y + area.height.saturating_sub(popup_h) / 2,
+        width: popup_w,
+        height: popup_h,
+    };
+    paint_floating_surface(frame, area, popup, true);
+    hit.notif_popup_rect = Some(popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface_style())
+        .border_style(Style::default().fg(th().accent).bg(th().surface_bg))
+        .title(Span::styled(
+            " Notifications ",
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 8 || inner.width < 30 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_str("Window too small · Esc", inner.width as usize),
+                Style::default().fg(th().muted),
+            )),
+            inner,
+        );
+        return;
+    }
+
+    // Row 0: the two pages.
+    let open_count: usize = view.groups.iter().map(|g| g.open_infos() + g.open_decisions()).sum();
+    let mut x = inner.x + 1;
+    for (handled, label) in [(false, format!(" Open ({open_count}) ")), (true, " Handled ".to_string())] {
+        let w = display_width(&label) as u16;
+        let style = if panel.handled_tab == handled {
+            Style::default().fg(Color::Black).bg(th().accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th().surface_fg).bg(th().button_bg)
+        };
+        let r = Rect { x, y: inner.y, width: w, height: 1 };
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), r);
+        hit.notif_tab_rects.push((handled, r));
+        x += w + 1;
+    }
+
+    let footer = Rect { y: inner.y + inner.height - 1, height: 1, ..inner };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_str(if panel.handled_tab { NOTIF_HINT_HANDLED } else { NOTIF_HINT_OPEN }, inner.width as usize),
+            Style::default().fg(th().muted),
+        )),
+        footer,
+    );
+
+    let body_h = inner.height.saturating_sub(4); // tabs, gap, separator, footer
+    let list_h = (body_h * 2 / 5).max(3).min(body_h.saturating_sub(3));
+    let list = Rect { x: inner.x, y: inner.y + 2, width: inner.width, height: list_h };
+    let sep_y = list.y + list.height;
+    let detail = Rect {
+        x: inner.x + 1,
+        y: sep_y + 1,
+        width: inner.width.saturating_sub(2),
+        height: (inner.y + inner.height - 1).saturating_sub(sep_y + 1),
+    };
+    hit.notif_list_rect = Some(list);
+    hit.notif_detail_rect = Some(detail);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(th().muted),
+        )),
+        Rect { y: sep_y, height: 1, ..inner },
+    );
+
+    if panel.items.is_empty() {
+        let msg = if panel.handled_tab {
+            "  Nothing handled yet."
+        } else {
+            "  No open notifications."
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(msg, Style::default().fg(th().muted))),
+            list,
+        );
+        return;
+    }
+
+    // Rows: a header per WorkGroup, then its notifications.
+    enum Row<'a> {
+        Group(String),
+        Item(&'a Notification),
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    let mut last_group: Option<&str> = None;
+    for n in &panel.items {
+        if last_group != Some(n.group_id.as_str()) {
+            let name = view
+                .groups
+                .iter()
+                .position(|g| g.id == n.group_id)
+                .map(|i| format!("{}:{}", i + 1, view.groups[i].name))
+                .unwrap_or_else(|| n.group_id.clone());
+            rows.push(Row::Group(name));
+            last_group = Some(n.group_id.as_str());
+        }
+        rows.push(Row::Item(n));
+    }
+    let sel_row = rows
+        .iter()
+        .position(|r| matches!(r, Row::Item(n) if Some(n.id) == panel.selected_id))
+        .unwrap_or(0);
+    let visible = list.height as usize;
+    let offset = (sel_row + 1).saturating_sub(visible);
+    let w = list.width as usize;
+    for (i, row) in rows.iter().enumerate().skip(offset).take(visible) {
+        let r = Rect { x: list.x, y: list.y + (i - offset) as u16, width: list.width, height: 1 };
+        match row {
+            Row::Group(name) => {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_str(&format!(" {name}"), w),
+                        Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
+                    )),
+                    r,
+                );
+            }
+            Row::Item(n) => {
+                let selected = Some(n.id) == panel.selected_id;
+                let (glyph, kind_style) = match (n.is_open(), n.kind) {
+                    (true, NotificationKind::Decision) => ("!", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                    (true, NotificationKind::Info) => ("●", Style::default().fg(Color::LightRed)),
+                    (false, _) => ("✓", Style::default().fg(th().muted)),
+                };
+                let right = if panel.handled_tab {
+                    let by = n.handled_by.map(|b| b.as_str()).unwrap_or("-");
+                    format!(" {by} · {} ", n.handled_at_ms.map(format_age).unwrap_or_default())
+                } else {
+                    format!(" {} ", format_age(n.created_at_ms))
+                };
+                let left = format!(
+                    "{} {:<8} {} · ",
+                    if selected { "▸" } else { " " },
+                    n.kind.as_str(),
+                    short_task_id(&n.task_id)
+                );
+                let title_w = w.saturating_sub(display_width(&left) + 2 + display_width(&right));
+                let title = truncate_str(&n.title, title_w);
+                let pad = w.saturating_sub(display_width(&left) + 2 + display_width(&title) + display_width(&right));
+                let base = if selected {
+                    Style::default().fg(Color::Black).bg(th().accent)
+                } else if !n.is_open() && !panel.handled_tab {
+                    Style::default().fg(th().muted).add_modifier(Modifier::DIM)
+                } else {
+                    Style::default().fg(th().surface_fg)
+                };
+                let line = Line::from(vec![
+                    Span::styled(left, base),
+                    Span::styled(format!("{glyph} "), if selected { base.add_modifier(Modifier::BOLD) } else { kind_style }),
+                    Span::styled(title, base.add_modifier(if n.is_open() { Modifier::BOLD } else { Modifier::empty() })),
+                    Span::styled(" ".repeat(pad), base),
+                    Span::styled(right, if selected { base } else { Style::default().fg(th().muted) }),
+                ]);
+                frame.render_widget(Paragraph::new(line), r);
+                hit.notif_row_rects.push((n.id, r));
+            }
+        }
+    }
+
+    // Detail of the selected notification.
+    let Some(n) = panel.selected() else {
+        return;
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("{} ", n.kind.as_str().to_uppercase()),
+            Style::default().fg(if n.kind == NotificationKind::Decision { Color::LightRed } else { th().accent }).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "#{} · {} · {} · {} · {}",
+                n.id,
+                n.task_id,
+                if n.task_title.is_empty() { "-" } else { n.task_title.as_str() },
+                n.source.as_str().replace('_', " "),
+                format_age(n.created_at_ms)
+            ),
+            Style::default().fg(th().muted),
+        ),
+    ])];
+    if let Some(by) = n.handled_by {
+        let mut s = format!(
+            "Handled by {} {}",
+            by.as_str(),
+            n.handled_at_ms.map(format_age).unwrap_or_default()
+        );
+        if let Some(r) = &n.handled_reason {
+            s.push_str(&format!(" — {r}"));
+        }
+        lines.push(Line::from(Span::styled(s, Style::default().fg(Color::Green))));
+    }
+    lines.push(Line::from(Span::styled(
+        n.title.clone(),
+        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+    let body = if n.body.trim().is_empty() { "(no details)" } else { n.body.as_str() };
+    for l in body.lines() {
+        lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(th().surface_fg))));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((panel.detail_scroll, 0)),
+        detail,
+    );
 }
 
 /// Page layout popup: one box per session page (sessions drawn to scale as mini boxes with
@@ -2856,6 +3208,7 @@ fn render_modal(
         }
         PromptModal::ConfirmClose { .. } => unreachable!("handled above"),
         PromptModal::PageLayout => unreachable!("rendered by render_page_layout"),
+        PromptModal::Notifications(_) => unreachable!("rendered by render_notifications"),
     };
 
     let block = Block::default()
@@ -3278,8 +3631,7 @@ mod tests {
             preview_task_id: None,
             preview_weight: 100,
             created_at_ms: 0,
-            activity_seq: 0,
-            seen_seq: 0,
+            notifications: Vec::new(),
         }
     }
 
@@ -4031,10 +4383,11 @@ mod tests {
             .sum::<u16>()
             + 5;
         let avail_for_long = version.chars().count() as u16 + 1 + tabs_w;
-        // The tab area is the full width minus the Detach button (` ⎋ ` + gap = 4 columns).
-        let row = tab_row(&groups, avail_for_long + 4);
+        // The tab area is the full width minus the Detach button (` ⎋ ` + gap = 4 columns) and
+        // the notification bell (` 🔔 ` + gap = 5 columns).
+        let row = tab_row(&groups, avail_for_long + 9);
         assert!(row.starts_with(&version) && row.contains("[+]"), "{row}");
-        let row = tab_row(&groups, avail_for_long + 3);
+        let row = tab_row(&groups, avail_for_long + 8);
         assert!(row.starts_with(" agstew   1:agstew-dev"), "{row}");
         assert!(
             row.contains(" 2:second-group") && row.contains("[+]"),
@@ -4047,6 +4400,15 @@ mod tests {
         groups: &[WorkGroupInfo],
         active: usize,
         width: u16,
+    ) -> (Vec<String>, ratatui::buffer::Buffer) {
+        draw_rows_with(groups, active, width, None)
+    }
+
+    fn draw_rows_with(
+        groups: &[WorkGroupInfo],
+        active: usize,
+        width: u16,
+        modal: Option<&PromptModal>,
     ) -> (Vec<String>, ratatui::buffer::Buffer) {
         let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
         let screens = HashMap::new();
@@ -4066,7 +4428,7 @@ mod tests {
                     prefs: &prefs,
                     drag_source: None,
                     drop_preview: None,
-                    modal: None,
+                    modal,
                     context_menu: None,
                     status_notice: None,
                 };
@@ -4084,58 +4446,162 @@ mod tests {
         (rows, buf)
     }
 
+    fn note(id: u64, group: &str, task: &str, kind: NotificationKind, open: bool) -> Notification {
+        Notification {
+            id,
+            group_id: group.into(),
+            task_id: task.into(),
+            task_title: String::new(),
+            kind,
+            source: agstew_proto::NotificationSource::Steward,
+            title: format!("note {id}"),
+            body: format!("body of note {id}\nsecond line"),
+            created_at_ms: 0,
+            status: if open {
+                agstew_proto::NotificationStatus::Open
+            } else {
+                agstew_proto::NotificationStatus::Handled
+            },
+            handled_by: (!open).then_some(agstew_proto::NotificationHandler::Steward),
+            handled_reason: (!open).then(|| "done by Main".to_string()),
+            handled_at_ms: (!open).then_some(0),
+        }
+    }
+
+    /// The `＋ New Task` card's content is centred vertically in its box at every card height
+    /// (4 content rows down to 1), never spilling out of it.
     #[test]
-    fn group_tabs_show_an_unseen_dot_instead_of_mailbox_counts() {
+    fn plus_card_content_is_vertically_centred() {
+        let render = |h: u16| -> Vec<String> {
+            let mut terminal = Terminal::new(TestBackend::new(20, h)).unwrap();
+            terminal
+                .draw(|f| render_plus_card(f, Rect { x: 0, y: 0, width: 20, height: h }))
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..h)
+                .map(|y| (0..20).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .collect()
+        };
+        // (card height, row of `＋`, row of `New Task`); rows 0 and h-1 are the border.
+        for (h, plus_row, text_row) in [(6u16, 2usize, 3usize), (5, 1, 2), (4, 1, 2), (3, 1, 1)] {
+            let rows = render(h);
+            let shown = rows.join("\n");
+            assert!(rows[0].starts_with('┌') && rows[h as usize - 1].starts_with('└'), "{shown}");
+            assert!(rows[plus_row].contains('＋'), "h={h}: ＋ not on row {plus_row}:\n{shown}");
+            assert!(rows[text_row].contains("New Task"), "h={h}: text not on row {text_row}:\n{shown}");
+            let content: Vec<usize> = (1..h as usize - 1).filter(|&r| !rows[r].trim_matches(|c| c == '│' || c == ' ').is_empty()).collect();
+            let blanks_above = content.first().unwrap() - 1;
+            let blanks_below = h as usize - 2 - content.last().unwrap();
+            assert!(blanks_above <= blanks_below && blanks_below - blanks_above <= 1, "h={h}: not centred:\n{shown}");
+        }
+        // Too small to draw anything inside: only the border, nothing overflows.
+        assert!(render(2).iter().all(|r| !r.contains('＋')));
+    }
+
+    #[test]
+    fn group_tabs_bell_and_cards_show_open_notifications() {
         let mut alpha = sample_group();
         alpha.name = "alpha".into();
+        // A blocked task alone is no longer a `!N` badge: only decisions are.
         alpha.tasks[1].status = TaskStatus::Blocked;
         let mut beta = sample_group();
         beta.id = "g2".into();
         beta.name = "beta".into();
-        beta.activity_seq = 3;
-        beta.seen_seq = 2;
-        let groups = vec![alpha.clone(), beta.clone()];
-        assert!(groups
-            .iter()
-            .any(|g| g.tasks.iter().any(|t| t.unread_count > 0)));
-
-        // Unseen updates in a background group: a red dot after its name, no count; blocked `!N`
-        // stays; no agent-mailbox `✉N` anywhere (tabs or cards).
-        let (rows, buf) = draw_rows(&groups, 0, 120);
-        assert!(
-            rows[0].contains(" 1:alpha !1 ") && rows[0].contains(" 2:beta ● "),
-            "{}",
-            rows[0]
-        );
+        let (rows, _) = draw_rows(&[alpha.clone(), beta.clone()], 0, 120);
+        assert!(rows[0].contains(" 1:alpha  ") && !rows[0].contains('!'), "{}", rows[0]);
+        assert!(rows[0].contains(" 🔔    ⎋ ") && !rows[0].contains('●'), "{}", rows[0]);
         assert!(rows.iter().all(|r| !r.contains('✉')), "{rows:#?}");
-        let byte = rows[0].find(" 2:beta ●").unwrap();
-        let col = rows[0][..byte].chars().count() as u16 + " 2:beta ".len() as u16;
-        assert_eq!(buf[(col, 0)].symbol(), "●");
-        assert_eq!(buf[(col, 0)].fg, Color::LightRed);
 
-        // The group being viewed never shows the dot, nor does a fully seen group.
-        let (rows, _) = draw_rows(&groups, 1, 120);
-        assert!(
-            rows[0].contains(" 2:beta ") && !rows[0].contains("●"),
-            "{}",
-            rows[0]
-        );
-        let mut seen = beta.clone();
-        seen.seen_seq = seen.activity_seq;
-        let (rows, _) = draw_rows(&[alpha.clone(), seen], 0, 120);
-        assert!(!rows[0].contains("●"), "{}", rows[0]);
+        // alpha: a decision on t1 and an info on t2 → `!1` only; beta: an info → `●`, also
+        // while beta is the group shown; handled ones count for nothing.
+        alpha.notifications = vec![
+            note(1, "g1", "t1", NotificationKind::Decision, true),
+            note(2, "g1", "t2", NotificationKind::Info, true),
+        ];
+        beta.notifications = vec![
+            note(3, "g2", "t1", NotificationKind::Info, true),
+            note(4, "g2", "t1", NotificationKind::Decision, false),
+        ];
+        let groups = vec![alpha.clone(), beta.clone()];
+        for active in [0, 1] {
+            let (rows, buf) = draw_rows(&groups, active, 120);
+            assert!(
+                rows[0].contains(" 1:alpha !1 ") && rows[0].contains(" 2:beta ● "),
+                "{}",
+                rows[0]
+            );
+            assert!(!rows[0].contains("alpha ●"), "{}", rows[0]);
+            // Cell rows: the wide 🔔 is followed by its blank continuation cell.
+            assert!(rows[0].contains(" 🔔  3 "), "{}", rows[0]);
+            let byte = rows[0].find(" 2:beta ●").unwrap();
+            let col = rows[0][..byte].chars().count() as u16 + " 2:beta ".len() as u16;
+            assert_eq!(buf[(col, 0)].symbol(), "●");
+            assert_eq!(buf[(col, 0)].fg, Color::LightRed);
+        }
+        // Cards: `!` for a task with an open decision, `●` for infos only.
+        let (rows, _) = draw_rows(&groups, 0, 120);
+        let text = rows.join("\n");
+        assert!(text.contains("! 🏠  t1 · Steward"), "{text}");
+        assert!(text.contains("● t2 · "), "{text}");
+        assert!(!text.contains("● t3") && !text.contains("! t3"), "{text}");
 
         // Narrow bar: the dot is dropped before it can push the group name off.
-        // `" agstew "` + gap + `" 1:alpha !1 "` + gap + `" 2:beta "` ends at column 30; the tabs
-        // must stay left of the Detach button (width - 4).
-        let fits_without_dot = 34;
-        let (rows, _) = draw_rows(&groups, 0, fits_without_dot);
-        assert!(
-            rows[0].contains(" 2:beta ") && !rows[0].contains("●"),
-            "{}",
-            rows[0]
-        );
-        let (rows, _) = draw_rows(&groups, 0, fits_without_dot + 2);
-        assert!(rows[0].contains(" 2:beta ● "), "{}", rows[0]);
+        let mut shown_without_dot = false;
+        let mut shown_with_dot = false;
+        for width in 30..70 {
+            let (rows, _) = draw_rows(&groups, 0, width);
+            if rows[0].contains("●") {
+                assert!(rows[0].contains(" 2:beta ● "), "{width}: {}", rows[0]);
+                shown_with_dot = true;
+            } else if rows[0].contains(" 2:beta ") {
+                shown_without_dot = true;
+            }
+        }
+        assert!(shown_without_dot && shown_with_dot);
+    }
+
+    #[test]
+    fn notification_center_lists_by_group_and_shows_the_selection() {
+        let mut alpha = sample_group();
+        alpha.name = "alpha".into();
+        let mut beta = sample_group();
+        beta.id = "g2".into();
+        beta.name = "beta".into();
+        alpha.notifications = vec![note(2, "g1", "t2", NotificationKind::Info, true)];
+        beta.notifications = vec![note(5, "g2", "t1", NotificationKind::Decision, true)];
+        let groups = vec![alpha.clone(), beta.clone()];
+        let panel = NotifPanel {
+            handled_tab: false,
+            selected_id: Some(5),
+            items: vec![alpha.notifications[0].clone(), beta.notifications[0].clone()],
+            sticky: Vec::new(),
+            detail_scroll: 0,
+        };
+        let modal = PromptModal::Notifications(panel.clone());
+        let (rows, _) = draw_rows_with(&groups, 0, 120, Some(&modal));
+        let text = rows.join("\n");
+        for want in [" Notifications ", "Open (2)", " Handled ", "1:alpha", "2:beta", "● note 2", "! note 5", "DECISION", "body of note 5", "second line", "Space handled"] {
+            assert!(text.contains(want), "{want:?} missing:\n{text}");
+        }
+        assert!(!text.contains("body of note 2"), "only the selection's text:\n{text}");
+        let a = text.find("1:alpha").unwrap();
+        let b = text.find("2:beta").unwrap();
+        assert!(a < b, "groups in tab order");
+
+        // Handled page: who handled it and why.
+        let handled = PromptModal::Notifications(NotifPanel {
+            handled_tab: true,
+            selected_id: Some(4),
+            items: vec![note(4, "g2", "t1", NotificationKind::Decision, false)],
+            ..panel
+        });
+        let (rows, _) = draw_rows_with(&groups, 0, 120, Some(&handled));
+        let text = rows.join("\n");
+        assert!(text.contains("Handled by steward") && text.contains("done by Main"), "{text}");
+        assert!(text.contains("u reopen") && text.contains("✓ note 4"), "{text}");
+
+        let empty = PromptModal::Notifications(NotifPanel::default());
+        let (rows, _) = draw_rows_with(&[sample_group()], 0, 120, Some(&empty));
+        assert!(rows.join("\n").contains("No open notifications."));
     }
 }

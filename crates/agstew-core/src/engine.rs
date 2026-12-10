@@ -14,7 +14,8 @@ use crate::shims::{build_pty_path, ensure_shim_dir, ensure_zdotdir_proxy};
 use crate::worktree::{cleanup_worktree, ensure_worktree, worktree_work_summary};
 use agstew_proto::{
     CardGridLayout, CardMoveTarget, CreateGroupParams, DaemonSettings, GroupId, MailboxKind,
-    MailboxMessage, ReplyTaskParams, ReportTaskParams, ScreenSnapshot, SessionColumn,
+    MailboxMessage, Notification, NotificationHandler, NotificationKind, NotificationSource,
+    NotificationStatus, ReplyTaskParams, ReportTaskParams, ScreenSnapshot, SessionColumn,
     SessionMoveTarget, SpawnTaskParams, TaskId, TaskInfo, TaskRole, TaskStatus, UpdateTaskParams,
     WaitEventsParams, WorkGroupInfo, ENV_GROUP_ID, ENV_PARENT_ID, ENV_ROLE, ENV_SOCKET,
     ENV_TASK_ID,
@@ -30,13 +31,19 @@ use tokio::sync::{broadcast, Notify};
 pub const DONE_SETTLE_MAX_MS: u64 = 60_000;
 
 /// Status-event poll period, and the thresholds for an `event=status status=idle` wake-up: a
-/// worker that was busy for at least `IDLE_EVENT_MIN_BUSY_MS` and then stayed quiet for
-/// `IDLE_EVENT_QUIET_MS` (or the idle threshold, if longer) without reporting.
+/// worker that produced output continuously (no gap longer than the idle threshold) for at
+/// least `IDLE_EVENT_MIN_BUSY_MS` and then stayed quiet for `IDLE_EVENT_QUIET_MS` (or the idle
+/// threshold, if longer) without reporting. A byte of output, a short burst or a periodic tick
+/// is not work worth waking Main for.
 pub const STATUS_POLL_MS: u64 = 500;
-const IDLE_EVENT_MIN_BUSY_MS: u64 = 2_000;
+const IDLE_EVENT_MIN_BUSY_MS: u64 = 10_000;
 const IDLE_EVENT_QUIET_MS: u64 = 5_000;
 /// A `running` phase starting this soon after a PTY resize is the program redrawing.
 const RESIZE_REDRAW_MS: u64 = 1_500;
+/// Handled notifications kept per group (open ones are never dropped).
+const MAX_HANDLED_NOTIFICATIONS: usize = 100;
+/// Longest one-line notification title (chars).
+const NOTIFICATION_TITLE_MAX: usize = 120;
 
 const DEFAULT_LOG_CAPACITY: usize = 500;
 const DEFAULT_PTY_ROWS: u16 = 24;
@@ -56,9 +63,8 @@ struct WorkGroupRecord {
     created_at_ms: u64,
     /// Last per-group task number: ids are `<group>.t<n>`, starting at `t1` in every group.
     task_seq: u64,
-    /// See `WorkGroupInfo::activity_seq` / `seen_seq`.
-    activity_seq: u64,
-    seen_seq: u64,
+    /// Notifications for the user, oldest first (see [`Notification`]).
+    notifications: Vec<Notification>,
 }
 
 struct TaskRecord {
@@ -70,8 +76,11 @@ struct TaskRecord {
     /// Process that registered `info.agent_id` from inside the pane (in-pane shim). `None` for
     /// agents launched directly as the task command, whose registration lives as long as the task.
     agent_pid: Option<u32>,
-    /// Time spent `Running` since the last idle event / report (drives `event=status` idle).
-    busy_ms: u64,
+    /// When the current (non-redraw) `running` phase was first seen; `0` outside one.
+    run_started_ms: u64,
+    /// A `running` phase with at least `IDLE_EVENT_MIN_BUSY_MS` of continuous output happened
+    /// since the last idle event / report: going quiet now earns Main an `event=status` idle.
+    idle_event_armed: bool,
     /// Status seen by the last status poll, to detect a task leaving `running`.
     observed_status: Option<TaskStatus>,
     /// When a client last changed this PTY's size (the program redraws in response).
@@ -79,6 +88,18 @@ struct TaskRecord {
     /// The current `running` phase began right after a resize: a redraw, not work. Its end is
     /// not an update for the user and it does not count towards the idle fallback event.
     running_is_redraw: bool,
+    /// An unanswered `blocked` report to Main (escalated to a `decision` notification).
+    pending_blocked: Option<PendingBlocked>,
+}
+
+/// A `blocked` question a worker reported to its group's Main, awaiting an answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingBlocked {
+    since_ms: u64,
+    question: String,
+    /// The `decision` notification raised for it once it went unanswered too long.
+    #[serde(default)]
+    notification_id: Option<u64>,
 }
 
 impl TaskRecord {
@@ -134,6 +155,8 @@ pub struct EngineHandoff {
     group_order: Vec<GroupId>,
     groups: Vec<GroupHandoff>,
     tasks: Vec<TaskHandoff>,
+    #[serde(default)]
+    next_notification_id: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,10 +172,10 @@ struct GroupHandoff {
     preview_weight: u16,
     created_at_ms: u64,
     task_seq: u64,
+    // An older daemon's `activity_seq` / `seen_seq` (the unseen-updates dot) are ignored: after
+    // an upgrade the notification list starts empty.
     #[serde(default)]
-    activity_seq: u64,
-    #[serde(default)]
-    seen_seq: u64,
+    notifications: Vec<Notification>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,6 +185,8 @@ struct TaskHandoff {
     explicit_quiet_status_at_ms: u64,
     agent_pid: Option<u32>,
     pty: Option<PtyHandoff>,
+    #[serde(default)]
+    pending_blocked: Option<PendingBlocked>,
 }
 
 const HANDOFF_VERSION: u32 = 1;
@@ -174,6 +199,7 @@ struct EngineInner {
     group_order: Vec<GroupId>,
     groups: HashMap<GroupId, WorkGroupRecord>,
     tasks: HashMap<TaskId, TaskRecord>,
+    next_notification_id: u64,
 }
 
 pub struct MailboxWaiterGuard {
@@ -478,8 +504,12 @@ impl StewardEngine {
         preferred_card_rows: Option<usize>,
         theme: Option<String>,
         pin_new_tasks: Option<bool>,
+        blocked_escalation_ms: Option<u64>,
     ) -> Result<DaemonSettings> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ms) = blocked_escalation_ms {
+            guard.settings.blocked_escalation_ms = ms;
+        }
         if let Some(t) = theme {
             guard.settings.theme = t;
         }
@@ -600,41 +630,300 @@ impl StewardEngine {
             preview_task_id,
             preview_weight: g.preview_weight,
             created_at_ms: g.created_at_ms,
-            activity_seq: g.activity_seq,
-            seen_seq: g.seen_seq,
+            // Open ones only: handled ones are fetched on demand (`ListNotifications`).
+            notifications: g.notifications.iter().filter(|n| n.is_open()).cloned().collect(),
         }
     }
 
-    /// Record an update worth the user's attention in `group_id` (drives the tab's red dot).
-    fn note_group_activity(inner: &mut EngineInner, group_id: &str) {
-        if let Some(g) = inner.groups.get_mut(group_id) {
-            g.activity_seq += 1;
+    /// Store a new open notification in `group_id` (no-op for an unknown group).
+    fn push_notification(
+        inner: &mut EngineInner,
+        group_id: &str,
+        task_id: &str,
+        kind: NotificationKind,
+        source: NotificationSource,
+        title: String,
+        body: String,
+    ) -> Option<Notification> {
+        let task_title = inner
+            .tasks
+            .get(task_id)
+            .map(|t| t.info.title.clone())
+            .unwrap_or_default();
+        inner.groups.get(group_id)?;
+        inner.next_notification_id += 1;
+        let title = one_line(&title, NOTIFICATION_TITLE_MAX);
+        let n = Notification {
+            id: inner.next_notification_id,
+            group_id: group_id.to_string(),
+            task_id: task_id.to_string(),
+            task_title,
+            kind,
+            source,
+            title: if title.is_empty() { kind.as_str().to_string() } else { title },
+            body,
+            created_at_ms: now_ms(),
+            status: NotificationStatus::Open,
+            handled_by: None,
+            handled_reason: None,
+            handled_at_ms: None,
+        };
+        let g = inner.groups.get_mut(group_id)?;
+        g.notifications.push(n.clone());
+        Self::trim_handled(g);
+        Some(n)
+    }
+
+    fn trim_handled(g: &mut WorkGroupRecord) {
+        let handled = g.notifications.iter().filter(|n| !n.is_open()).count();
+        if handled <= MAX_HANDLED_NOTIFICATIONS {
+            return;
+        }
+        // Drop the handled ones handled longest ago.
+        let mut stamps: Vec<u64> = g
+            .notifications
+            .iter()
+            .filter(|n| !n.is_open())
+            .map(|n| n.handled_at_ms.unwrap_or(0))
+            .collect();
+        stamps.sort_unstable();
+        let cutoff = stamps[handled - MAX_HANDLED_NOTIFICATIONS - 1];
+        let mut excess = handled - MAX_HANDLED_NOTIFICATIONS;
+        g.notifications.retain(|n| {
+            if excess > 0 && !n.is_open() && n.handled_at_ms.unwrap_or(0) <= cutoff {
+                excess -= 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    /// The daemon itself marks notification `id` handled by Main (an answer it saw). Reversible.
+    fn auto_resolve(inner: &mut EngineInner, group_id: &str, id: u64, reason: String) {
+        if let Some(n) = inner
+            .groups
+            .get_mut(group_id)
+            .and_then(|g| g.notifications.iter_mut().find(|n| n.id == id && n.is_open()))
+        {
+            n.status = NotificationStatus::Handled;
+            n.handled_by = Some(NotificationHandler::Steward);
+            n.handled_reason = Some(reason);
+            n.handled_at_ms = Some(now_ms());
         }
     }
 
-    /// A report or exit event landing in the group's Main (steward) mailbox is an update. The
-    /// daemon's own "went idle without reporting" status events are not: the task leaving
-    /// `running` already counted, and the event arrives seconds later (after the user may have
-    /// looked and left).
-    fn note_steward_mail(inner: &mut EngineInner, msg: &MailboxMessage) {
+    /// A report reaching the group's Main: `done` becomes an `info` notification; `blocked`
+    /// starts the unanswered-question clock (see [`Self::escalate_blocked`]). Progress reports
+    /// and reports between workers notify nobody.
+    fn notify_on_report(inner: &mut EngineInner, msg: &MailboxMessage, explicit: Option<TaskStatus>) {
         let to_steward = inner
             .groups
             .get(&msg.group_id)
-            .is_some_and(|g| g.steward_id == msg.to_task_id);
-        if to_steward && matches!(msg.kind, MailboxKind::Report | MailboxKind::Exited) {
-            Self::note_group_activity(inner, &msg.group_id);
+            .is_some_and(|g| g.steward_id == msg.to_task_id && g.steward_id != msg.from_task_id);
+        if !to_steward {
+            return;
+        }
+        match explicit {
+            Some(TaskStatus::Done) => {
+                let title = msg.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                let title = if title.trim().is_empty() { "Reported done".to_string() } else { title.to_string() };
+                Self::push_notification(
+                    inner,
+                    &msg.group_id,
+                    &msg.from_task_id,
+                    NotificationKind::Info,
+                    NotificationSource::Report,
+                    title,
+                    msg.body.clone(),
+                );
+            }
+            Some(TaskStatus::Blocked) => {
+                if let Some(rec) = inner.tasks.get_mut(&msg.from_task_id) {
+                    rec.pending_blocked = Some(PendingBlocked {
+                        since_ms: msg.timestamp_ms,
+                        question: msg.body.clone(),
+                        notification_id: None,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
-    /// The user has seen `group_id` up to `seq` (clamped to the group's current `activity_seq`).
-    pub fn mark_group_seen(&self, group_id: &str, seq: u64) -> Result<()> {
+    /// Raise a `decision` for every `blocked` question Main left unanswered for
+    /// `blocked_escalation_ms`. A question stops counting once the task leaves `blocked`
+    /// (it reports again, gets a reply / input, the user types into it, or it exits).
+    fn escalate_blocked(inner: &mut EngineInner) {
+        let limit = inner.settings.blocked_escalation_ms;
+        if limit == 0 {
+            return;
+        }
+        let now = now_ms();
+        let mut due = Vec::new();
+        for rec in inner.tasks.values_mut() {
+            let Some(p) = rec.pending_blocked.as_ref() else {
+                continue;
+            };
+            if rec.info.status != TaskStatus::Blocked || rec.info.exit_code.is_some() {
+                rec.pending_blocked = None;
+                continue;
+            }
+            if p.notification_id.is_none() && now.saturating_sub(p.since_ms) >= limit {
+                due.push((rec.info.group_id.clone(), rec.info.id.clone(), p.question.clone(), p.since_ms));
+            }
+        }
+        for (gid, tid, question, since) in due {
+            let mins = now.saturating_sub(since) / 60_000;
+            let title = question.lines().find(|l| !l.trim().is_empty()).unwrap_or("Blocked").to_string();
+            let body = format!(
+                "{tid} reported `blocked` {mins} min ago and Main has not answered yet:\n\n{question}"
+            );
+            let id = Self::push_notification(
+                inner,
+                &gid,
+                &tid,
+                NotificationKind::Decision,
+                NotificationSource::BlockedTimeout,
+                title,
+                body,
+            )
+            .map(|n| n.id);
+            if let Some(p) = inner.tasks.get_mut(&tid).and_then(|r| r.pending_blocked.as_mut()) {
+                // Even for a vanished group: never retry this question.
+                p.notification_id = Some(id.unwrap_or(u64::MAX));
+            }
+        }
+    }
+
+    /// Notifications of one group (or every group, in tab order).
+    pub fn list_notifications(&self, group_id: Option<&str>, include_handled: bool) -> Result<Vec<Notification>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gid) = group_id {
+            if !guard.groups.contains_key(gid) {
+                bail!("workgroup not found: {gid}");
+            }
+        }
+        Ok(guard
+            .group_order
+            .iter()
+            .filter(|gid| group_id.is_none_or(|want| want == gid.as_str()))
+            .filter_map(|gid| guard.groups.get(gid))
+            .flat_map(|g| g.notifications.iter())
+            .filter(|n| include_handled || n.is_open())
+            .cloned()
+            .collect())
+    }
+
+    /// Raise a notification for the user (Main's `agstew notify raise`).
+    pub fn raise_notification(
+        &self,
+        group_id: Option<&str>,
+        task_id: Option<&str>,
+        kind: NotificationKind,
+        title: &str,
+        body: &str,
+    ) -> Result<Notification> {
+        if title.trim().is_empty() {
+            bail!("a notification needs a title");
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let g = guard
-            .groups
-            .get_mut(group_id)
-            .ok_or_else(|| anyhow!("workgroup not found: {group_id}"))?;
-        g.seen_seq = g.seen_seq.max(seq.min(g.activity_seq));
-        Ok(())
+        let (gid, tid) = match (group_id, task_id) {
+            (_, Some(tid)) => {
+                let rec = guard.tasks.get(tid).ok_or_else(|| anyhow!("task not found: {tid}"))?;
+                if group_id.is_some_and(|g| g != rec.info.group_id) {
+                    bail!("task {tid} is not in workgroup {}", group_id.unwrap_or_default());
+                }
+                (rec.info.group_id.clone(), tid.to_string())
+            }
+            (Some(gid), None) => {
+                let g = guard.groups.get(gid).ok_or_else(|| anyhow!("workgroup not found: {gid}"))?;
+                (gid.to_string(), g.steward_id.clone())
+            }
+            (None, None) => bail!("give a workgroup or a task"),
+        };
+        Self::push_notification(
+            &mut guard,
+            &gid,
+            &tid,
+            kind,
+            NotificationSource::Steward,
+            title.to_string(),
+            body.to_string(),
+        )
+        .ok_or_else(|| anyhow!("workgroup not found: {gid}"))
+    }
+
+    /// Mark notifications handled. Main (`by` = steward) must say why. An unknown or already
+    /// handled id fails the whole call (nothing changes).
+    pub fn resolve_notifications(
+        &self,
+        ids: &[u64],
+        by: NotificationHandler,
+        reason: Option<String>,
+    ) -> Result<Vec<Notification>> {
+        let reason = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        if by == NotificationHandler::Steward && reason.is_none() {
+            bail!("--reason is required when Main (steward) handles a notification");
+        }
+        self.update_notifications(ids, true, |n| {
+            {
+                n.status = NotificationStatus::Handled;
+                n.handled_by = Some(by);
+                n.handled_reason = reason.clone();
+                n.handled_at_ms = Some(now_ms());
+            }
+        })
+    }
+
+    /// Undo "handled". An unknown or open id fails the whole call (nothing changes).
+    pub fn reopen_notifications(&self, ids: &[u64]) -> Result<Vec<Notification>> {
+        self.update_notifications(ids, false, |n| {
+            n.status = NotificationStatus::Open;
+            n.handled_by = None;
+            n.handled_reason = None;
+            n.handled_at_ms = None;
+        })
+    }
+
+    /// Apply `f` to notifications `ids`, which must all exist and be open (`want_open`) or all
+    /// be handled.
+    fn update_notifications(
+        &self,
+        ids: &[u64],
+        want_open: bool,
+        mut f: impl FnMut(&mut Notification),
+    ) -> Result<Vec<Notification>> {
+        if ids.is_empty() {
+            bail!("no notification ids given");
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            let Some(n) = guard
+                .groups
+                .values()
+                .find_map(|g| g.notifications.iter().find(|n| n.id == *id))
+            else {
+                bail!("notification not found: {id}");
+            };
+            match (want_open, n.is_open()) {
+                (true, false) => bail!(
+                    "notification {id} is already handled (by {}); `agstew notify reopen {id}` first",
+                    n.handled_by.map(|b| b.as_str()).unwrap_or("?")
+                ),
+                (false, true) => bail!("notification {id} is open, nothing to reopen"),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for g in guard.groups.values_mut() {
+            for n in g.notifications.iter_mut().filter(|n| ids.contains(&n.id)) {
+                f(n);
+                out.push(n.clone());
+            }
+            Self::trim_handled(g);
+        }
+        out.sort_by_key(|n| n.id);
+        Ok(out)
     }
 
     pub fn create_group(self: &Arc<Self>, params: CreateGroupParams) -> Result<WorkGroupInfo> {
@@ -746,8 +1035,7 @@ impl StewardEngine {
             preview_weight: 100,
             created_at_ms: created_at,
             task_seq: 1,
-            activity_seq: 0,
-            seen_seq: 0,
+            notifications: Vec::new(),
         };
         guard.tasks.insert(
             steward_id.clone(),
@@ -758,10 +1046,12 @@ impl StewardEngine {
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
-                busy_ms: 0,
+                run_started_ms: 0,
+                idle_event_armed: false,
                 observed_status: None,
                 resized_at_ms: 0,
                 running_is_redraw: false,
+                pending_blocked: None,
             },
         );
         guard.group_order.push(group_id.clone());
@@ -965,10 +1255,12 @@ impl StewardEngine {
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
-                busy_ms: 0,
+                run_started_ms: 0,
+                idle_event_armed: false,
                 observed_status: None,
                 resized_at_ms: 0,
                 running_is_redraw: false,
+                pending_blocked: None,
             },
         );
         append_log(
@@ -1064,27 +1356,16 @@ impl StewardEngine {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let threshold = guard.settings.idle_threshold_ms;
             let quiet_needed = threshold.max(IDLE_EVENT_QUIET_MS);
-            // A task leaving `running` (to idle / done / blocked / exited) is an update for the
-            // user; mere output is not.
-            let mut settled = Vec::new();
             for rec in guard.tasks.values_mut() {
                 let now = Self::snapshot_task_record(rec, false, threshold).status;
                 let prev = rec.observed_status.replace(now);
                 if now == TaskStatus::Running && prev != Some(TaskStatus::Running) {
-                    // First viewing a group resizes its PTYs; the redraw that follows is no update.
+                    // Viewing a group resizes its PTYs; the redraw that follows is not work.
                     rec.running_is_redraw =
                         now_ms().saturating_sub(rec.resized_at_ms) <= RESIZE_REDRAW_MS;
                 }
-                if prev == Some(TaskStatus::Running)
-                    && now != TaskStatus::Running
-                    && !rec.running_is_redraw
-                {
-                    settled.push(rec.info.group_id.clone());
-                }
             }
-            for gid in settled {
-                Self::note_group_activity(&mut guard, &gid);
-            }
+            Self::escalate_blocked(&mut guard);
             let ids: Vec<TaskId> = guard.tasks.keys().cloned().collect();
             for tid in ids {
                 let (status, quiet, group_id, parent, title, last_line) = {
@@ -1107,24 +1388,34 @@ impl StewardEngine {
                     )
                 };
                 let rec = guard.tasks.get_mut(&tid).expect("checked above");
+                let now = now_ms();
                 match status {
                     TaskStatus::Running => {
-                        if !rec.running_is_redraw {
-                            rec.busy_ms += STATUS_POLL_MS;
+                        if rec.running_is_redraw {
+                            continue;
+                        }
+                        if rec.run_started_ms == 0 {
+                            rec.run_started_ms = now;
+                        }
+                        // Continuous output so far: from the phase start to the last output.
+                        let last_output = now.saturating_sub(quiet);
+                        if last_output.saturating_sub(rec.run_started_ms) >= IDLE_EVENT_MIN_BUSY_MS {
+                            rec.idle_event_armed = true;
                         }
                         continue;
                     }
-                    TaskStatus::Idle => {}
+                    TaskStatus::Idle => rec.run_started_ms = 0,
                     // Reported (done / blocked): nothing to fall back on.
                     _ => {
-                        rec.busy_ms = 0;
+                        rec.run_started_ms = 0;
+                        rec.idle_event_armed = false;
                         continue;
                     }
                 }
-                if rec.busy_ms < IDLE_EVENT_MIN_BUSY_MS || quiet < quiet_needed {
+                if !rec.idle_event_armed || quiet < quiet_needed {
                     continue;
                 }
-                rec.busy_ms = 0;
+                rec.idle_event_armed = false;
                 let Some(to) = Self::nearest_live_ancestor(&guard, &group_id, parent.as_deref())
                     .or_else(|| guard.groups.get(&group_id).map(|g| g.steward_id.clone()))
                 else {
@@ -1170,6 +1461,8 @@ impl StewardEngine {
                     .tasks
                     .get_mut(&params.from_task_id)
                     .ok_or_else(|| anyhow!("sender task not found: {}", params.from_task_id))?;
+                // Any new report supersedes an earlier unanswered `blocked` question.
+                let superseded = from_rec.pending_blocked.take();
                 if let Some(st) = params.status {
                     from_rec.info.status = st;
                     if st == TaskStatus::Running {
@@ -1186,6 +1479,10 @@ impl StewardEngine {
                 let title = from_rec.info.title.clone();
                 let st = from_rec.info.status;
                 let parent = from_rec.info.parent_id.clone();
+                if let Some(nid) = superseded.and_then(|p| p.notification_id) {
+                    let reason = format!("{} reported `{}` since", params.from_task_id, st.as_str());
+                    Self::auto_resolve(&mut guard, &gid, nid, reason);
+                }
                 (gid, title, parent, st)
             };
 
@@ -1220,7 +1517,7 @@ impl StewardEngine {
                 .ok_or_else(|| anyhow!("recipient task not found: {to_task_id}"))?;
             target.mailbox.push(message.clone());
             target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
-            Self::note_steward_mail(&mut guard, &message);
+            Self::notify_on_report(&mut guard, &message, params.status);
             message
         };
 
@@ -1274,6 +1571,7 @@ impl StewardEngine {
                 || (target.info.status == TaskStatus::Blocked && target.info.exit_code.is_none());
             target.info.status = TaskStatus::Running;
             target.explicit_quiet_status_at_ms = 0;
+            let answered = target.pending_blocked.take();
 
             let (message, direct_pty, agent_meta) = if has_mailbox_waiter {
                 let msg = MailboxMessage {
@@ -1315,6 +1613,11 @@ impl StewardEngine {
             };
 
             target.info.unread_count = target.mailbox.iter().filter(|m| !m.read).count();
+            if let Some(nid) = answered.and_then(|p| p.notification_id) {
+                let gid = message.group_id.clone();
+                let reason = format!("{} replied: {}", message.from_task_id, one_line(&raw_text, 200));
+                Self::auto_resolve(&mut guard, &gid, nid, reason);
+            }
             (message, direct_pty, agent_meta)
         };
 
@@ -1343,13 +1646,44 @@ impl StewardEngine {
             } else {
                 TaskStatus::Exited
             };
+            let failed = exit_code != 0 && task_rec.info.status != TaskStatus::Done;
             task_rec.info.status = final_status;
             task_rec.info.summary = format!("Exited (code {exit_code})");
+            let pending = task_rec.pending_blocked.take();
+            let last_output = if failed {
+                task_rec.pty.as_ref().map(|p| p.log_tail(8)).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             let gid = task_rec.info.group_id.clone();
             let from_title = task_rec.info.title.clone();
             let parent = task_rec.info.parent_id.clone();
             let is_steward = task_rec.info.role == TaskRole::Steward;
+            if let Some(nid) = pending.and_then(|p| p.notification_id) {
+                let reason = format!("{task_id} exited (code {exit_code})");
+                Self::auto_resolve(&mut guard, &gid, nid, reason);
+            }
+            if failed {
+                let mut body = format!("{task_id} · {from_title} exited with code {exit_code}.");
+                let tail: Vec<&String> = last_output.iter().filter(|l| !l.trim().is_empty()).collect();
+                if !tail.is_empty() {
+                    body.push_str("\n\nLast output:");
+                    for l in tail {
+                        body.push_str("\n  ");
+                        body.push_str(l);
+                    }
+                }
+                Self::push_notification(
+                    &mut guard,
+                    &gid,
+                    task_id,
+                    NotificationKind::Info,
+                    NotificationSource::Exit,
+                    format!("Exited with code {exit_code}"),
+                    body,
+                );
+            }
 
             if is_steward {
                 None
@@ -1374,7 +1708,6 @@ impl StewardEngine {
                         target_rec.info.unread_count =
                             target_rec.mailbox.iter().filter(|m| !m.read).count();
                     }
-                    Self::note_steward_mail(&mut guard, &msg);
                     Some(msg)
                 } else {
                     None
@@ -1617,23 +1950,32 @@ impl StewardEngine {
             if let Some(code) = rec.info.exit_code {
                 bail!("task {task_id} process has already exited (code {code}); cannot send input");
             }
+            let mut answered = None;
             if press_enter {
                 rec.info.status = TaskStatus::Running;
                 rec.explicit_quiet_status_at_ms = 0;
                 if !text.trim().is_empty() {
                     rec.info.summary = text.trim().to_string();
                 }
+                // Input typed into a task that asked a `blocked` question answers it.
+                answered = rec.pending_blocked.take();
             }
             let pty = rec
                 .pty
                 .clone()
                 .ok_or_else(|| anyhow!("task has no PTY: {task_id}"))?;
-            (
+            let out = (
                 pty,
                 rec.active_agent_id(),
                 rec.info.command.clone(),
                 rec.info.role == TaskRole::Worker,
-            )
+            );
+            let gid = rec.info.group_id.clone();
+            if let Some(nid) = answered.and_then(|p| p.notification_id) {
+                let reason = format!("input was sent to {task_id}: {}", one_line(text, 200));
+                Self::auto_resolve(&mut guard, &gid, nid, reason);
+            }
+            out
         };
         if press_enter {
             let submit_frames =
@@ -1890,6 +2232,21 @@ impl StewardEngine {
                     t.info.parent_id = adoptive.clone();
                 }
             }
+            // Its open notifications are settled: nothing to go to any more.
+            let open_ids: Vec<u64> = guard
+                .groups
+                .get(&gid)
+                .map(|g| {
+                    g.notifications
+                        .iter()
+                        .filter(|n| n.is_open() && n.task_id == task_id)
+                        .map(|n| n.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in open_ids {
+                Self::auto_resolve(&mut guard, &gid, id, format!("{task_id} was closed"));
+            }
             let mut wt_info = None;
             if let Some(g) = guard.groups.get_mut(&gid) {
                 g.task_order.retain(|id| id != task_id);
@@ -1966,8 +2323,7 @@ impl StewardEngine {
                 preview_weight: g.preview_weight,
                 created_at_ms: g.created_at_ms,
                 task_seq: g.task_seq,
-                activity_seq: g.activity_seq,
-                seen_seq: g.seen_seq,
+                notifications: g.notifications.clone(),
             })
             .collect();
         let tasks = guard
@@ -1983,6 +2339,7 @@ impl StewardEngine {
                     .as_ref()
                     .filter(|_| t.info.exit_code.is_none())
                     .map(|p| p.handoff()),
+                pending_blocked: t.pending_blocked.clone(),
             })
             .collect();
         EngineHandoff {
@@ -1993,6 +2350,7 @@ impl StewardEngine {
             group_order: guard.group_order.clone(),
             groups,
             tasks,
+            next_notification_id: guard.next_notification_id,
         }
     }
 
@@ -2032,6 +2390,7 @@ impl StewardEngine {
                 }
                 None => None,
             };
+            let has_pty = pty.is_some();
             tasks.insert(
                 tid,
                 TaskRecord {
@@ -2041,10 +2400,14 @@ impl StewardEngine {
                     explicit_quiet_status_at_ms: t.explicit_quiet_status_at_ms,
                     pty,
                     agent_pid: t.agent_pid,
-                    busy_ms: 0,
+                    run_started_ms: 0,
+                    idle_event_armed: false,
                     observed_status: None,
-                    resized_at_ms: 0,
+                    // Restoring nudges every PTY with SIGWINCH so full-screen apps repaint; that
+                    // redraw is no update (no red dot, no idle event), like a TUI resize.
+                    resized_at_ms: if has_pty { now_ms() } else { 0 },
                     running_is_redraw: false,
+                    pending_blocked: t.pending_blocked,
                 },
             );
         }
@@ -2066,8 +2429,7 @@ impl StewardEngine {
                         preview_weight: g.preview_weight,
                         created_at_ms: g.created_at_ms,
                         task_seq: g.task_seq,
-                        activity_seq: g.activity_seq,
-                        seen_seq: g.seen_seq,
+                        notifications: g.notifications,
                     },
                 )
             })
@@ -2079,6 +2441,7 @@ impl StewardEngine {
         guard.group_order = h.group_order;
         guard.groups = groups;
         guard.tasks = tasks;
+        guard.next_notification_id = h.next_notification_id;
         Ok(())
     }
 
@@ -2098,6 +2461,17 @@ impl StewardEngine {
     }
 }
 
+/// First non-empty line of `text`, trimmed and cut to `max` chars (with `…`).
+fn one_line(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let mut out: String = line.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod reminder_tests {
     use super::*;
@@ -2114,5 +2488,75 @@ mod reminder_tests {
         // Slash commands / shell mode are delivered verbatim.
         assert_eq!(with_report_reminder("/compact", true), "/compact");
         assert_eq!(with_report_reminder("!ls", true), "!ls");
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    #[test]
+    fn one_line_takes_the_first_non_empty_line_and_cuts_it() {
+        assert_eq!(one_line("\n  \n  Ship it?  \nmore", 50), "Ship it?");
+        assert_eq!(one_line("abcdef", 4), "abc…");
+        assert_eq!(one_line("", 4), "");
+    }
+
+    /// A hand-off written by 0.1.3 / the red-dot build (`activity_seq` / `seen_seq`, no
+    /// notifications) loads with an empty notification list; one written by this build still
+    /// loads in those older daemons (they ignore the new fields), so `agstew reload` works both
+    /// ways.
+    #[test]
+    fn handoff_is_compatible_with_the_previous_format_both_ways() {
+        let old_group = r#"{"id":"g1","name":"A","root_dir":"/tmp","steward_id":"g1.t1",
+            "task_order":["g1.t1"],"card_grid":{"rows":[["g1.t1"]],"preferred_rows":1},
+            "session_columns":[],"preview_task_id":null,"preview_weight":100,"created_at_ms":1,
+            "task_seq":1,"activity_seq":7,"seen_seq":3}"#;
+        let g: GroupHandoff = serde_json::from_str(old_group).unwrap();
+        assert!(g.notifications.is_empty());
+        let old_settings = r#"{"idle_threshold_ms":1800,"theme":"slate","pin_new_tasks":true}"#;
+        let st: DaemonSettings = serde_json::from_str(old_settings).unwrap();
+        assert_eq!(st.blocked_escalation_ms, 600_000);
+        let old_engine = r#"{"version":1,"next_group_num":1,"next_seq":5,
+            "settings":{"idle_threshold_ms":1800,"theme":"slate","pin_new_tasks":true},
+            "group_order":[],"groups":[],"tasks":[]}"#;
+        let h: EngineHandoff = serde_json::from_str(old_engine).unwrap();
+        assert_eq!((h.next_seq, h.next_notification_id), (5, 0));
+
+        // The previous build's shape of a group hand-off: our output must load into it.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct PrevGroupHandoff {
+            id: GroupId,
+            task_order: Vec<TaskId>,
+            card_grid: CardGridLayout,
+            session_columns: Vec<SessionColumn>,
+            task_seq: u64,
+            #[serde(default)]
+            activity_seq: u64,
+            #[serde(default)]
+            seen_seq: u64,
+        }
+        let mut g = g;
+        g.notifications.push(Notification {
+            id: 1,
+            group_id: "g1".into(),
+            task_id: "g1.t1".into(),
+            task_title: "Main".into(),
+            kind: NotificationKind::Decision,
+            source: NotificationSource::Steward,
+            title: "t".into(),
+            body: "b".into(),
+            created_at_ms: 1,
+            status: NotificationStatus::Open,
+            handled_by: None,
+            handled_reason: None,
+            handled_at_ms: None,
+        });
+        let json = serde_json::to_string(&g).unwrap();
+        let prev: PrevGroupHandoff = serde_json::from_str(&json).unwrap();
+        assert_eq!((prev.activity_seq, prev.seen_seq), (0, 0));
+        let back: GroupHandoff = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.notifications.len(), 1);
     }
 }

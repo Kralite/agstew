@@ -66,10 +66,13 @@ pub fn live_reload_keeps_sessions_mailboxes_layout_and_watchers() {
     // Unread mail for a task nobody is watching (a watcher would flush and mark it read).
     e.ok_as(Some(st), &["report", "--to", &claude.id, "unread before reload"]);
     e.ok(&["layout", "move-session", "-g", &g, &ticker.id, "--col", "0"]);
-    // The user has seen the group up to here (what a TUI viewing it sends).
-    e.wait_until("an unseen update", || e.group(&g).has_unseen_updates());
-    let seen = e.group(&g).activity_seq;
-    e.mark_group_seen(&g, seen);
+    // Notifications (open and handled) survive the reload, ids included.
+    e.ok_as(Some(st), &["notify", "raise", "--kind", "decision", "Pick a region", "eu or us?"]);
+    let info = e.ok_as(Some(st), &["notify", "raise", "FYI", "--json"]);
+    let info: Vec<agstew_proto::Notification> = serde_json::from_str(&info).unwrap();
+    e.ok(&["notify", "resolve", &info[0].id.to_string(), "--by", "steward", "--reason", "seen"]);
+    let notes_before = e.notifications(&g, true);
+    assert_eq!(notes_before.len(), 2);
     let before_status = e.ok(&["daemon", "status"]);
     let before_layout = e.group(&g).session_columns;
     let watch = e.spawn_bg(Some(st), &["watch", "--persistent"]);
@@ -79,9 +82,7 @@ pub fn live_reload_keeps_sessions_mailboxes_layout_and_watchers() {
 
     assert_eq!(e.ok(&["daemon", "status"]), before_status, "same groups / tasks");
     assert_eq!(e.group(&g).session_columns, before_layout, "layout survives");
-    let after = e.group(&g);
-    assert_eq!(after.seen_seq, seen, "seen state survives");
-    assert!(after.activity_seq >= seen, "activity counter survives");
+    assert_eq!(e.notifications(&g, true), notes_before, "notifications survive");
     assert!(e.peek(&claude.id).iter().any(|m| m.body == "unread before reload"), "mailbox survives");
     // Same process, still producing output into the same PTY.
     let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap();
@@ -98,6 +99,11 @@ pub fn live_reload_keeps_sessions_mailboxes_layout_and_watchers() {
     let exit = watch.wait_line(&format!("event=exited from={}(ticker)", ticker.id));
     assert!(exit.contains("Process exited with code 5"), "{exit}");
     assert_eq!(e.task(&ticker.id).exit_code, Some(5));
+    // The failed exit after the reload is a new notification, numbered after the old ones.
+    let notes = e.notifications(&g, false);
+    let failed = notes.iter().find(|n| n.task_id == ticker.id).expect("exit notification");
+    assert_eq!(failed.title, "Exited with code 5");
+    assert!(notes_before.iter().all(|n| n.id < failed.id), "{notes:?}");
 }
 
 pub fn detach_persistence_and_group_crud() {

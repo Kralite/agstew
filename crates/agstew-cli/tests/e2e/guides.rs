@@ -70,7 +70,8 @@ pub fn watch_streams_idle_status_when_a_worker_forgets_to_report() {
     let e = E2e::new("idle-event");
     let (g, s) = e.group_new("idle", None, &["/bin/sh"]);
     let watch = e.spawn_bg(Some(as_task(&g, &s, None)), &["watch", "--persistent"]);
-    // Works for ~3s, prints a final line, then goes silent without `agstew report`.
+    // Works for ~11s (the fallback needs 10s of continuous output), prints a final line, then
+    // goes silent without `agstew report`.
     let w = e.spawn(
         Some(as_task(&g, &s, None)),
         &[
@@ -79,7 +80,7 @@ pub fn watch_streams_idle_status_when_a_worker_forgets_to_report() {
             "--",
             "/bin/sh",
             "-c",
-            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo step $i; sleep 0.25; done; echo IDLE_FINAL; sleep 600",
+            "i=0; while [ $i -lt 44 ]; do echo step $i; sleep 0.25; i=$((i+1)); done; echo IDLE_FINAL; sleep 600",
         ],
     );
     let line = watch.wait_line("event=status");
@@ -183,7 +184,16 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
         let spawn_at = steward.find("Spawn subtasks").expect("spawn instruction");
         assert!(rule_at < spawn_at, "{agent}: rule must precede the spawn instruction");
         assert!(!steward.to_lowercase().contains("at most"), "{agent}: no subtask limit");
+        // How to put a decision in front of the user (stewards only).
+        assert!(
+            steward.contains("agstew notify raise --kind decision \"<one-line question>\"")
+                && steward.contains("agstew notify ack <id> --reason")
+                && steward.contains("`agstew notify list` shows the ids")
+                && steward.contains("so do not raise those again"),
+            "{agent} steward guide lacks the notification sentence:\n{steward}"
+        );
         let worker = context(&e, agent, &g, "g1.t9", Some(&s));
         assert!(!worker.contains("When to spawn vs. do it yourself"), "{agent} worker guide must not carry it");
+        assert!(!worker.contains("agstew notify"), "{agent} worker guide must not carry it");
     }
 }

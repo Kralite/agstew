@@ -2,6 +2,17 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## 未发布
+
+- **通知中心**取代了未读更新红点。通知是 Daemon 中明确记录的条目，只为需要你处理的事情产生：子任务的 `done` 汇报送达 Main，或任务在汇报 done 之前以非 0 退出码退出时，产生 *info*；向 Main 提出的 `blocked` 问题 10 分钟仍未答复，或 Main 用 `agstew notify raise --kind decision` 请你决定时，产生 *decision*。终端输出、空闲 / 运行切换、进度汇报、正常退出、重绘和 `agstew reload` 都不再产生标记。
+  - 工作组标签页上 `●` 表示有未处理的 info，`!N` 表示有 N 条未处理的 decision（单纯处于 blocked 的任务不再显示 `!N`），卡片上显示同样的标记，`⎋` 左侧的 `🔔 N` 统计所有工作组。切换到某个组不再清除任何标记。
+  - 通知中心（`m`、`F3` 或单击 `🔔`）按工作组列出未处理通知，decision 在前，并显示选中通知的全文。`Enter` 跳到任务，`Space` 标为已处理，`a` 将所有 info 标为已处理，`Tab` 切到 Handled 页查看处理人与理由，`u` 重新打开；也支持鼠标单击和滚轮。info 选中即算处理；decision 只有你明确处理才算。
+  - 答复问题（`reply` / `send`）、关闭任务或关闭工作组时会自动处理相关通知，记录理由并可撤销。
+  - 新增 `agstew notify list | raise | ack (resolve) | reopen`（支持 `--json`）；注入给 Main 的指南说明了何时发起 decision，以及如何附理由 `ack`。
+  - 通知在 `agstew reload` 后保留。0.1.3 的未读状态不会迁移过来（列表从空开始）；热重载回 0.1.3 会保留全部会话，但丢失通知。
+- **空闲兜底事件需要 10 秒输出**：子任务未汇报就安静下来时的 `event=status status=idle` 唤醒，现在要求一段运行期内至少持续输出 10 秒，单个字节、一小段输出或周期性刷新不再唤醒 Main。
+- `＋ New Task` 卡片的内容垂直居中，终端较矮时同样如此。
+
 ## 0.1.3
 
 - **任务卡片改为 4 行**：依次为标题；独占一行的任务目录（带 `⎇` Worktree 标记）；状态与 Agent（`▶ RUN · Claude Code`，普通 Shell 只显示状态）；最新动态，即启动命令、最近一次 `agstew card --summary`、report 或发给该任务的一行输入。终端较矮时先省去动态行。

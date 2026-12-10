@@ -25,6 +25,7 @@ mod layout;
 mod lifecycle;
 mod mailbox;
 mod nested;
+mod notify;
 mod screenshot;
 mod tui;
 mod wakeup;
@@ -39,6 +40,7 @@ fn main() {
     let mut tests = Vec::new();
     tests.extend(lifecycle::tests());
     tests.extend(mailbox::tests());
+    tests.extend(notify::tests());
     tests.extend(agents::tests());
     tests.extend(guides::tests());
     tests.extend(wakeup::tests());

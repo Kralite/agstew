@@ -575,7 +575,8 @@ async fn idle_worker_without_report_emits_status_event() {
         RpcResponse::GroupCreated { group } => (group.id, group.steward_id),
         other => panic!("unexpected: {:?}", other),
     };
-    // Busy for ~3s, then silent forever (never reports).
+    // Busy for ~11s (the fallback needs 10s of continuous output), then silent forever (never
+    // reports).
     let worker_id = match client
         .request(&RpcRequest::SpawnTask(SpawnTaskParams {
             group_id: Some(group_id.clone()),
@@ -587,7 +588,7 @@ async fn idle_worker_without_report_emits_status_event() {
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo work $i; sleep 0.25; done; echo FINAL_LINE; sleep 600".into(),
+                "i=0; while [ $i -lt 44 ]; do echo work $i; sleep 0.25; i=$((i+1)); done; echo FINAL_LINE; sleep 600".into(),
             ],
             cwd: None,
             worktree: None,
@@ -607,7 +608,7 @@ async fn idle_worker_without_report_emits_status_event() {
         .start_watch(Some(group_id.clone()), Some(steward_id.clone()))
         .await
         .unwrap();
-    let ev = tokio::time::timeout(Duration::from_secs(20), watch_client.next_watch_event())
+    let ev = tokio::time::timeout(Duration::from_secs(40), watch_client.next_watch_event())
         .await
         .expect("an idle status event should arrive")
         .unwrap()

@@ -380,10 +380,33 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 engine.close_group(&group_id)?;
                 Ok(RpcResponse::Ok)
             }
-            RpcRequest::MarkGroupSeen { group_id, seq } => {
-                engine.mark_group_seen(&group_id, seq)?;
-                Ok(RpcResponse::Ok)
-            }
+            RpcRequest::ListNotifications {
+                group_id,
+                include_handled,
+            } => Ok(RpcResponse::Notifications {
+                notifications: engine.list_notifications(group_id.as_deref(), include_handled)?,
+            }),
+            RpcRequest::RaiseNotification {
+                group_id,
+                task_id,
+                kind,
+                title,
+                body,
+            } => Ok(RpcResponse::Notifications {
+                notifications: vec![engine.raise_notification(
+                    group_id.as_deref(),
+                    task_id.as_deref(),
+                    kind,
+                    &title,
+                    &body,
+                )?],
+            }),
+            RpcRequest::ResolveNotifications { ids, by, reason } => Ok(RpcResponse::Notifications {
+                notifications: engine.resolve_notifications(&ids, by, reason)?,
+            }),
+            RpcRequest::ReopenNotifications { ids } => Ok(RpcResponse::Notifications {
+                notifications: engine.reopen_notifications(&ids)?,
+            }),
             RpcRequest::SpawnTask(params) => Ok(RpcResponse::TaskSpawned {
                 task: engine.spawn_task(params)?,
             }),
@@ -455,6 +478,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 preferred_card_rows,
                 theme,
                 pin_new_tasks,
+                blocked_escalation_ms,
             } => Ok(RpcResponse::Settings {
                 settings: engine.update_settings(
                     idle_threshold_ms,
@@ -462,6 +486,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                     preferred_card_rows,
                     theme,
                     pin_new_tasks,
+                    blocked_escalation_ms,
                 )?,
             }),
             RpcRequest::SetPin { task_id, pinned } => Ok(RpcResponse::TaskUpdated {

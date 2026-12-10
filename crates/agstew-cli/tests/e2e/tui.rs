@@ -5,7 +5,7 @@
 //! scrollback, resizing, detach / re-attach.
 
 use crate::support::{as_task, runner::Test, E2e};
-use agstew_proto::{RpcRequest, RpcResponse, TaskStatus};
+use agstew_proto::{NotificationHandler, NotificationKind, RpcRequest, RpcResponse, TaskStatus};
 use agstew_server::UdsClient;
 use agstew_tui::render::{InputMode, PromptModal};
 use agstew_tui::HeadlessTui;
@@ -27,7 +27,9 @@ pub fn tests() -> Vec<Test> {
         close_dialog_offers_worktree_removal_based_on_its_state,
         text_fields_edit_at_the_cursor,
         main_window_border_has_its_own_accent,
-        group_tab_red_dot_marks_unseen_updates_until_viewed,
+        notification_center_badges_and_panel,
+        notification_center_long_text_and_small_terminals,
+        notification_center_two_clients_and_cli_stay_in_sync,
         status_bar_path_keeps_clear_of_the_hint,
     ]
 }
@@ -120,8 +122,11 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
 
     block_on(async {
         let mut t = attach(&e).await;
-        // Tab bar: name and blocked badge (no agent-mailbox ✉N count); buttons.
-        see(&mut t, " 1:alpha !1 ").await;
+        // Tab bar: the name only — a blocked task is no badge (only open decision notifications
+        // are, see `notification_center_*`), no agent-mailbox ✉N count; buttons.
+        see(&mut t, " 1:alpha ").await;
+        see(&mut t, "▲ BLOCK · Antigravity").await;
+        assert!(!t.contains("1:alpha !") && !t.contains("1:alpha ●"), "{}", t.text());
         assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
         // Brand carries this build's version (the TUI binary's own).
         assert!(
@@ -174,7 +179,7 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         e.ok_as(Some(as_task(&g, &codex.id, Some(&s))), &["update", "--status", "done", "--summary", "all green"]);
         e.ok(&["inbox", "--task", &s]);
         until(&mut t, "done", |t| {
-            t.contains("✓ DONE · Codex") && t.contains("│all green") && t.contains("1:alpha !1")
+            t.contains("✓ DONE · Codex") && t.contains("│all green")
         })
         .await;
         assert!(
@@ -839,80 +844,273 @@ pub fn main_window_border_has_its_own_accent() {
     });
 }
 
-/// The red dot on a group tab: set by updates the user has not seen (a report reaching Main, a
-/// task leaving `running`), never on the group being viewed, cleared — for every TUI, in the
-/// daemon — by switching to it. Agent mailbox counts (`✉N`) are not shown.
-pub fn group_tab_red_dot_marks_unseen_updates_until_viewed() {
-    let e = E2e::new("tui-unseen-dot");
-    let (_ga, _sa) = e.group_new("alpha", None, &["/bin/sh"]);
+fn notif_panel(t: &HeadlessTui) -> agstew_tui::render::NotifPanel {
+    match t.modal() {
+        Some(PromptModal::Notifications(p)) => p.clone(),
+        other => panic!("notification center not open: {other:?}\n{}", t.text()),
+    }
+}
+
+/// Tabs show `●` for open infos and `!N` for N open decisions (only `!N` when both), the top
+/// bar `🔔 N`, cards `●` / `!`. Viewing a group clears nothing. The notification center (`m`,
+/// or a click on 🔔): decisions first, selecting an info handles it (it stays listed and `u`
+/// undoes it), Space handles the selection, `a` every info, Tab shows the Handled page (who,
+/// why, `u` reopens), Enter goes to the task. Mouse: tabs, rows, wheel, click outside closes.
+pub fn notification_center_badges_and_panel() {
+    let e = E2e::new("tui-notify");
+    let (ga, sa) = e.group_new("alpha", None, &["/bin/sh"]);
     let (gb, sb) = e.group_new("beta", None, &["/bin/sh"]);
-    let w = e.spawn(
-        Some(as_task(&gb, &sb, None)),
-        &["-t", "bw", "--", "/bin/sh"],
-    );
-    let dot = format!(" 2:beta{}", agstew_tui::render::TAB_UNSEEN_DOT);
+    let w = e.spawn(Some(as_task(&gb, &sb, None)), &["-t", "bw", "--", "/bin/sh"]);
+    let dot = format!(" 2:beta{} ", agstew_tui::render::TAB_UNSEEN_DOT);
 
     block_on(async {
         let mut t = attach(&e).await;
-        // Look at beta once (its start-up is seen), then go back to alpha.
+        see(&mut t, " 🔔 ").await;
+        assert!(!t.contains("🔔 1") && !t.contains(&dot) && !t.contains("!1"), "{}", t.text());
+
+        // A done report reaching beta's Main: ● on beta, 🔔 1; viewing beta keeps it.
+        e.ok_as(Some(as_task(&gb, &w.id, Some(&sb))), &["report", "-s", "done", "beta finished\nall green"]);
+        see(&mut t, &dot).await;
+        see(&mut t, " 🔔 1 ").await;
+        let (x, y) = t.find(&dot).unwrap();
+        assert_eq!(format!("{:?}", t.fg_at(x + 7, y)), "LightRed", "{}", t.text());
         t.key(KeyCode::Char('2')).await.unwrap();
-        until(&mut t, "beta active and seen", |t| {
-            t.active_group_idx() == 1 && !t.contains(&dot)
-        })
-        .await;
-        until(&mut t, "daemon recorded beta as seen", |_| {
-            !e.group(&gb).has_unseen_updates()
-        })
-        .await;
+        until(&mut t, "beta active", |t| t.active_group_idx() == 1).await;
+        for _ in 0..5 {
+            t.tick().await.unwrap();
+        }
+        assert!(t.contains(&dot) && t.contains(&format!("● {} · bw", sid(&w.id))), "{}", t.text());
+
+        // A decision from Main: `!1` replaces the dot; 🔔 counts both; Main's card shows `!`.
+        e.ok_as(Some(as_task(&gb, &sb, None)), &["notify", "raise", "--kind", "decision", "Deploy now?", "Staging looks fine."]);
+        see(&mut t, " 2:beta !1 ").await;
+        see(&mut t, " 🔔 2 ").await;
+        assert!(!t.contains(&dot) && t.contains(&format!("! 🏠 {} · Main", sid(&sb))), "{}", t.text());
+
+        // `m` opens and closes it; so does a click on 🔔.
+        t.key(KeyCode::Char('m')).await.unwrap();
+        notif_panel(&t);
+        t.key(KeyCode::Char('m')).await.unwrap();
+        assert!(t.modal().is_none(), "[interact/close] m closes");
+        let bell = t.hit_map().bell_btn_rect.expect("[display/bell] clickable");
+        t.click(bell.x + 1, bell.y).await.unwrap();
+        notif_panel(&t);
+        let bell = t.hit_map().bell_btn_rect.unwrap();
+        t.click(bell.x + 1, bell.y).await.unwrap();
+        assert!(t.modal().is_none(), "[interact/close] 🔔 toggles");
+        // `m`: decisions first and selected; the decision is not handled by being shown.
+        t.key(KeyCode::Char('m')).await.unwrap();
+        let p = notif_panel(&t);
+        assert!(!p.handled_tab);
+        assert_eq!(p.items.iter().map(|n| n.kind).collect::<Vec<_>>(), vec![NotificationKind::Decision, NotificationKind::Info]);
+        assert_eq!(p.selected_id, Some(p.items[0].id));
+        assert!(t.contains("Open (2)") && t.contains("Staging looks fine.") && t.contains("2:beta"), "{}", t.text());
+        assert_eq!(e.group(&gb).open_decisions(), 1);
+
+        // ↓ opens the info: handled by the user, still listed; `u` undoes it.
+        t.key(KeyCode::Down).await.unwrap();
+        assert!(t.contains("all green"), "{}", t.text());
+        assert_eq!(e.group(&gb).open_infos(), 0);
+        let p = notif_panel(&t);
+        assert_eq!(p.items.len(), 2, "kept listed until the page is left");
+        assert_eq!(p.items[1].handled_by, Some(NotificationHandler::User));
+        see(&mut t, " 2:beta !1 ").await;
+        t.key(KeyCode::Char('u')).await.unwrap();
+        assert_eq!(e.group(&gb).open_infos(), 1);
+        // `a`: every info handled, decisions untouched.
+        t.key(KeyCode::Char('a')).await.unwrap();
+        assert_eq!((e.group(&gb).open_infos(), e.group(&gb).open_decisions()), (0, 1));
+        // Space on the decision.
+        t.key(KeyCode::Up).await.unwrap();
+        t.key(KeyCode::Char(' ')).await.unwrap();
+        assert_eq!(e.group(&gb).open_decisions(), 0);
+        see(&mut t, " 🔔 ").await;
+        assert!(!t.contains("🔔 1") && !t.contains("!1 "), "{}", t.text());
+
+        // Tab: the Handled page, newest first, with who handled them; `u` reopens.
+        t.key(KeyCode::Tab).await.unwrap();
+        until(&mut t, "handled page", |t| notif_panel(t).handled_tab && notif_panel(t).items.len() == 2).await;
+        assert!(t.contains("Handled by user"), "{}", t.text());
+        let first = notif_panel(&t).items[0].clone();
+        assert_eq!(first.kind, NotificationKind::Decision, "handled last, listed first");
+        t.key(KeyCode::Char('u')).await.unwrap();
+        assert_eq!(e.group(&gb).open_decisions(), 1);
+        // Main handles the info with a reason: shown on the Handled page.
+        let info_id = notif_panel(&t).items.iter().find(|n| n.kind == NotificationKind::Info).unwrap().id;
+        e.ok(&["notify", "reopen", &info_id.to_string()]);
+        e.ok(&["notify", "resolve", &info_id.to_string(), "--by", "steward", "--reason", "Merged by Main"]);
+        until(&mut t, "steward reason", |t| t.contains("Merged by Main") || notif_panel(t).items.len() == 1).await;
+        t.key(KeyCode::Down).await.unwrap();
+        see(&mut t, "Handled by steward").await;
+        see(&mut t, "Merged by Main").await;
+
+        // Back to Open; go to alpha, then Enter on beta's decision jumps to beta's Main.
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(t.modal().is_none());
         t.key(KeyCode::Char('1')).await.unwrap();
         until(&mut t, "alpha active", |t| t.active_group_idx() == 0).await;
-        assert!(!t.contains(&dot), "{}", t.text());
+        t.key(KeyCode::F(3)).await.unwrap();
+        assert_eq!(notif_panel(&t).items.len(), 1);
+        t.key(KeyCode::Enter).await.unwrap();
+        assert!(t.modal().is_none());
+        until(&mut t, "jumped to beta", |t| t.active_group_idx() == 1 && t.selected_task() == Some(sb.as_str())).await;
+        assert_eq!(t.focused_pane(), Some(sb.as_str()), "[interact/enter] the task's pane is focused");
+        assert_eq!(e.group(&gb).open_decisions(), 1, "a decision is never handled by looking at it");
 
-        // A worker's report reaching beta's Main is an update: red dot, no count, name intact.
-        e.ok_as(
-            Some(as_task(&gb, &w.id, Some(&sb))),
-            &["report", "--status", "done", "beta finished"],
-        );
-        until(&mut t, "red dot on beta", |t| {
-            t.contains(&format!("{dot} "))
-        })
-        .await;
-        let (x, y) = t.find(&dot).unwrap();
-        assert_eq!(
-            format!("{:?}", t.fg_at(x + 8, y)),
-            "LightRed",
-            "dot is red: {}",
-            t.text()
-        );
-        assert!(!t.contains("1:alpha ●") && !t.contains("✉"), "{}", t.text());
+        // Enter on an info in alpha: goes there and handles it.
+        e.ok_as(Some(as_task(&ga, &sa, None)), &["notify", "raise", "Alpha note"]);
+        see(&mut t, " 🔔 2 ").await;
+        t.key(KeyCode::Char('m')).await.unwrap();
+        let p = notif_panel(&t);
+        assert_eq!(p.items[0].title, "Alpha note", "tab order: alpha first");
+        t.key(KeyCode::Enter).await.unwrap();
+        until(&mut t, "jumped to alpha", |t| t.active_group_idx() == 0 && t.modal().is_none()).await;
+        assert_eq!(e.group(&ga).open_infos(), 0, "[interact/enter] an info is read by going to it");
+        see(&mut t, " 🔔 1 ").await;
 
-        // Viewing beta clears it, in the daemon too (shared with other TUIs, kept across reload).
-        t.key(KeyCode::Char('2')).await.unwrap();
-        until(&mut t, "dot cleared", |t| {
-            t.active_group_idx() == 1 && !t.contains(&dot)
-        })
-        .await;
-        until(&mut t, "daemon seen", |_| {
-            !e.group(&gb).has_unseen_updates()
-        })
-        .await;
-        // While beta is being viewed, new updates never put a dot on it.
-        e.ok_as(Some(as_task(&gb, &w.id, Some(&sb))), &["report", "again"]);
-        for _ in 0..10 {
-            t.tick().await.unwrap();
-            assert!(!t.contains(&dot), "{}", t.text());
-            tokio::time::sleep(Duration::from_millis(80)).await;
+        // Mouse: 🔔 opens, the Handled tab, rows, the wheel, a click outside closes.
+        let bell = t.hit_map().bell_btn_rect.expect("bell");
+        t.click(bell.x + 1, bell.y).await.unwrap();
+        notif_panel(&t);
+        let (_, hr) = *t.hit_map().notif_tab_rects.iter().find(|(h, _)| *h).unwrap();
+        t.click(hr.x + 1, hr.y).await.unwrap();
+        until(&mut t, "handled page by click", |t| notif_panel(t).handled_tab && notif_panel(t).items.len() >= 2).await;
+        let second = t.hit_map().notif_row_rects[1];
+        t.click(second.1.x + 2, second.1.y).await.unwrap();
+        assert_eq!(notif_panel(&t).selected_id, Some(second.0));
+        let list = t.hit_map().notif_list_rect.unwrap();
+        t.mouse(crossterm::event::MouseEventKind::ScrollUp, list.x + 2, list.y + 1, KeyModifiers::NONE).await.unwrap();
+        assert_eq!(notif_panel(&t).selected_id, Some(t.hit_map().notif_row_rects[0].0));
+        t.click(0, H - 1).await.unwrap();
+        assert!(t.modal().is_none(), "{}", t.text());
+    });
+}
+
+/// Display: a long body shows in full (wrapped) and scrolls (PgDn/PgUp, wheel over the text);
+/// a task that was closed is reached through its group's Main; on narrow / short terminals the
+/// popup stays inside the screen, down to a "too small" line.
+pub fn notification_center_long_text_and_small_terminals() {
+    let e = E2e::new("tui-notify-long");
+    let (g, s) = e.group_new("long", None, &["/bin/sh"]);
+    let body: String = (1..=80).map(|i| format!("LINE_{i:02} of the details\n")).collect::<String>()
+        + &"word ".repeat(60)
+        + "WRAPPED_TAIL";
+    e.ok_as(Some(as_task(&g, &s, None)), &["notify", "raise", "-k", "decision", "Long one", &body]);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 🔔 1 ").await;
+        t.key(KeyCode::Char('m')).await.unwrap();
+        assert!(t.contains("LINE_01") && !t.contains("LINE_80"), "[display/long] top first:\n{}", t.text());
+        for _ in 0..30 {
+            if t.contains("WRAPPED_TAIL") {
+                break;
+            }
+            t.key(KeyCode::PageDown).await.unwrap();
         }
+        assert!(t.contains("LINE_80") || t.contains("WRAPPED_TAIL"), "[display/long] PgDn reaches the end:\n{}", t.text());
+        assert!(t.contains("WRAPPED_TAIL"), "[display/long] the long line wraps, nothing cut:\n{}", t.text());
+        assert!(!t.contains("LINE_01"), "[display/long] scrolled");
+        while notif_panel(&t).detail_scroll > 0 {
+            t.key(KeyCode::PageUp).await.unwrap();
+        }
+        assert!(t.contains("LINE_01"), "[display/long] PgUp back to the top");
+        let d = t.hit_map().notif_detail_rect.unwrap();
+        for _ in 0..5 {
+            t.mouse(crossterm::event::MouseEventKind::ScrollDown, d.x + 2, d.y + 1, KeyModifiers::NONE).await.unwrap();
+        }
+        assert_eq!(notif_panel(&t).detail_scroll, 10, "[interact/wheel] the wheel over the text scrolls it");
+        assert!(!t.contains("LINE_01"), "[interact/wheel]");
 
-        // Back on alpha: a beta task that ran and went quiet (running → idle) is an update.
-        t.key(KeyCode::Char('1')).await.unwrap();
-        until(&mut t, "alpha active, beta seen", |t| {
-            t.active_group_idx() == 0 && !e.group(&gb).has_unseen_updates()
+        // Narrow / short terminals: inside the screen, readable, then a "too small" line.
+        for (w, h) in [(100u16, 30u16), (70, 20), (48, 14), (36, 10), (34, 9)] {
+            t.resize(w, h).await.unwrap();
+            t.tick().await.unwrap();
+            if h >= 10 && w >= 36 {
+                let p = t.hit_map().notif_popup_rect.unwrap_or_else(|| panic!("[display/small] {w}x{h}: no popup\n{}", t.text()));
+                assert!(p.x + p.width <= w && p.y + p.height <= h, "[display/small] {w}x{h}: popup {p:?} overflows");
+            }
+            if h >= 20 {
+                assert!(t.contains("Long one") && t.contains("Open (1)"), "[display/small] {w}x{h}:\n{}", t.text());
+            }
+        }
+        assert!(t.contains("Window too small"), "[display/small] smallest:\n{}", t.text());
+        t.resize(W, H).await.unwrap();
+        t.key(KeyCode::Esc).await.unwrap();
+    });
+}
+
+/// Consistency: two TUIs attached at once and the CLI act on the same daemon state — handled in
+/// one TUI, the other updates; handled / reopened by the CLI, both update; viewing a group
+/// clears nothing. Going to a notification of a closed task shows its group's Main.
+pub fn notification_center_two_clients_and_cli_stay_in_sync() {
+    let e = E2e::new("tui-notify-sync");
+    let (_ga, _sa) = e.group_new("alpha", None, &["/bin/sh"]);
+    let (gb, sb) = e.group_new("beta", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&gb, &sb, None)), &["-t", "bw", "--pin", "--", "/bin/sh"]);
+    let dot = format!(" 2:beta{} ", agstew_tui::render::TAB_UNSEEN_DOT);
+
+    block_on(async {
+        let mut t1 = attach(&e).await;
+        let mut t2 = attach(&e).await;
+        e.ok_as(Some(as_task(&gb, &w.id, Some(&sb))), &["report", "-s", "done", "for both"]);
+        for t in [&mut t1, &mut t2] {
+            see(t, &dot).await;
+            see(t, " 🔔 1 ").await;
+        }
+        // Both view beta: nothing is cleared by looking at the group.
+        for t in [&mut t1, &mut t2] {
+            t.key(KeyCode::Char('2')).await.unwrap();
+            until(t, "beta active", |t| t.active_group_idx() == 1).await;
+        }
+        t1.tick().await.unwrap();
+        assert!(t1.contains(&dot) && e.group(&gb).open_infos() == 1, "[sync/view] viewing clears nothing");
+
+        // Handled in TUI 1 (opening it): TUI 2 follows.
+        t1.key(KeyCode::Char('m')).await.unwrap();
+        assert_eq!(e.group(&gb).open_infos(), 0, "[sync/tui] opened = handled");
+        until(&mut t2, "TUI 2 drops the dot", |t| !t.contains(&dot) && !t.contains("🔔 1")).await;
+        t1.key(KeyCode::Esc).await.unwrap();
+
+        // Reopened by the CLI: both TUIs show it again; handled by the CLI: both clear.
+        let id = e.notifications(&gb, true)[0].id.to_string();
+        e.ok(&["notify", "reopen", &id]);
+        for t in [&mut t1, &mut t2] {
+            see(t, &dot).await;
+        }
+        // TUI 2 has the panel open while the CLI handles it: the row turns handled there too.
+        e.ok_as(Some(as_task(&gb, &sb, None)), &["notify", "raise", "-k", "decision", "Both see this"]);
+        see(&mut t2, " 2:beta !1 ").await;
+        t2.key(KeyCode::Char('m')).await.unwrap();
+        assert_eq!(notif_panel(&t2).items[0].title, "Both see this");
+        let did = notif_panel(&t2).items[0].id.to_string();
+        e.ok(&["notify", "ack", &did, "--by", "steward", "--reason", "decided in chat"]);
+        until(&mut t2, "panel drops the decision handled elsewhere", |t| {
+            notif_panel(t).items.iter().all(|n| n.id.to_string() != did)
         })
         .await;
-        e.send(&w.id, "echo BETA_OUTPUT");
-        e.wait_log(&w.id, "\nBETA_OUTPUT");
-        until(&mut t, "dot after running → idle", |t| t.contains(&dot)).await;
+        until(&mut t1, "TUI 1 drops !1", |t| !t.contains("!1")).await;
+        t2.key(KeyCode::Esc).await.unwrap();
+
+        // The worker is closed: its notification is settled; going to it shows beta's Main.
+        e.ok(&["kill", &w.id]);
+        for t in [&mut t1, &mut t2] {
+            until(t, "no marks left", |t| !t.contains(&dot) && !t.contains("🔔 1")).await;
+        }
+        t1.key(KeyCode::Char('1')).await.unwrap();
+        t1.key(KeyCode::Char('m')).await.unwrap();
+        t1.key(KeyCode::Tab).await.unwrap();
+        until(&mut t1, "handled page", |t| notif_panel(t).handled_tab && !notif_panel(t).items.is_empty()).await;
+        let idx = notif_panel(&t1).items.iter().position(|n| n.task_id == w.id).expect("[lifecycle] kept as handled");
+        assert!(t1.text().contains("was closed") || {
+            for _ in 0..idx {
+                t1.key(KeyCode::Down).await.unwrap();
+            }
+            t1.contains("was closed")
+        }, "[lifecycle] reason shown:\n{}", t1.text());
+        t1.key(KeyCode::Enter).await.unwrap();
+        until(&mut t1, "beta's Main", |t| t.active_group_idx() == 1 && t.selected_task() == Some(sb.as_str())).await;
+        assert!(t1.status_notice().unwrap_or("").contains("was closed"), "[lifecycle] {:?}", t1.status_notice());
     });
 }
 

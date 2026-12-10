@@ -190,21 +190,164 @@ pub struct WorkGroupInfo {
     #[serde(default = "default_layout_weight")]
     pub preview_weight: u16,
     pub created_at_ms: u64,
-    /// Bumped by the daemon on updates worth the user's attention: a report or exit event
-    /// reaching the group's Main mailbox, or a task leaving `running` (to idle, done, blocked or
-    /// exited). Terminal output alone (or a redraw after a resize) never bumps it.
+    /// The group's notifications for the user (see [`Notification`]): every open one, then the
+    /// most recently handled ones, oldest first.
     #[serde(default)]
-    pub activity_seq: u64,
-    /// The `activity_seq` a TUI last showed the user (`MarkGroupSeen`); shared by every attached
-    /// TUI and kept across `agstew reload`.
-    #[serde(default)]
-    pub seen_seq: u64,
+    pub notifications: Vec<Notification>,
 }
 
 impl WorkGroupInfo {
-    /// The group has updates the user has not looked at yet (the tab's red dot).
-    pub fn has_unseen_updates(&self) -> bool {
-        self.activity_seq > self.seen_seq
+    /// Open `info` notifications (the tab's `●`).
+    pub fn open_infos(&self) -> usize {
+        self.notifications
+            .iter()
+            .filter(|n| n.is_open() && n.kind == NotificationKind::Info)
+            .count()
+    }
+
+    /// Open `decision` notifications (the tab's `!N`).
+    pub fn open_decisions(&self) -> usize {
+        self.notifications
+            .iter()
+            .filter(|n| n.is_open() && n.kind == NotificationKind::Decision)
+            .count()
+    }
+
+    /// The strongest open notification kind of `task_id` (decision over info), for its card.
+    pub fn task_open_kind(&self, task_id: &str) -> Option<NotificationKind> {
+        let mut out = None;
+        for n in self.notifications.iter().filter(|n| n.is_open() && n.task_id == task_id) {
+            if n.kind == NotificationKind::Decision {
+                return Some(NotificationKind::Decision);
+            }
+            out = Some(NotificationKind::Info);
+        }
+        out
+    }
+}
+
+/// `info`: something the user may want to know (a result, a failure); it is handled once the
+/// user has looked at it. `decision`: the user has to decide something; handled only explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    Info,
+    Decision,
+}
+
+impl NotificationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Decision => "decision",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "info" => Some(Self::Info),
+            "decision" => Some(Self::Decision),
+            _ => None,
+        }
+    }
+}
+
+/// The explicit event a notification came from (never inferred from terminal output).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSource {
+    /// A subtask's `report --status done` reached Main.
+    Report,
+    /// A task exited with a non-zero code without having reported `done`.
+    Exit,
+    /// Main raised it (`agstew notify raise`).
+    Steward,
+    /// A subtask's `blocked` question went unanswered by Main for too long.
+    BlockedTimeout,
+}
+
+impl NotificationSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Exit => "exit",
+            Self::Steward => "steward",
+            Self::BlockedTimeout => "blocked_timeout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStatus {
+    Open,
+    Handled,
+}
+
+impl NotificationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Handled => "handled",
+        }
+    }
+}
+
+/// Who handled a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationHandler {
+    User,
+    Steward,
+}
+
+impl NotificationHandler {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Steward => "steward",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "steward" | "main" => Some(Self::Steward),
+            _ => None,
+        }
+    }
+}
+
+/// A notification for the user, kept by the daemon (and across `agstew reload`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    /// Daemon-wide, increasing.
+    pub id: u64,
+    pub group_id: GroupId,
+    /// Task it is about (the reporter, the exited task, or Main for its own notices).
+    pub task_id: TaskId,
+    #[serde(default)]
+    pub task_title: String,
+    pub kind: NotificationKind,
+    pub source: NotificationSource,
+    /// One line.
+    pub title: String,
+    /// Full text.
+    pub body: String,
+    pub created_at_ms: u64,
+    pub status: NotificationStatus,
+    #[serde(default)]
+    pub handled_by: Option<NotificationHandler>,
+    /// Why it counts as handled (required when Main handles it).
+    #[serde(default)]
+    pub handled_reason: Option<String>,
+    #[serde(default)]
+    pub handled_at_ms: Option<u64>,
+}
+
+impl Notification {
+    pub fn is_open(&self) -> bool {
+        self.status == NotificationStatus::Open
     }
 }
 
@@ -335,6 +478,14 @@ pub struct DaemonSettings {
     /// Subtasks spawned from inside a task (agents) always default to unpinned.
     #[serde(default = "default_true")]
     pub pin_new_tasks: bool,
+    /// A subtask's `blocked` question that Main has not answered (`agstew reply`) within this
+    /// long becomes a `decision` notification for the user. `0` turns it off.
+    #[serde(default = "default_blocked_escalation_ms")]
+    pub blocked_escalation_ms: u64,
+}
+
+fn default_blocked_escalation_ms() -> u64 {
+    600_000
 }
 
 
@@ -348,6 +499,7 @@ impl Default for DaemonSettings {
             idle_threshold_ms: 1800,
             theme: default_theme(),
             pin_new_tasks: true,
+            blocked_escalation_ms: default_blocked_escalation_ms(),
         }
     }
 }
@@ -435,11 +587,35 @@ pub enum RpcRequest {
     CloseGroup {
         group_id: GroupId,
     },
-    /// The user is looking at this group: record `seq` (its `activity_seq` as the TUI saw it) as
-    /// seen, clearing the tab's unseen-updates dot.
-    MarkGroupSeen {
-        group_id: GroupId,
-        seq: u64,
+    /// Notifications of one group (or all), open ones only unless `include_handled`.
+    ListNotifications {
+        #[serde(default)]
+        group_id: Option<GroupId>,
+        #[serde(default)]
+        include_handled: bool,
+    },
+    /// Raise a notification for the user (Main's `agstew notify raise`). `task_id` defaults to
+    /// the group's Main; `group_id` defaults to the task's group.
+    RaiseNotification {
+        #[serde(default)]
+        group_id: Option<GroupId>,
+        #[serde(default)]
+        task_id: Option<TaskId>,
+        kind: NotificationKind,
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
+    /// Mark notifications handled. `reason` is required when `by` is the steward.
+    ResolveNotifications {
+        ids: Vec<u64>,
+        by: NotificationHandler,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Undo "handled": the notifications are open again.
+    ReopenNotifications {
+        ids: Vec<u64>,
     },
     SpawnTask(SpawnTaskParams),
     UpdateTask(UpdateTaskParams),
@@ -499,6 +675,9 @@ pub enum RpcRequest {
         /// See `DaemonSettings::pin_new_tasks`.
         #[serde(default)]
         pin_new_tasks: Option<bool>,
+        /// See `DaemonSettings::blocked_escalation_ms`.
+        #[serde(default)]
+        blocked_escalation_ms: Option<u64>,
     },
     SetPin {
         task_id: TaskId,
@@ -555,6 +734,7 @@ impl RpcRequest {
             | RpcRequest::GetLogs { .. }
             | RpcRequest::GetScreens { .. }
             | RpcRequest::GetSettings
+            | RpcRequest::ListNotifications { .. }
             | RpcRequest::WorktreeStatus { .. } => true,
             RpcRequest::GetInbox { mark_read, .. } => !mark_read,
             RpcRequest::CreateGroup(_)
@@ -578,8 +758,10 @@ impl RpcRequest {
             | RpcRequest::SetSessionWeights { .. }
             | RpcRequest::KillTask { .. }
             | RpcRequest::LiveRestart { .. }
-            // Marking a group seen clears its red dot for every attached TUI.
-            | RpcRequest::MarkGroupSeen { .. }
+            | RpcRequest::RaiseNotification { .. }
+            // Handling a notification changes what every attached TUI shows.
+            | RpcRequest::ResolveNotifications { .. }
+            | RpcRequest::ReopenNotifications { .. }
             | RpcRequest::Shutdown => false,
         }
     }
@@ -659,6 +841,13 @@ impl RpcRequest {
             | Self::MoveSession {
                 group_id, task_id, ..
             } => f(task_id, Some(group_id))?,
+            Self::RaiseNotification {
+                group_id, task_id, ..
+            } => {
+                if let Some(t) = task_id.as_mut() {
+                    f(t, group_id.as_deref())?;
+                }
+            }
             Self::GetScreens { task_ids } => {
                 for t in task_ids {
                     f(t, None)?;
@@ -669,7 +858,9 @@ impl RpcRequest {
             | Self::CreateGroup(_)
             | Self::RenameGroup { .. }
             | Self::CloseGroup { .. }
-            | Self::MarkGroupSeen { .. }
+            | Self::ListNotifications { .. }
+            | Self::ResolveNotifications { .. }
+            | Self::ReopenNotifications { .. }
             | Self::GetSettings
             | Self::UpdateSettings { .. }
             | Self::SetSessionWeights { .. }
@@ -724,6 +915,9 @@ pub enum RpcResponse {
         work: Option<String>,
     },
     WatchStarted,
+    Notifications {
+        notifications: Vec<Notification>,
+    },
     WatchEvent {
         message: MailboxMessage,
     },
@@ -752,6 +946,10 @@ mod tests {
                 task_id: "g1.t1".into(),
                 mark_read: false,
             },
+            RpcRequest::ListNotifications {
+                group_id: None,
+                include_handled: true,
+            },
         ];
         assert!(observe.iter().all(RpcRequest::is_read_only));
         let change = [
@@ -776,9 +974,18 @@ mod tests {
                 group_id: "g1".into(),
                 task_id: None,
             },
-            RpcRequest::MarkGroupSeen {
-                group_id: "g1".into(),
-                seq: 1,
+            RpcRequest::ResolveNotifications {
+                ids: vec![1],
+                by: NotificationHandler::User,
+                reason: None,
+            },
+            RpcRequest::ReopenNotifications { ids: vec![1] },
+            RpcRequest::RaiseNotification {
+                group_id: None,
+                task_id: None,
+                kind: NotificationKind::Decision,
+                title: "t".into(),
+                body: String::new(),
             },
             RpcRequest::Shutdown,
         ];
