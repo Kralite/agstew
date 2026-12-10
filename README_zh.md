@@ -130,6 +130,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - 标签页上 `●` 表示有未处理的 info，`!N` 表示有 N 条未处理的 decision，任务卡片上显示同样的标记，`⎋` 左侧的 `🔔 N` 统计所有工作组。切换到该组不会清除它们。
 - 通知中心（`m`、`F3` 或单击 `🔔`）按工作组分组列出未处理通知，decision 在前，并显示选中通知的全文。`Enter` 跳到任务，`Space` 标为已处理，`a` 将所有 info 标为已处理，`Tab` 切到 Handled 页（显示处理人和理由），`u` 重新打开。info 选中即算处理；decision 只有你明确处理才算。
 - 答复 blocked 问题（`reply`、`send`）、关闭任务或关闭工作组时，相关通知会自动处理，并记录理由，可以重新打开。
+- **嫌打扰？** 可以关闭通知：Settings → *Notifications*、通知中心内按 `o`，或 `agstew notify off`。关闭后不再产生新通知、不显示标记（保留一个弱化的 `🔕`）；已有的未处理通知保留，重新打开后再显示；Main 会改为只在对话里询问。开关保存在 `~/.agstew/settings.json`。
 - `agstew notify list` / `raise` / `ack` / `reopen` 在命令行完成同样的操作（`--json` 供脚本使用）；注入给 Main 的指南会用到 `raise` 和 `ack`。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#给用户的通知)。
 
 ![通知中心：Open 页列出 shop-api 的 decision“Ship the order API refactor behind a feature flag?”（选中，来自 t2）和 t4 的 info“README updated”，下面是 web-ui 的 info“Dark mode shipped”；下方显示该 decision 的全文及两个选项；标签栏显示 shop-api !1 与 web-ui ●](./docs/images/notifications.svg)
@@ -196,7 +197,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew status` / `inbox` / `logs <id> --tail 30` | 纯文本状态、未读消息、剥离 ANSI 的输出尾部 |
 | `agstew screenshot [-g <组>] [-f text\|ansi\|svg] [-o <文件>] [动作…]` | 不需要终端即可截取 TUI 画面：默认只读；动作（`key:C-b c`、`click:@文本`、`wait:<文本>` 等）会真实驱动 TUI，用来截取弹窗和菜单 |
 | `agstew reply <id> "<消息>"` / `send <id> "<文本>"` | 答复阻塞中的子任务 / 向运行中的任务输入并提交 |
-| `agstew notify list` / `raise [-k decision] "<标题>" ["<详情>"]` / `ack <id> [--reason …]` / `reopen <id>` | 列出、发起、处理和重新打开给用户的通知 |
+| `agstew notify list` / `raise [-k decision] "<标题>" ["<详情>"]` / `ack <id> [--reason …]` / `reopen <id>` / `on` / `off` / `status` | 列出、发起、处理和重新打开给用户的通知；打开或关闭通知 |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | 会话与布局控制、关闭子任务 |
 | `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | 你给 Agent 的偏好（全局 / 当前项目），注入每个新任务的指南 |
 | `agstew agents` / `context` / `install` | 列出适配器、输出注入的指南、可选的手动安装 |

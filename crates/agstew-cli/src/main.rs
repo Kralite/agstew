@@ -16,7 +16,7 @@ use agstew_proto::{
     Notification, NotificationHandler, NotificationKind,
     ENV_GROUP_ID, ENV_TASK_ID,
 };
-use agstew_server::{default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
+use agstew_server::{default_settings_path, default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
@@ -130,7 +130,7 @@ Examples:
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Launch or attach the dual-zone interactive TUI workspace (default when no subcommand is given)
-    #[command(after_help = "TUI Keys:\n  Tab/1-9:switch group | hjkl:select card | ,/.:scroll card rows | Enter/i:type into terminal (Ctrl-\\ or Ctrl-g exits)\n  [/]:session page | w:page layout | {/}:cycle pane | PgUp/PgDn/End:scrollback | ?:shortcuts | S:settings\n  m or F3:notifications (Enter go to task, Space handled, a all infos handled, Tab Open/Handled, u reopen)\n\nCtrl-b prefix (press Ctrl-b, then the key; also works while typing into a terminal):\n  c:new task | x:close | r:rename | p:pin/unpin | s/u:split/unsplit | </>:move column\n  H/L:move card one slot | K/J:move card one row | g/G:new/rename group | q or d:detach\n\nMouse: click a card to preview/focus it, drag cards/title bars to rearrange, drag borders to resize.")]
+    #[command(after_help = "TUI Keys:\n  Tab/1-9:switch group | hjkl:select card | ,/.:scroll card rows | Enter/i:type into terminal (Ctrl-\\ or Ctrl-g exits)\n  [/]:session page | w:page layout | {/}:cycle pane | PgUp/PgDn/End:scrollback | ?:shortcuts | S:settings\n  m or F3:notifications (Enter go to task, Space handled, a all infos handled, Tab Open/Handled, u reopen, o on/off)\n\nCtrl-b prefix (press Ctrl-b, then the key; also works while typing into a terminal):\n  c:new task | x:close | r:rename | p:pin/unpin | s/u:split/unsplit | </>:move column\n  H/L:move card one slot | K/J:move card one row | g/G:new/rename group | q or d:detach\n\nMouse: click a card to preview/focus it, drag cards/title bars to rearrange, drag borders to resize.")]
     Tui {
         /// Directory the first WorkGroup's Main starts in when no WorkGroup exists yet (defaults to current working directory)
         #[arg(long)]
@@ -185,7 +185,7 @@ enum Commands {
         action: prefs_cmd::PrefsAction,
     },
 
-    /// User notifications: list, raise (info / decision), mark handled, reopen
+    /// User notifications: list, raise (info / decision), mark handled, reopen, turn on / off
     #[command(after_help = NOTIFY_AFTER_HELP)]
     Notify {
         #[command(subcommand)]
@@ -673,9 +673,19 @@ Examples:
   agstew notify resolve 12 --reason \"Answered in g1.t3: we wait for the review\"
   agstew notify ack 12 --by user             # same as resolve
   agstew notify reopen 12
+  agstew notify status                        # notifications: on | off
+  agstew notify off                           # or: on
 
 Handling an id that is unknown or already handled (reopening one that is open) is an error: \
-nothing changes and the exit code is 1. Closing a task marks its open notifications handled \
+nothing changes and the exit code is 1.
+
+On / off (for every WorkGroup; also in the TUI's Settings and the center's `o` key): \
+`agstew notify off` stops all of the above: nothing new is raised, `raise` fails with exit code 1 \
+(\"not raised: the user turned notifications off …\"), and the TUI shows no markers, only a muted \
+🔕. Notifications already open are kept (hidden) and can still be handled; what happens while \
+off is not raised later. `agstew notify on` turns them back on. The setting is kept in \
+~/.agstew/settings.json (it survives `agstew reload`, a daemon restart and upgrades); while it \
+is off, `agstew notify list` starts with a `notifications: off` line. Closing a task marks its open notifications handled \
 (reason \"<task> was closed\"); closing a WorkGroup drops its notifications.
 
 Environment:
@@ -740,6 +750,24 @@ enum NotifyAction {
         #[arg(required = true)]
         ids: Vec<u64>,
         /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn notifications on (the default)
+    On {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn notifications off: nothing new is raised and the TUI shows no markers
+    Off {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whether notifications are on, and how many are open
+    Status {
+        /// Output machine-readable JSON (`{"enabled": bool, "open": N}`)
         #[arg(long)]
         json: bool,
     },
@@ -978,7 +1006,7 @@ async fn async_main() -> Result<()> {
         }
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Run { resume } => {
-                run_uds_daemon_with_resume(socket_path, resume).await?;
+                run_uds_daemon_with_resume(socket_path, resume, Some(default_settings_path())).await?;
             }
             DaemonAction::Start => {
                 ensure_daemon(&socket_path).await?;
@@ -998,7 +1026,7 @@ async fn async_main() -> Result<()> {
                     let resp = client
                         .request(&RpcRequest::GetState { group_id: None })
                         .await?;
-                    if let RpcResponse::State { groups } = resp {
+                    if let RpcResponse::State { groups, .. } = resp {
                         let tasks: usize = groups.iter().map(|g| g.tasks.len()).sum();
                         println!(
                             "running socket={} groups={} tasks={}",
@@ -1023,7 +1051,7 @@ async fn async_main() -> Result<()> {
             let mut client = UdsClient::connect(&socket_path).await?;
             match action {
                 GroupAction::List { json } => {
-                    if let RpcResponse::State { groups } = client
+                    if let RpcResponse::State { groups, .. } = client
                         .request(&RpcRequest::GetState { group_id: None })
                         .await?
                     {
@@ -1371,7 +1399,7 @@ async fn async_main() -> Result<()> {
             ensure_daemon(&socket_path).await?;
             let mut client = UdsClient::connect(&socket_path).await?;
             let group_filter = group.or_else(|| env_non_empty(ENV_GROUP_ID));
-            if let RpcResponse::State { groups } = client
+            if let RpcResponse::State { groups, .. } = client
                 .request(&RpcRequest::GetState {
                     group_id: group_filter,
                 })
@@ -1445,7 +1473,7 @@ async fn async_main() -> Result<()> {
                 Some(t) => t,
                 None => {
                     let g_filter = group.or_else(|| env_non_empty(ENV_GROUP_ID));
-                    if let RpcResponse::State { groups } = client
+                    if let RpcResponse::State { groups, .. } = client
                         .request(&RpcRequest::GetState { group_id: g_filter })
                         .await?
                     {
@@ -2495,8 +2523,57 @@ fn card_compat_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
+/// `notifications: on|off` and the open count, as printed by `agstew notify status|on|off`.
+async fn notify_switch(client: &mut UdsClient, set: Option<bool>, json: bool) -> Result<()> {
+    let settings = match set {
+        Some(on) => client
+            .request(&RpcRequest::UpdateSettings {
+                idle_threshold_ms: None,
+                group_id: None,
+                preferred_card_rows: None,
+                theme: None,
+                pin_new_tasks: None,
+                blocked_escalation_ms: None,
+                notifications_enabled: Some(on),
+            })
+            .await?,
+        None => client.request(&RpcRequest::GetSettings).await?,
+    };
+    let RpcResponse::Settings { settings } = settings else {
+        bail!("unexpected daemon response");
+    };
+    if set.is_some_and(|on| on != settings.notifications_enabled) {
+        // A daemon from before the switch ignores it.
+        bail!("the running daemon does not support turning notifications on or off; run `agstew reload` first");
+    }
+    let RpcResponse::Notifications { notifications } = client
+        .request(&RpcRequest::ListNotifications {
+            group_id: None,
+            include_handled: false,
+        })
+        .await?
+    else {
+        bail!("unexpected daemon response");
+    };
+    let open = notifications.len();
+    if json {
+        println!("{}", serde_json::json!({ "enabled": settings.notifications_enabled, "open": open }));
+    } else if settings.notifications_enabled {
+        println!("notifications: on ({open} open)");
+    } else {
+        println!(
+            "notifications: off: nothing new is raised and the TUI shows no markers ({open} open, kept hidden); \
+             `agstew notify on` turns them on"
+        );
+    }
+    Ok(())
+}
+
 async fn run_notify(client: &mut UdsClient, action: NotifyAction) -> Result<()> {
     let (req, json, listing) = match action {
+        NotifyAction::On { json } => return notify_switch(client, Some(true), json).await,
+        NotifyAction::Off { json } => return notify_switch(client, Some(false), json).await,
+        NotifyAction::Status { json } => return notify_switch(client, None, json).await,
         NotifyAction::List {
             group,
             all_groups,
@@ -2557,6 +2634,13 @@ async fn run_notify(client: &mut UdsClient, action: NotifyAction) -> Result<()> 
     let RpcResponse::Notifications { notifications } = client.request(&req).await? else {
         bail!("unexpected daemon response");
     };
+    if listing && !json {
+        if let RpcResponse::Settings { settings } = client.request(&RpcRequest::GetSettings).await? {
+            if !settings.notifications_enabled {
+                println!("notifications: off (nothing new is raised; `agstew notify on` turns them on)");
+            }
+        }
+    }
     if json {
         println!("{}", serde_json::to_string(&notifications)?);
     } else if listing && notifications.is_empty() {

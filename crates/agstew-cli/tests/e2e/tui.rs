@@ -30,6 +30,7 @@ pub fn tests() -> Vec<Test> {
         notification_center_badges_and_panel,
         notification_center_long_text_and_small_terminals,
         notification_center_two_clients_and_cli_stay_in_sync,
+        notifications_switch_in_settings_and_the_center,
         status_bar_path_keeps_clear_of_the_hint,
     ]
 }
@@ -1111,6 +1112,67 @@ pub fn notification_center_two_clients_and_cli_stay_in_sync() {
         t1.key(KeyCode::Enter).await.unwrap();
         until(&mut t1, "beta's Main", |t| t.active_group_idx() == 1 && t.selected_task() == Some(sb.as_str())).await;
         assert!(t1.status_notice().unwrap_or("").contains("was closed"), "[lifecycle] {:?}", t1.status_notice());
+    });
+}
+
+/// The notifications on/off switch in the TUI: the Settings row, the center's `o` key and its
+/// switch button, with the key hint naming what `o` does. Off hides every marker (tab `!N` / `●`,
+/// card markers, the bell's count; a muted 🔕 stays and still opens the center, which says it is
+/// off and still lists the kept notifications). A change made by the CLI shows at once.
+pub fn notifications_switch_in_settings_and_the_center() {
+    let e = E2e::new("tui-notify-switch");
+    let (g, s) = e.group_new("alpha", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "bw", "--pin", "--", "/bin/sh"]);
+    e.ok_as(Some(as_task(&g, &s, None)), &["notify", "raise", "--task", &w.id, "-k", "decision", "Pick one"]);
+    e.ok_as(Some(as_task(&g, &w.id, Some(&s))), &["report", "-s", "done", "Finished bw"]);
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 1:alpha !1 ").await;
+        see(&mut t, " 🔔 2 ").await;
+        see(&mut t, "! t2 · bw").await;
+        let marked_off = |t: &HeadlessTui| {
+            t.contains(" 🔕 ") && !t.contains("🔔") && !t.contains("!1") && !t.contains("! t2 · bw") && !t.contains("● t2 · bw")
+        };
+
+        // Settings, row 5 "Notifications" (same < On > / < Off > style as the other rows).
+        t.key(KeyCode::Char('S')).await.unwrap();
+        see(&mut t, "Notifications                      < On >").await;
+        for _ in 0..5 {
+            t.key(KeyCode::Down).await.unwrap();
+        }
+        t.key(KeyCode::Right).await.unwrap();
+        see(&mut t, "Notifications                      < Off >").await;
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(!settings(&e).await.notifications_enabled, "[switch/settings] reaches the daemon");
+        until(&mut t, "every marker hidden", marked_off).await;
+
+        // The muted bell still opens the center: it says it is off, keeps the two listed.
+        let bell = t.hit_map().bell_btn_rect.expect("bell");
+        t.click(bell.x + 1, bell.y).await.unwrap();
+        see(&mut t, "Notifications are off").await;
+        see(&mut t, " 🔕 Off ").await;
+        see(&mut t, "o turn on").await;
+        assert_eq!(notif_panel(&t).items.len(), 2, "[switch/center] kept notifications listed");
+        // `o` turns them on from the center.
+        t.key(KeyCode::Char('o')).await.unwrap();
+        see(&mut t, " 🔔 On ").await;
+        see(&mut t, "o turn off").await;
+        assert!(settings(&e).await.notifications_enabled, "[switch/center] o reaches the daemon");
+        assert!(!t.contains("Notifications are off"), "[switch/center] note gone");
+        // The switch button flips it too.
+        let sw = t.hit_map().notif_switch_rect.expect("switch button");
+        t.click(sw.x + 1, sw.y).await.unwrap();
+        see(&mut t, " 🔕 Off ").await;
+        assert!(!settings(&e).await.notifications_enabled, "[switch/center] click reaches the daemon");
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "markers hidden again", marked_off).await;
+
+        // The CLI turns them on: the TUI follows without any key press.
+        e.ok(&["notify", "on"]);
+        until(&mut t, "markers back", |t| t.contains(" 1:alpha !1 ") && t.contains("! t2 · bw") && !t.contains("🔕")).await;
+        e.ok(&["notify", "off"]);
+        until(&mut t, "off again from the CLI", marked_off).await;
     });
 }
 

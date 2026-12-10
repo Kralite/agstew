@@ -42,6 +42,9 @@ const IDLE_EVENT_QUIET_MS: u64 = 5_000;
 const RESIZE_REDRAW_MS: u64 = 1_500;
 /// Handled notifications kept per group (open ones are never dropped).
 const MAX_HANDLED_NOTIFICATIONS: usize = 100;
+/// The answer to `agstew notify raise` while the user has turned notifications off.
+pub const NOTIFICATIONS_OFF: &str = "not raised: the user turned notifications off (`agstew notify status`); tell the user in the chat instead";
+
 /// Longest one-line notification title (chars).
 const NOTIFICATION_TITLE_MAX: usize = 120;
 
@@ -217,8 +220,21 @@ impl Drop for MailboxWaiterGuard {
     }
 }
 
+/// A change to [`DaemonSettings`]: `None` keeps the current value.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsChange {
+    pub idle_threshold_ms: Option<u64>,
+    pub theme: Option<String>,
+    pub pin_new_tasks: Option<bool>,
+    pub blocked_escalation_ms: Option<u64>,
+    pub notifications_enabled: Option<bool>,
+}
+
 pub struct StewardEngine {
     socket_path: PathBuf,
+    /// `~/.agstew/settings.json` once the daemon has called [`Self::use_settings_file`]: every
+    /// settings change is written there, so settings survive a daemon restart and upgrades.
+    settings_file: Mutex<Option<PathBuf>>,
     inner: Mutex<EngineInner>,
     event_tx: broadcast::Sender<MailboxMessage>,
     notify: Notify,
@@ -236,6 +252,7 @@ impl StewardEngine {
         let (event_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
             socket_path,
+            settings_file: Mutex::new(None),
             inner: Mutex::new(EngineInner::default()),
             event_tx,
             notify: Notify::new(),
@@ -497,32 +514,86 @@ impl StewardEngine {
         guard.settings.clone()
     }
 
-    pub fn update_settings(
-        &self,
-        idle_threshold_ms: Option<u64>,
-        group_id: Option<&str>,
-        preferred_card_rows: Option<usize>,
-        theme: Option<String>,
-        pin_new_tasks: Option<bool>,
-        blocked_escalation_ms: Option<u64>,
-    ) -> Result<DaemonSettings> {
+    /// Apply a settings change (the legacy per-group `preferred_card_rows` of the RPC is not
+    /// part of it: card rows wrap by terminal width) and write the settings file.
+    pub fn update_settings(&self, change: SettingsChange) -> Result<DaemonSettings> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ms) = blocked_escalation_ms {
+        if let Some(ms) = change.blocked_escalation_ms {
             guard.settings.blocked_escalation_ms = ms;
         }
-        if let Some(t) = theme {
+        if let Some(t) = change.theme {
             guard.settings.theme = t;
         }
-        if let Some(p) = pin_new_tasks {
+        if let Some(p) = change.pin_new_tasks {
             guard.settings.pin_new_tasks = p;
         }
-        if let Some(ms) = idle_threshold_ms {
+        if let Some(ms) = change.idle_threshold_ms {
             guard.settings.idle_threshold_ms = ms.clamp(300, 30_000);
         }
-        // Card rows now auto-wrap by terminal width in the TUI; the legacy per-group
-        // `preferred_card_rows` setting is accepted for wire compatibility but ignored.
-        let _ = (group_id, preferred_card_rows);
-        Ok(guard.settings.clone())
+        if let Some(on) = change.notifications_enabled {
+            if !on {
+                // Questions asked so far never escalate later: turning notifications back on
+                // does not catch up on what happened while they were off.
+                for rec in guard.tasks.values_mut() {
+                    rec.pending_blocked = None;
+                }
+            }
+            guard.settings.notifications_enabled = on;
+        }
+        let settings = guard.settings.clone();
+        drop(guard);
+        self.save_settings_file(&settings);
+        Ok(settings)
+    }
+
+    /// Keep the settings in `path` (`~/.agstew/settings.json`) from now on. A fresh daemon
+    /// (`restored == false`) takes every setting from the file; after `agstew reload` the
+    /// handed-over settings stand, except `notifications_enabled`, which only this file keeps
+    /// across a reload through a build that does not know it. A missing or unreadable file
+    /// changes nothing (and is written at the next change).
+    pub fn use_settings_file(&self, path: PathBuf, restored: bool) {
+        let from_file = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if let Some(value) = from_file {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !restored {
+                if let Ok(settings) = serde_json::from_value::<DaemonSettings>(value.clone()) {
+                    guard.settings = settings;
+                }
+            }
+            if let Some(on) = value.get("notifications_enabled").and_then(|v| v.as_bool()) {
+                guard.settings.notifications_enabled = on;
+            }
+        }
+        *self.settings_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    fn save_settings_file(&self, settings: &DaemonSettings) {
+        let Some(path) = self.settings_file.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let write = || -> Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(settings)?)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        };
+        if let Err(err) = write() {
+            crate::logging::append_log(
+                &self.socket_path,
+                crate::logging::LogFileKind::Daemon,
+                "WARN",
+                &format!("could not save settings to {}: {err:#}", path.display()),
+            );
+        }
+    }
+
+    pub fn notifications_enabled(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).settings.notifications_enabled
     }
 
     pub fn get_state(&self, filter_group: Option<&str>) -> Vec<WorkGroupInfo> {
@@ -645,6 +716,10 @@ impl StewardEngine {
         title: String,
         body: String,
     ) -> Option<Notification> {
+        // Turned off by the user: nothing is raised (and nothing is caught up on later).
+        if !inner.settings.notifications_enabled {
+            return None;
+        }
         let task_title = inner
             .tasks
             .get(task_id)
@@ -737,7 +812,7 @@ impl StewardEngine {
                     msg.body.clone(),
                 );
             }
-            Some(TaskStatus::Blocked) => {
+            Some(TaskStatus::Blocked) if inner.settings.notifications_enabled => {
                 if let Some(rec) = inner.tasks.get_mut(&msg.from_task_id) {
                     rec.pending_blocked = Some(PendingBlocked {
                         since_ms: msg.timestamp_ms,
@@ -827,6 +902,9 @@ impl StewardEngine {
             bail!("a notification needs a title");
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.settings.notifications_enabled {
+            bail!("{NOTIFICATIONS_OFF}");
+        }
         let (gid, tid) = match (group_id, task_id) {
             (_, Some(tid)) => {
                 let rec = guard.tasks.get(tid).ok_or_else(|| anyhow!("task not found: {tid}"))?;
@@ -2496,6 +2574,40 @@ mod reminder_tests {
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+
+    #[test]
+    fn settings_file_fresh_start_reload_and_writes() {
+        let dir = std::env::temp_dir().join(format!("agstew-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.json");
+        let sock = dir.join("agstew.sock");
+        // No file: defaults; a change writes it.
+        let e = StewardEngine::new(sock.clone());
+        e.use_settings_file(file.clone(), false);
+        assert!(e.notifications_enabled());
+        e.update_settings(SettingsChange { notifications_enabled: Some(false), theme: Some("ocean".into()), ..Default::default() })
+            .unwrap();
+        let saved: DaemonSettings = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(!saved.notifications_enabled && saved.theme == "ocean");
+        // A fresh daemon takes every setting from the file.
+        let fresh = StewardEngine::new(sock.clone());
+        fresh.use_settings_file(file.clone(), false);
+        assert_eq!(fresh.get_settings(), saved);
+        // After a reload the handed-over settings stand, but the switch comes from the file
+        // (a hand-off from a build that does not know it says nothing about it).
+        let reloaded = StewardEngine::new(sock.clone());
+        reloaded.inner.lock().unwrap().settings.theme = "violet".into();
+        reloaded.use_settings_file(file.clone(), true);
+        let st = reloaded.get_settings();
+        assert_eq!((st.theme.as_str(), st.notifications_enabled), ("violet", false));
+        // Off: nothing raised, `raise` refused; questions asked before never escalate.
+        assert!(fresh
+            .raise_notification(Some("g1"), None, NotificationKind::Decision, "x", "")
+            .unwrap_err()
+            .to_string()
+            .starts_with("not raised: the user turned notifications off"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn one_line_takes_the_first_non_empty_line_and_cuts_it() {

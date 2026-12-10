@@ -16,6 +16,7 @@
   - **自动随子任务关闭而退出**：当工作组内被监听的子任务全部退出或在界面/命令行中被关闭（`Close` / `agstew kill`）时，Daemon 立即结束 `watch` 流，使 `agstew watch` 进程以 `exit 0` 立即退出，从而联动关闭 Claude Code 后台的 `Monitor`（不会残留 30 分钟超时等待；若需手动永久监听可传 `--persistent`）。子进程**自然退出**会推送 `exited` 事件；**用户主动关闭**子任务则不写信箱、不推送事件，避免主任务被唤醒后对"关闭"一事发表评论（只留下 `Monitor` 结束那一行）。
 - **子任务忘记汇报时的兜底**：(1) 子任务指南把“每个任务（包括之后追派的指令）都以 `agstew report --status done` 结束”放在第一条并标注 IMPORTANT；(2) `agstew send` 发给 Agent 子任务时会追加一行提醒其执行 `agstew report --status done`（`/斜杠命令`、`!shell` 输入、已经提到 `agstew report` 的文本、`--no-reminder` 或设置了 `AGSTEW_NO_REPORT_REMINDER=1` 时不追加）；(3) 子任务在一段运行期内持续输出至少 10 秒后未汇报就静默下来，Daemon 会向最近的存活祖先推送 `event=status status=idle`（每个忙碌周期一次，附最后一行输出），`watch` / `wait` 依然能唤醒主任务，主任务再用 `agstew logs <id> --tail 80` 查看。这段时间从第一次输出算到最后一次输出，短于空闲阈值的停顿不会打断它，窗格尺寸变化或 `agstew reload` 后的重绘不计入。因此单个字节、一小段输出或周期性的少量输出（时钟、进度刷新）都不会唤醒主任务。
 - **Claude `--resume` / `--continue`**：Claude Code 恢复会话时不会应用 `--append-system-prompt`，因此窗格 Shim 还会通过 `--settings` 传入一个 SessionStart 钩子（matcher 为 `resume`），执行 `agstew hook session-start --agent claude`，以 `additionalContext` 返回指南。不会改动用户的 Claude 配置。
+- **Main 何时派子任务**（steward 指南，所有 Agent）：Main 开工前先评估任务。如果包含两块以上互不依赖的工作，或预计自己要连续工作超过几分钟，默认先派子任务并行，自己只做拆分、汇总和判断，并在派出后立即告诉用户派了什么。只有几步就能完成、或后一步严格依赖前一步结果时才自己做。子任务指南不含这条规则。
 - **`done` 汇报的输出落定（Settle）后再唤醒**：交互式 Agent（尤其 Claude Code）常在调用 `agstew report --status done` 工具后继续流式输出最终答复。为避免主任务在子任务最终输出完成前就开始总结，`watch` / `wait` 对 `status=done` 的汇报会先等待发送方 PTY 静默满一个空闲阈值（最长 60s，`DONE_SETTLE_MAX_MS`）再投递；`blocked`、普通汇报、`reply` 与 `exited` 事件仍立即投递。同时注入的协同提示词约定：子任务必须把 `report --status done "<完整最终结果>"` 作为**最后一步**且正文携带完整结果，进度更新只用 `agstew card`；主任务只有收到 `status=done` 或 `exited` 才视为子任务完成，总结前须用 `agstew status` 确认所有派发的子任务均已完成。
 - **单次退出唤醒 `agstew wait --any`（适配 Antigravity `agy` Background Task）**
   - `agy` 通过 `run_command`（设 `WaitMsBeforeAsync: 500`）将 `agstew wait --any` 挂入后台任务栏并正常结束当前回合；任一事件到达时命令打印纯文本并 `exit 0`，直接触发 `agy` 的 **Reactive Wakeup** 自动唤醒（处理完后若仍有活跃子任务再续挂一条即可）。
@@ -56,7 +57,16 @@ agstew notify raise [-k info|decision] [--task <id>] "<标题>" ["<详情>"]
 agstew notify ack <id>... [--by user|steward] [--reason "<理由>"]
                                        # 即 `resolve`；在任务内 --by 默认为 steward，此时必须给出 --reason
 agstew notify reopen <id>...
+agstew notify status | on | off [--json]   # 见下面的开关
 ```
+
+**关闭通知。** 对所有工作组生效的同一个开关，默认打开：`agstew notify off` / `on`、TUI 设置里的 *Notifications* 一行，或通知中心内按 `o`。关闭期间：
+- 上表中的任何来源都不产生通知；关闭前或关闭期间提出的 blocked 问题之后也不会升级，重新打开通知不会补发关闭期间发生的事；
+- `agstew notify raise` 以退出码 1 失败，提示 `not raised: the user turned notifications off (…); tell the user in the chat instead`，主任务指南要求 Main 此时只在对话里询问；
+- 已有的未处理通知保留，不清空。TUI 隐藏它们的标记、显示弱化的 `🔕`；通知中心仍列出它们，也可以照常处理。重新打开后它们再次显示，因为它们仍未处理。如果清空，就等于替用户把尚未决定的 decision 标成已处理；
+- `agstew notify status` 输出 `notifications: off …`（`--json`：`{"enabled": false, "open": N}`），`agstew notify list` 第一行是 `notifications: off`（其 `--json` 输出不变）。
+
+开关是 Daemon 设置，和 TUI 的其他 Daemon 设置（主题、静默阈值、Pin 默认值）一起保存在 `~/.agstew/settings.json`，因此 `agstew reload`、重启 Daemon 和升级后都保持；热重载经过不认识该设置的旧版本时也会保留。
 
 id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以退出码 1 失败，整批都不做改动。主任务指南要求 Main 在需要用户做决定时发起一条 decision，事情解决后用 `ack` 附理由处理；done 汇报、未答复的问题和失败退出会自动产生通知，Main 不必重复。
 
