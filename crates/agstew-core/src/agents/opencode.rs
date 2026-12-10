@@ -97,7 +97,7 @@ impl AgentAdapter for OpenCodeAdapter {
         "In-pane PATH shim (`OPENCODE_CONFIG_CONTENT` ephemeral `instructions`)"
     }
 
-    fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
+    fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String {
         match ctx.role {
             TaskRole::Steward => format!(
                 "# agstew Steward Coordination Protocol (OpenCode)\n\

@@ -42,7 +42,7 @@ impl AgentAdapter for CodexAdapter {
         "In-pane PATH shim (`-c developer_instructions=...`)"
     }
 
-    fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
+    fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · codex] group={} task={}\n\

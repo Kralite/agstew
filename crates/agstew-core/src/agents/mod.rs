@@ -21,6 +21,8 @@ pub struct TaskSessionEnv {
     pub parent_id: Option<String>,
     pub role: TaskRole,
     pub socket_path: Option<PathBuf>,
+    /// The task's working directory: picks the project whose preferences apply (`prefs`).
+    pub cwd: Option<PathBuf>,
 }
 
 impl TaskSessionEnv {
@@ -49,6 +51,7 @@ impl TaskSessionEnv {
             parent_id,
             role,
             socket_path,
+            cwd: std::env::current_dir().ok(),
         })
     }
 
@@ -131,8 +134,15 @@ pub trait AgentAdapter: Send + Sync {
         true
     }
 
-    /// Render the dynamic Steward / Worker coordination guide tailored to this agent.
-    fn render_guide(&self, ctx: &TaskSessionEnv) -> String;
+    /// Render the dynamic Steward / Worker coordination guide tailored to this agent, without
+    /// the user's preferences (see `render_guide`).
+    fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String;
+
+    /// The full guide injected into the agent: its role guide, then the user's local
+    /// preferences that apply to the task (`crate::prefs`).
+    fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
+        with_prefs(self.render_role_guide(ctx), ctx)
+    }
 
     /// Build command + extra env vars when `agstew` directly spawns this agent (`--agent <id>`).
     fn build_direct_launch(&self, ctx: &TaskSessionEnv, prompt: Option<&str>) -> Result<LaunchPlan>;
@@ -327,7 +337,22 @@ pub const STEWARD_COMPLETION_RULE: &str = "Completion rule: a subtask is finishe
 /// Worker-side completion rule shared by every adapter guide.
 pub const WORKER_DONE_RULE: &str = "IMPORTANT, this is the only way the steward learns you finished: end EVERY task, including follow-up instructions sent to you later, by running `agstew report --status done \"<complete final result>\"` as your very LAST action, after all work and final output are complete. The message must contain your full final result (key findings, numbers, files changed, conclusions) because it is all the steward sees; do not print anything after it. Use `agstew card --summary \"...\"` for progress (it does not wake the steward); never use `agstew report` for intermediate progress.";
 
+/// Append the user's preferences section (`crate::prefs`) to a role guide.
+pub fn with_prefs(guide: String, ctx: &TaskSessionEnv) -> String {
+    let home = submit::default_home_dir();
+    format!(
+        "{guide}\n{}",
+        crate::prefs::guide_section(&home, ctx.cwd.as_deref(), ctx.role)
+    )
+}
+
+/// The guide for a task without a (known) agent adapter, including the user's preferences.
 pub fn generic_coordination_guide(ctx: &TaskSessionEnv) -> String {
+    with_prefs(generic_role_guide(ctx), ctx)
+}
+
+/// The agent-neutral role guide (used by custom adapters and plain tasks).
+pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
     match ctx.role {
         TaskRole::Steward => format!(
             "[agstew steward] group={} task={}\n\

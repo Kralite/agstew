@@ -1,5 +1,5 @@
 use super::{
-    generic_coordination_guide, is_passthrough_invocation, AgentAdapter, LaunchPlan, ShimExecPlan,
+    generic_role_guide, is_passthrough_invocation, AgentAdapter, LaunchPlan, ShimExecPlan,
     TaskSessionEnv,
 };
 use anyhow::{Context, Result};
@@ -107,8 +107,8 @@ impl AgentAdapter for DeclarativeAgentAdapter {
         false
     }
 
-    fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
-        generic_coordination_guide(ctx)
+    fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String {
+        generic_role_guide(ctx)
     }
 
     fn build_direct_launch(&self, ctx: &TaskSessionEnv, prompt: Option<&str>) -> Result<LaunchPlan> {

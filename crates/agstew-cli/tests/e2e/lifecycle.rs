@@ -230,6 +230,14 @@ pub fn help_contract_covers_every_subcommand() {
         (&["install"], &["--bin-dir", "--agy-hooks-path", "--skip-agy-hook"]),
         (&["agents"], &["--json", "agents/<id>.json"]),
         (&["context"], &["--agent"]),
+        (&["prefs"], &["~/.agstew/preferences.md", "~/.agstew/projects/", "take precedence", "secrets", "worktree", "Examples:"]),
+        (&["prefs", "show"], &["--global", "--project", "--dir", "--json"]),
+        (&["prefs", "append"], &["--global", "--project", "--dir", "stdin", "list item"]),
+        (&["prefs", "set"], &["stdin", ".bak"]),
+        (&["prefs", "edit"], &["$EDITOR"]),
+        (&["prefs", "clear"], &[".bak"]),
+        (&["notify", "raise"], &["--kind", "--task", "$AGSTEW_TASK_ID"]),
+        (&["notify", "resolve"], &["--by", "--reason"]),
     ];
     for (sub, needles) in cases {
         let mut args: Vec<&str> = sub.to_vec();
