@@ -58,7 +58,9 @@ fi
 
 # 2. syntax, with every bash available
 shells=("$(command -v bash)")
-if [ -x /bin/bash ] && [ "${shells[0]}" != /bin/bash ]; then shells+=(/bin/bash); fi
+if [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo "$BASH_VERSION"')" != "$("${shells[0]}" -c 'echo "$BASH_VERSION"')" ]; then
+  shells+=(/bin/bash)
+fi
 for sh in "${shells[@]}"; do
   for f in "$root"/scripts/*.sh; do
     if "$sh" -n "$f"; then :; else fail "$sh -n $(basename "$f")"; fi
@@ -69,7 +71,9 @@ done
 # 3. release-macos.sh's EXIT-trap guard, extracted from the script.
 sed -n '/^finished=0$/,/^trap cleanup EXIT$/p' "$root/scripts/release-macos.sh" > "$tmp/guard.sh"
 grep -q '^trap cleanup EXIT$' "$tmp/guard.sh" || fail "release-macos.sh: guard block (finished=0 ... trap cleanup EXIT) not found"
-fault='f() { local pre=(); for i in 1 2; do true "${pre[@]}" || true; done; }; f'
+# The fault: an unbound variable inside a `|| ...` list, in a function. (stage v0.1.4 tripped on an
+# empty array, which only bash < 4.4 counts as unbound; a variable never set is unbound in all.)
+fault='f() { for i in 1 2; do true "$never_set" || true; done; }; f'
 for sh in "${shells[@]}"; do
   v=$("$sh" -c 'echo "${BASH_VERSINFO[0]}"')
   # Without the guard: report whether this bash has the problem at all (bash 3.2 does).
