@@ -2,6 +2,17 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## Unreleased
+
+- **Notification center** replaces the unseen-updates red dot. Notifications are explicit records in the daemon, raised only for what needs you: an *info* when a subtask's `done` report reaches Main or a task exits with a non-zero code before reporting done, a *decision* when a `blocked` question to Main stays unanswered for 10 minutes or when Main asks you with `agstew notify raise --kind decision`. Terminal output, idle/running changes, progress reports, normal exits, redraws and `agstew reload` no longer mark anything.
+  - Group tabs show `●` for open infos and `!N` for N open decisions (a blocked task alone no longer shows `!N`), cards show the same marker, and a `🔔 N` bell left of `⎋` counts every group. Switching to a group no longer clears anything.
+  - The center (`m`, `F3` or click `🔔`) lists open notifications by group, decisions first, with the full text of the selected one. `Enter` goes to the task, `Space` marks it handled, `a` marks every info handled, `Tab` shows the Handled page with who handled it and why, `u` reopens; mouse clicks and the wheel work too. An info counts as handled once you have selected it; a decision only when you say so.
+  - Answering the question (`reply` / `send`), closing the task or closing the group settles notifications automatically, with a reason and a way back.
+  - New `agstew notify list | raise | ack (resolve) | reopen` (`--json`), and Main's injected guide tells it when to raise a decision and to `ack` it with a reason.
+  - Notifications survive `agstew reload`. The unseen state of 0.1.3 is not carried over (the list starts empty), and reloading back onto 0.1.3 keeps every session but drops the notifications.
+- **Idle fallback event needs 10 seconds of output**: the `event=status status=idle` wake-up for a worker that went quiet without reporting now needs one running stretch with at least 10 seconds of continuous output, so a single byte, a short burst or a periodic ticker no longer wakes Main.
+- The `＋ New Task` card's content is centred vertically, also on short terminals.
+
 ## 0.1.3
 
 - **Four-line task cards**: each card now shows its title, then the task's directory on a row of its own (with the `⎇` worktree tag), then the status with the agent (`▶ RUN · Claude Code`; a plain shell shows only its status), then the latest activity: the launch command, the last `agstew card --summary`, report, or line sent to the task. On short terminals the activity row is dropped first.

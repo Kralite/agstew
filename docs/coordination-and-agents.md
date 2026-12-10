@@ -14,7 +14,7 @@ When a worker calls `agstew report` or its child process exits, the Daemon **nev
   - Each new report or child process exit prints a single line of plain text to `stdout` and flushes it immediately. `Monitor` then asynchronously interrupts and wakes the steward; the rest of the time it never blocks normal conversation between the user and the steward.
   - The injected guide spells out the exact call, because `Monitor` is a Claude Code deferred tool with required parameters: first `ToolSearch` with query `"select:Monitor"`, then `Monitor` with `command="agstew watch"`, `description="agstew subtask reports"`, `timeout_ms=1800000` (the 30-minute maximum; the steward re-arms it if subtasks are still active when it expires).
   - **Exits automatically when workers are closed**: once all watched workers in the group have exited or been closed from the UI/CLI (`Close` / `agstew kill`), the Daemon ends the `watch` stream immediately, so the `agstew watch` process exits right away with `exit 0`, which in turn closes Claude Code's background `Monitor` (no lingering 30-minute timeout wait; pass `--persistent` if you want to watch indefinitely). A child process that **exits naturally** pushes an `exited` event; a worker **closed by the user** writes nothing to the mailbox and pushes no event, so the steward is not woken up just to comment on the closure (only the line marking the end of `Monitor` remains).
-- **Safety nets for a worker that forgets to report**: (1) the worker guide puts the "end every task — including later follow-ups — with `agstew report --status done`" rule first and marks it IMPORTANT; (2) `agstew send` to an agent worker appends a one-line reminder to run `agstew report --status done` (skipped for `/slash` and `!shell` inputs, text that already mentions `agstew report`, `--no-reminder`, or `AGSTEW_NO_REPORT_REMINDER=1`); (3) when a worker that was busy for a while goes quiet for a few seconds without reporting, the daemon emits `event=status status=idle` (once per busy period, to the nearest live ancestor) with the last output line, so `watch` / `wait` still wake the steward, which then checks `agstew logs <id> --tail 80`.
+- **Safety nets for a worker that forgets to report**: (1) the worker guide puts the "end every task — including later follow-ups — with `agstew report --status done`" rule first and marks it IMPORTANT; (2) `agstew send` to an agent worker appends a one-line reminder to run `agstew report --status done` (skipped for `/slash` and `!shell` inputs, text that already mentions `agstew report`, `--no-reminder`, or `AGSTEW_NO_REPORT_REMINDER=1`); (3) when a worker that kept producing output for at least 10 seconds in one running stretch then goes quiet without reporting, the daemon emits `event=status status=idle` (once per busy period, to the nearest live ancestor) with the last output line, so `watch` / `wait` still wake the steward, which then checks `agstew logs <id> --tail 80`. The stretch runs from the first output to the last one; pauses shorter than the idle threshold do not break it, and redraws after a resize or `agstew reload` never count. A single byte, a short burst or small periodic output (a clock, a progress ticker) therefore does not wake the steward.
 - **Claude `--resume` / `--continue`**: Claude Code ignores `--append-system-prompt` for a resumed conversation, so the pane shim also passes `--settings` with a SessionStart hook (matcher `resume`) that runs `agstew hook session-start --agent claude`, which returns the guide as `additionalContext`. Nothing is written to the user's Claude config.
 - **`done` reports are delivered after output settles**: interactive agents (Claude Code in particular) often keep streaming a final answer after calling the `agstew report --status done` tool. To keep the steward from summarizing before the worker's final output is complete, `watch` / `wait` hold `status=done` reports until the sender's PTY has been silent for an idle threshold (up to 60s, `DONE_SETTLE_MAX_MS`) before delivering them; `blocked`, ordinary reports, `reply`, and `exited` events are still delivered immediately. The injected coordination prompt also establishes a convention: a worker must make `report --status done "<full final result>"` its **last step**, with the complete result in the message body, and use only `agstew card` for progress updates; the steward treats a worker as finished only on `status=done` or `exited`, and must confirm with `agstew status` that all dispatched workers are done before summarizing.
 - **One-shot exit wakeup via `agstew wait --any` (for Antigravity `agy` Background Task)**
@@ -31,6 +31,34 @@ When a worker calls `agstew report` or its child process exits, the Daemon **nev
     3. **`alive=false`**: the one-shot command's child process has exited; call `agstew spawn` to launch a new worker.
 - **Hybrid real-time status awareness (protocol reports + PTY output activity)**:
   - Beyond explicit `agstew card` / `agstew report` (e.g. `blocked` / `done`) and process exit-code detection, the Daemon tracks each PTY's output-activity timestamp in real time: whether steward or worker, as long as it is thinking (refreshing a terminal spinner) or running a command that keeps producing output, its card status automatically switches to `RUNNING`; once the terminal has been silent beyond a threshold (default `1.8s`, adjustable live from the TUI `Settings` menu) it falls back to `IDLE` (or keeps an already reported `DONE` / `BLOCKED`).
+
+### Notifications for the user
+
+Mailboxes are for agents; **notifications** are for you. The daemon keeps them per WorkGroup, and the TUI shows them as tab and card markers (`●` / `!N`), the `🔔 N` bell and the notification center (see [tui-and-layout.md](./tui-and-layout.md)). There are two kinds: an **info** (something finished or failed; it counts as handled once you have seen it) and a **decision** (something waits for your answer; it is only handled explicitly). Only these raise one:
+
+| Source | Notification |
+|---|---|
+| A subtask's `agstew report --status done` reaching the group's Main | info: title = the report's first line (at most 120 characters), body = the full report |
+| A subtask's `agstew report --status blocked` to Main still unanswered after 10 minutes (daemon setting `blocked_escalation_ms`; `0` turns it off) | decision with the question |
+| A task, Main included, exiting with a non-zero code without having reported `done` | info `Exited with code N` with the last 8 lines of output |
+| Main's `agstew notify raise` | info or decision |
+
+Nothing else raises a notification: progress reports, reports between subtasks, `agstew card`, `send`, `reply`, terminal output, running ↔ idle, a normal exit (code 0), closing a task, redraws after a resize or `agstew reload`, and `agstew screenshot`.
+
+A blocked question stops waiting once it is answered: `agstew reply`, `agstew send` (or typing Enter into the task), a new report, the task leaving `blocked`, or its exit. If it had already become a decision, the daemon marks that decision handled by `steward`, with the answer as the reason. Closing a task marks its open notifications handled with the reason `<task> was closed`; closing a WorkGroup deletes its notifications. Every handled notification can be reopened. Each group keeps its last 100 handled notifications; open ones are never dropped. Notifications survive detach and `agstew reload`. After an upgrade from a build without notifications the list starts empty; reloading onto such an older build drops the notifications (sessions are kept).
+
+The CLI (`agstew notify --help` lists every option):
+
+```bash
+agstew notify list [-g <group> | --all-groups] [--handled] [--json]      # default: $AGSTEW_GROUP_ID, else every group
+agstew notify raise [-k info|decision] [--task <id>] "<title>" ["<details>"]
+                                       # the task defaults to $AGSTEW_TASK_ID, else the group's Main
+agstew notify ack <id>... [--by user|steward] [--reason "<why>"]
+                                       # alias of `resolve`; inside a task --by defaults to steward, which needs --reason
+agstew notify reopen <id>...
+```
+
+An unknown id, an id that is already handled (`ack`) or still open (`reopen`) fails with exit code 1 and changes nothing, for the whole batch. The steward guide tells Main to raise a decision when the user has to decide something and to `ack` it with a reason once it is settled; done reports, unanswered questions and failed exits notify by themselves, so Main does not repeat them.
 
 ### Environment Variables Injected into Managed Terminals
 Every PTY managed by `agstew` automatically receives the following context variables (CLI subcommands read them as defaults):

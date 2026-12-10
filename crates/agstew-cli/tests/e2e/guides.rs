@@ -187,7 +187,9 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
         // How to put a decision in front of the user (stewards only).
         assert!(
             steward.contains("agstew notify raise --kind decision \"<one-line question>\"")
-                && steward.contains("agstew notify ack <id> --reason"),
+                && steward.contains("agstew notify ack <id> --reason")
+                && steward.contains("`agstew notify list` shows the ids")
+                && steward.contains("so do not raise those again"),
             "{agent} steward guide lacks the notification sentence:\n{steward}"
         );
         let worker = context(&e, agent, &g, "g1.t9", Some(&s));
