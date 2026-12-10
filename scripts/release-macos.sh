@@ -46,6 +46,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(uname -s)" = Darwin ] || die "run this on a Mac"
+# shellcheck disable=SC1091 # rustup's env file (cargo, rustup, dist), when not on PATH yet
+command -v cargo >/dev/null || { [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"; } || true
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
