@@ -183,7 +183,14 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
         let spawn_at = steward.find("Spawn subtasks").expect("spawn instruction");
         assert!(rule_at < spawn_at, "{agent}: rule must precede the spawn instruction");
         assert!(!steward.to_lowercase().contains("at most"), "{agent}: no subtask limit");
+        // How to put a decision in front of the user (stewards only).
+        assert!(
+            steward.contains("agstew notify raise --kind decision \"<one-line question>\"")
+                && steward.contains("agstew notify ack <id> --reason"),
+            "{agent} steward guide lacks the notification sentence:\n{steward}"
+        );
         let worker = context(&e, agent, &g, "g1.t9", Some(&s));
         assert!(!worker.contains("When to spawn vs. do it yourself"), "{agent} worker guide must not carry it");
+        assert!(!worker.contains("agstew notify"), "{agent} worker guide must not carry it");
     }
 }

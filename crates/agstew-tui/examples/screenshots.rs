@@ -92,14 +92,27 @@ fn demo_groups() -> Vec<WorkGroupInfo> {
         preview_task_id: None,
         preview_weight: 100,
         created_at_ms: 0,
-        activity_seq: 0,
-        seen_seq: 0,
+        notifications: Vec::new(),
     };
     let mut web = shop.clone();
     web.id = "g2".into();
     web.name = "web-ui".into();
-    // A background group with updates the user has not looked at yet: its tab shows the red dot.
-    web.activity_seq = 1;
+    // A background group with an open info notification: its tab shows the red dot.
+    web.notifications = vec![agstew_proto::Notification {
+        id: 1,
+        group_id: "g2".into(),
+        task_id: "g2.t1".into(),
+        task_title: "Main".into(),
+        kind: agstew_proto::NotificationKind::Info,
+        source: agstew_proto::NotificationSource::Report,
+        title: "Dark mode shipped".into(),
+        body: String::new(),
+        created_at_ms: 0,
+        status: agstew_proto::NotificationStatus::Open,
+        handled_by: None,
+        handled_reason: None,
+        handled_at_ms: None,
+    }];
     vec![shop, web]
 }
 

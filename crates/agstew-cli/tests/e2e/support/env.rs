@@ -389,13 +389,26 @@ impl E2e {
         })
     }
 
-    /// What a TUI sends while the user views `gid` (`MarkGroupSeen`).
-    pub fn mark_group_seen(&self, gid: &str, seq: u64) {
-        let resp = self.rpc(agstew_proto::RpcRequest::MarkGroupSeen {
-            group_id: gid.to_string(),
-            seq,
+    /// Notifications of `gid` (open ones unless `include_handled`), via `agstew notify list --json`.
+    pub fn notifications(&self, gid: &str, include_handled: bool) -> Vec<agstew_proto::Notification> {
+        let mut args = vec!["notify", "list", "-g", gid, "--json"];
+        if include_handled {
+            args.push("--handled");
+        }
+        serde_json::from_str(&self.ok(&args)).expect("notify list --json")
+    }
+
+    /// How long a `blocked` question may go unanswered before it becomes a decision.
+    pub fn set_blocked_escalation(&self, ms: u64) {
+        let resp = self.rpc(agstew_proto::RpcRequest::UpdateSettings {
+            idle_threshold_ms: None,
+            group_id: None,
+            preferred_card_rows: None,
+            theme: None,
+            pin_new_tasks: None,
+            blocked_escalation_ms: Some(ms),
         });
-        assert!(matches!(resp, agstew_proto::RpcResponse::Ok), "{resp:?}");
+        assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
     }
 
     pub fn task(&self, tid: &str) -> TaskInfo {

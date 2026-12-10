@@ -14,7 +14,7 @@ pub fn tests() -> Vec<Test> {
         read_only_capture_changes_nothing_the_user_sees,
         never_starts_a_daemon_or_creates_a_group,
         input_actions_drive_the_real_tui,
-        captures_never_mark_a_group_seen,
+        captures_never_handle_notifications,
     ]
 }
 
@@ -45,8 +45,7 @@ fn fingerprint(e: &E2e) -> String {
                 g.session_columns,
                 g.preview_task_id,
                 g.preview_weight,
-                g.activity_seq,
-                g.seen_seq,
+                g.notifications,
                 tasks
             ])
         })
@@ -242,10 +241,10 @@ pub fn input_actions_drive_the_real_tui() {
     assert_eq!(pty_sizes(&e), sizes);
 }
 
-/// Showing a group with unseen updates (the red dot) must not mark it seen: the capture is not
-/// the user looking at it. Neither a read-only capture (which would otherwise fail with an
-/// internal error for the refused `MarkGroupSeen`) nor a driven one.
-pub fn captures_never_mark_a_group_seen() {
+/// A capture is not the user looking: showing a group, or even opening the notification center
+/// on an info (which handles it for the user), leaves every notification open. Read-only and
+/// driven captures alike.
+pub fn captures_never_handle_notifications() {
     let e = E2e::new("shot-seen");
     e.group_new("front", None, &["/bin/sh"]);
     let (g, s) = e.group_new("back", None, &["/bin/sh"]);
@@ -254,24 +253,18 @@ pub fn captures_never_mark_a_group_seen() {
         Some(as_task(&g, &w.id, Some(&s))),
         &["report", "-s", "done", "finished"],
     );
-    e.wait_until("group has unseen updates", || {
-        e.group(&g).has_unseen_updates()
-    });
+    assert_eq!(e.group(&g).open_infos(), 1);
     let before = fingerprint(&e);
 
     // Front group shown: the background tab carries the dot.
     let out = e.ok(&["screenshot", "--size", "120x30"]);
-    assert!(out.contains("2:back ●"), "{out}");
-    // The group itself shown, read-only and driven (a key that only opens a dialog).
+    assert!(out.contains("2:back ●") && out.contains("🔔 1"), "{out}");
+    // The group itself shown, read-only and driven; the notification center opened on the info.
     e.ok(&["screenshot", "-g", "back"]);
     e.ok(&["screenshot", "-g", "back", "key:?", "wait:Switch WorkGroup"]);
+    let out = e.ok(&["screenshot", "-g", "back", "key:m", "wait:Notifications"]);
+    assert!(out.contains("finished"), "{out}");
 
-    let gi = e.group(&g);
-    assert!(
-        gi.has_unseen_updates(),
-        "seen={} activity={}",
-        gi.seen_seq,
-        gi.activity_seq
-    );
+    assert_eq!(e.group(&g).open_infos(), 1);
     assert_eq!(fingerprint(&e), before);
 }

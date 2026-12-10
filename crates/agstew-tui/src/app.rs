@@ -3,13 +3,14 @@ use crate::keymap::encode_key_to_pty;
 use crate::text_input::TextInput;
 use crate::render::{
     card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, rect_contains, ConfirmCloseTarget, ContextAction,
-    ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, PromptModal,
+    ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, NotifPanel, PromptModal,
     ResizeHandle, ResizeKind,
     RenderView, UiPreferences, AGENT_CHOICES,
 };
 use agstew_proto::{
     short_task_id,
-    CardMoveTarget, CreateGroupParams, RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
+    CardMoveTarget, CreateGroupParams, Notification, NotificationHandler, NotificationKind,
+    RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
     SpawnTaskParams, TaskId, TaskRole, UpdateTaskParams, WorkGroupInfo,
 };
 use agstew_server::{append_log, install_panic_hook, LogFileKind, UdsClient};
@@ -339,26 +340,331 @@ impl TuiApp {
         self.groups.get(self.active_group_idx)
     }
 
-    /// The user is looking at the active group: tell the daemon its updates are seen (clears the
-    /// tab's red dot in every attached TUI). Seen state lives in the daemon, not here.
-    async fn mark_active_group_seen(&mut self) {
-        // An observer (`agstew screenshot`) is not the user looking at the group: the red dot
-        // must stay for the user's TUIs.
-        if self.passive {
-            return;
-        }
-        let Some(g) = self.groups.get_mut(self.active_group_idx) else {
+    /// Open the notification center on its Open page, first notification selected.
+    async fn open_notifications(&mut self) {
+        self.context_menu = None;
+        self.modal = Some(PromptModal::Notifications(NotifPanel::default()));
+        self.rebuild_notif_panel().await;
+        self.select_notification(0).await;
+    }
+
+    /// Refill the notification center's list from the daemon state (Open page) or from
+    /// `ListNotifications` (Handled page), keeping the selection.
+    async fn rebuild_notif_panel(&mut self) {
+        let Some(PromptModal::Notifications(panel)) = self.modal.as_ref() else {
             return;
         };
-        if !g.has_unseen_updates() {
+        let panel = panel.clone();
+        let handled_tab = panel.handled_tab;
+        let order: HashMap<String, usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.id.clone(), i))
+            .collect();
+        let mut items: Vec<Notification> = if handled_tab {
+            match self
+                .rpc(&RpcRequest::ListNotifications {
+                    group_id: None,
+                    include_handled: true,
+                })
+                .await
+            {
+                Some(RpcResponse::Notifications { notifications }) => {
+                    notifications.into_iter().filter(|n| !n.is_open()).collect()
+                }
+                _ => panel.items.clone(),
+            }
+        } else {
+            let mut v: Vec<Notification> = self
+                .groups
+                .iter()
+                .flat_map(|g| g.notifications.iter().filter(|n| n.is_open()).cloned())
+                .collect();
+            // Handled during this visit: keep them listed (their latest copy if we have one).
+            for old in &panel.items {
+                if panel.sticky.contains(&old.id) && !v.iter().any(|n| n.id == old.id) {
+                    v.push(old.clone());
+                }
+            }
+            v
+        };
+        let rank = |n: &Notification| order.get(&n.group_id).copied().unwrap_or(usize::MAX);
+        if handled_tab {
+            items.sort_by(|a, b| {
+                rank(a)
+                    .cmp(&rank(b))
+                    .then(b.handled_at_ms.cmp(&a.handled_at_ms))
+                    .then(b.id.cmp(&a.id))
+            });
+        } else {
+            items.sort_by(|a, b| {
+                rank(a)
+                    .cmp(&rank(b))
+                    .then((a.kind != NotificationKind::Decision).cmp(&(b.kind != NotificationKind::Decision)))
+                    .then(a.id.cmp(&b.id))
+            });
+        }
+        if let Some(PromptModal::Notifications(panel)) = self.modal.as_mut() {
+            panel.items = items;
+            if panel.selected_index().is_none() {
+                panel.selected_id = panel.items.first().map(|n| n.id);
+                panel.detail_scroll = 0;
+            }
+        }
+    }
+
+    fn notif_panel(&self) -> Option<&NotifPanel> {
+        match self.modal.as_ref() {
+            Some(PromptModal::Notifications(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Select the notification at `idx` (clamped). Opening an open `info` (its full text is now
+    /// showing) marks it handled by the user.
+    async fn select_notification(&mut self, idx: usize) {
+        let Some(PromptModal::Notifications(panel)) = self.modal.as_mut() else {
+            return;
+        };
+        if panel.items.is_empty() {
+            panel.selected_id = None;
             return;
         }
-        let req = RpcRequest::MarkGroupSeen {
-            group_id: g.id.clone(),
-            seq: g.activity_seq,
+        let idx = idx.min(panel.items.len() - 1);
+        let n = panel.items[idx].clone();
+        if panel.selected_id != Some(n.id) {
+            panel.detail_scroll = 0;
+        }
+        panel.selected_id = Some(n.id);
+        // An observer (`agstew screenshot`) is not the user reading it.
+        if !panel.handled_tab && n.is_open() && n.kind == NotificationKind::Info && !self.passive {
+            self.resolve_notifications_by_user(vec![n.id]).await;
+        }
+    }
+
+    async fn move_notification_selection(&mut self, delta: isize) {
+        let Some(panel) = self.notif_panel() else {
+            return;
         };
-        g.seen_seq = g.activity_seq;
-        let _ = self.rpc(&req).await;
+        if panel.items.is_empty() {
+            return;
+        }
+        let cur = panel.selected_index().unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, panel.items.len() as isize - 1) as usize;
+        self.select_notification(next).await;
+    }
+
+    /// Mark `ids` handled by the user; on the Open page they stay listed (dimmed) until it is left.
+    async fn resolve_notifications_by_user(&mut self, ids: Vec<u64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let resp = self
+            .rpc(&RpcRequest::ResolveNotifications {
+                ids: ids.clone(),
+                by: NotificationHandler::User,
+                reason: None,
+            })
+            .await;
+        self.apply_notification_update(resp, true);
+    }
+
+    async fn reopen_notifications(&mut self, ids: Vec<u64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let resp = self.rpc(&RpcRequest::ReopenNotifications { ids }).await;
+        self.apply_notification_update(resp, false);
+    }
+
+    /// Put the daemon's updated copies into the panel and the cached group state, so the tab,
+    /// the 🔔 count and the cards change at once.
+    fn apply_notification_update(&mut self, resp: Option<RpcResponse>, sticky: bool) {
+        let Some(RpcResponse::Notifications { notifications }) = resp else {
+            return;
+        };
+        for n in &notifications {
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == n.group_id) {
+                g.notifications.retain(|o| o.id != n.id);
+                if n.is_open() {
+                    g.notifications.push(n.clone());
+                }
+            }
+        }
+        if let Some(PromptModal::Notifications(panel)) = self.modal.as_mut() {
+            for n in notifications {
+                if sticky && !panel.handled_tab && !panel.sticky.contains(&n.id) {
+                    panel.sticky.push(n.id);
+                }
+                if let Some(slot) = panel.items.iter_mut().find(|o| o.id == n.id) {
+                    *slot = n;
+                }
+            }
+        }
+    }
+
+    /// Enter on a notification: show its group and task (an info counts as read).
+    async fn jump_to_notification(&mut self) {
+        let Some(n) = self.notif_panel().and_then(|p| p.selected().cloned()) else {
+            return;
+        };
+        if n.is_open() && n.kind == NotificationKind::Info && !self.passive {
+            self.resolve_notifications_by_user(vec![n.id]).await;
+        }
+        self.modal = None;
+        let Some(idx) = self.groups.iter().position(|g| g.id == n.group_id) else {
+            self.status_notice = Some(format!("WorkGroup {} is gone", n.group_id));
+            return;
+        };
+        if idx != self.active_group_idx {
+            self.active_group_idx = idx;
+            self.card_scroll_col = 0;
+            self.session_page = 0;
+        }
+        if !self.groups[idx].tasks.iter().any(|t| t.id == n.task_id) {
+            // The task was closed: show its WorkGroup's Main instead.
+            self.status_notice = Some(format!("Task {} was closed", n.task_id));
+            let main = self.groups[idx].steward_id.clone();
+            self.selected_task_id = Some(main.clone());
+            let _ = self.activate_or_preview_card(&main).await;
+            return;
+        }
+        self.selected_task_id = Some(n.task_id.clone());
+        let _ = self.activate_or_preview_card(&n.task_id).await;
+    }
+
+    async fn handle_notifications_key(&mut self, key: KeyEvent) {
+        let Some(panel) = self.notif_panel().cloned() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('m') | KeyCode::F(3) => {
+                self.modal = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_notification_selection(-1).await,
+            KeyCode::Down | KeyCode::Char('j') => self.move_notification_selection(1).await,
+            KeyCode::Home | KeyCode::Char('g') => self.select_notification(0).await,
+            KeyCode::End | KeyCode::Char('G') => self.select_notification(usize::MAX).await,
+            KeyCode::PageDown | KeyCode::Char('J') => {
+                if let Some(PromptModal::Notifications(p)) = self.modal.as_mut() {
+                    p.detail_scroll = p.detail_scroll.saturating_add(5);
+                }
+            }
+            KeyCode::PageUp | KeyCode::Char('K') => {
+                if let Some(PromptModal::Notifications(p)) = self.modal.as_mut() {
+                    p.detail_scroll = p.detail_scroll.saturating_sub(5);
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                self.switch_notification_tab(!panel.handled_tab).await;
+            }
+            KeyCode::Enter => self.jump_to_notification().await,
+            KeyCode::Char(' ') if !panel.handled_tab => {
+                if let Some(n) = panel.selected().filter(|n| n.is_open()) {
+                    self.resolve_notifications_by_user(vec![n.id]).await;
+                }
+            }
+            KeyCode::Char('a') if !panel.handled_tab => {
+                let ids = panel
+                    .items
+                    .iter()
+                    .filter(|n| n.is_open() && n.kind == NotificationKind::Info)
+                    .map(|n| n.id)
+                    .collect();
+                self.resolve_notifications_by_user(ids).await;
+            }
+            KeyCode::Char('u') => {
+                if let Some(n) = panel.selected().filter(|n| !n.is_open()) {
+                    let id = n.id;
+                    self.reopen_notifications(vec![id]).await;
+                    if let Some(PromptModal::Notifications(p)) = self.modal.as_mut() {
+                        p.sticky.retain(|s| *s != id);
+                    }
+                    if panel.handled_tab {
+                        self.status_notice = Some(format!("Reopened #{id}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn switch_notification_tab(&mut self, handled_tab: bool) {
+        if let Some(PromptModal::Notifications(p)) = self.modal.as_mut() {
+            *p = NotifPanel {
+                handled_tab,
+                ..NotifPanel::default()
+            };
+        }
+        self.rebuild_notif_panel().await;
+        self.select_notification(0).await;
+    }
+
+    async fn handle_notifications_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
+        let (x, y) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(&(handled, _)) = self
+                    .last_hit
+                    .notif_tab_rects
+                    .iter()
+                    .find(|(_, r)| rect_contains(*r, x, y))
+                {
+                    if self.notif_panel().is_some_and(|p| p.handled_tab != handled) {
+                        self.switch_notification_tab(handled).await;
+                    }
+                    return Ok(());
+                }
+                if let Some(&(id, _)) = self
+                    .last_hit
+                    .notif_row_rects
+                    .iter()
+                    .find(|(_, r)| rect_contains(*r, x, y))
+                {
+                    let Some(panel) = self.notif_panel() else {
+                        return Ok(());
+                    };
+                    let already = panel.selected_id == Some(id);
+                    if let Some(idx) = panel.items.iter().position(|n| n.id == id) {
+                        if already {
+                            // A second click on the selected row goes to its task.
+                            self.jump_to_notification().await;
+                        } else {
+                            self.select_notification(idx).await;
+                        }
+                    }
+                    return Ok(());
+                }
+                if self
+                    .last_hit
+                    .notif_popup_rect
+                    .is_some_and(|r| !rect_contains(r, x, y))
+                {
+                    self.modal = None;
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+                let in_detail = self
+                    .last_hit
+                    .notif_detail_rect
+                    .is_some_and(|r| rect_contains(r, x, y));
+                if in_detail {
+                    if let Some(PromptModal::Notifications(p)) = self.modal.as_mut() {
+                        p.detail_scroll = if down {
+                            p.detail_scroll.saturating_add(2)
+                        } else {
+                            p.detail_scroll.saturating_sub(2)
+                        };
+                    }
+                } else {
+                    self.move_notification_selection(if down { 1 } else { -1 }).await;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn refresh_state_and_screens(&mut self) -> Result<()> {
@@ -377,7 +683,9 @@ impl TuiApp {
         if self.active_group_idx >= self.groups.len() {
             self.active_group_idx = self.groups.len() - 1;
         }
-        self.mark_active_group_seen().await;
+        if matches!(self.modal, Some(PromptModal::Notifications(_))) {
+            self.rebuild_notif_panel().await;
+        }
 
         // An observer leaves the PTYs at the size the user's TUI gave them.
         let panes = if self.passive {
@@ -713,6 +1021,9 @@ impl TuiApp {
             KeyCode::Char('S') | KeyCode::F(2) => {
                 self.open_settings_modal();
             }
+            KeyCode::Char('m') | KeyCode::F(3) => {
+                self.open_notifications().await;
+            }
             KeyCode::PageUp => {
                 if let Some(tid) = self.focused_pane_task_id.clone() {
                     let _ = self
@@ -864,6 +1175,12 @@ impl TuiApp {
                 _ => {}
             }
             self.modal = Some(modal);
+            return Ok(());
+        }
+
+        if let PromptModal::Notifications(_) = modal {
+            self.modal = Some(modal);
+            self.handle_notifications_key(key).await;
             return Ok(());
         }
 
@@ -1156,6 +1473,7 @@ impl TuiApp {
                         }
                     }
                     PromptModal::Keybindings
+                    | PromptModal::Notifications(_)
                     | PromptModal::Settings { .. }
                     | PromptModal::ConfirmClose { .. }
                     | PromptModal::PageLayout => {}
@@ -1218,6 +1536,7 @@ impl TuiApp {
                         preferred_card_rows: None,
                         theme: Some(next.id.to_string()),
                         pin_new_tasks: None,
+                        blocked_escalation_ms: None,
                     })
                     .await;
             }
@@ -1238,6 +1557,7 @@ impl TuiApp {
                         preferred_card_rows: None,
                         theme: None,
                         pin_new_tasks: None,
+                        blocked_escalation_ms: None,
                     })
                     .await;
             }
@@ -1258,6 +1578,7 @@ impl TuiApp {
                         preferred_card_rows: None,
                         theme: None,
                         pin_new_tasks: Some(self.prefs.pin_new_tasks),
+                        blocked_escalation_ms: None,
                     })
                     .await;
             }
@@ -2124,6 +2445,16 @@ impl TuiApp {
                     return Ok(());
                 }
             }
+            if let Some(b_rect) = self.last_hit.bell_btn_rect {
+                if rect_contains(b_rect, x, y) {
+                    if matches!(self.modal, Some(PromptModal::Notifications(_))) {
+                        self.modal = None;
+                    } else if self.modal.is_none() || matches!(self.modal, Some(PromptModal::Keybindings | PromptModal::Settings { .. })) {
+                        self.open_notifications().await;
+                    }
+                    return Ok(());
+                }
+            }
             if let Some(kb_rect) = self.last_hit.keybindings_btn_rect {
                 if rect_contains(kb_rect, x, y) {
                     self.context_menu = None;
@@ -2150,6 +2481,9 @@ impl TuiApp {
 
         if matches!(self.modal, Some(PromptModal::PageLayout)) {
             return self.handle_page_layout_mouse(mouse).await;
+        }
+        if matches!(self.modal, Some(PromptModal::Notifications(_))) {
+            return self.handle_notifications_mouse(mouse).await;
         }
 
         if self.modal.is_some() {
@@ -2702,6 +3036,7 @@ fn active_text_input(modal: &mut PromptModal) -> Option<&mut TextInput> {
             _ => None,
         },
         PromptModal::Keybindings
+        | PromptModal::Notifications(_)
         | PromptModal::Settings { .. }
         | PromptModal::ConfirmClose { .. }
         | PromptModal::PageLayout => None,
