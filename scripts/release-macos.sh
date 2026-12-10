@@ -147,8 +147,8 @@ stage() {
   # One tag, one path.
   [ -z "$(releases_of "$tag")" ] || die "$tag already has a release or draft: $(releases_of "$tag")"
   local running
-  running=$(gh run list --repo "$repo" --workflow release.yml --json status --jq '[.[] | select(.status != "completed")] | length')
-  [ "$running" = 0 ] || die "a Release workflow run is queued or running: wait for it (gh run list --workflow release.yml)"
+  running=$(gh run list --repo "$repo" --workflow release.yml --event workflow_dispatch --json status --jq '[.[] | select(.status != "completed")] | length')
+  [ "$running" = 0 ] || die "a release run is queued or running: wait for it (gh run list --workflow release.yml --event workflow_dispatch)"
 
   # Tools.
   dist_want=$(sed -n 's/^cargo-dist-version = "\(.*\)"/\1/p' dist-workspace.toml)
