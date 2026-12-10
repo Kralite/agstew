@@ -44,11 +44,11 @@ Daemon（Socket：~/.agstew/agstew.sock）
 
 在本文开头的截图中，每个标签页是一个工作组，每张卡片是一个任务，`Sessions` 区中的每个窗格是一个会话；[会话与布局](#会话与布局)一节的会话页布局浮窗展示了一个工作组的各个会话页。
 
-- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动，一直运行到 `agstew stop`；`agstew reload` 可以在不停止它的情况下替换其二进制。
+- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。它的状态只保存在内存中：Daemon 停止后所有会话随之结束，下次启动时不会恢复。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
 - **工作组（WorkGroup）**——一个工作单元，在 TUI 中显示为一个标签页。工作组包含一个 Main 任务、任意多个子任务，拥有自己的卡片顺序和会话布局；工作组有自己的 ID（`g1`、`g2`……），其中的任务从 `t1` 开始编号。它没有固定目录，而是跟随 Main 终端的实时工作目录，新建的子任务和 Worktree 都从该目录开始。关闭 Main 任务即关闭整个工作组。
 - **任务（Task）**——工作组内的一个执行单元，显示为一张卡片。第一个任务 `t1` 是 **Main**（角色 `steward`）；其余任务都是子任务（角色 `worker`），各有一个接收其汇报的父任务。子任务可以继续派生子任务，因此任务构成一棵树；任务关闭时，它的子任务会挂到最近的仍存活的祖先任务下。任务 ID 按工作组划分（`g2.t3`，短格式 `t3`）。任务具有标题、状态（`running`、`idle`、`blocked`、`done`、`exited`）、摘要、Agent 标签、工作目录、可选的 Worktree 和一个信箱。
 - **会话（Session）**——任务的实时终端：一个运行 Shell、Agent 或命令的原生 PTY，带有屏幕内容、5000 行回滚缓冲，以及供 `agstew logs` 读取的纯文本日志环。每个任务恰好有一个会话，无论是否显示在屏幕上都持续运行。任务被 **Pin**（固定为一列或一个分屏窗格）或被**预览**（点击未 Pin 的卡片时打开的唯一临时窗格 `🔍 Preview`）时，其会话以窗格形式显示在下半区。
-- **会话页（Page）**——工作组下半区会话区的一屏。已 Pin 的会话按列排布，一列可以包含多个上下分屏的窗格，每一列属于某一页。同一时间只显示一页，该页的列铺满整个宽度（没有横向滚动）；用 `[` / `]` 或 `Sessions` 标题中的页码切换会话页，用会话页布局浮窗（`w`）或 `agstew layout move-session --page` 在会话页之间移动会话。界面中页码从 1 开始（命令行从 0 开始），不再包含任何会话的会话页会自动消失。
+- **会话页（Page）**——工作组下半区会话区的一屏。已 Pin 的会话按列排布，一列可以包含多个上下分屏的窗格，每一列属于某一页。同一时间只显示一页，该页的列铺满整个宽度（没有横向滚动）；用 `[` / `]` 或 `Sessions` 标题中的页码切换会话页，用会话页布局浮窗（`w`）或 `agstew layout move-session --page` 在会话页之间移动会话。界面中页码从 1 开始（命令行从 0 开始）。会话页只在其中有会话时存在：某页的最后一个会话被取消 Pin、关闭或移走后，Daemon 会删除该页，并把后面的会话页依次前移编号。如果你当时正在看这一页，TUI 会继续显示这个带页码的空白页，直到你切换到其他会话页。同样，会话页布局浮窗中点击虚线框打开的空白新会话页只存在于当前 TUI 视图中：在其中 Pin 任务或拖入会话后才真正创建，未放入任何会话就切走则会被丢弃。
 
 ---
 
@@ -139,7 +139,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `.agstew/` 会被加入 `.git/info/exclude`；仓库根目录下 `.worktreeinclude` 中列出的文件（如 `.env`）会被复制到新 Worktree。
 - 关闭任务时，干净的 Worktree 及其分支会被删除；有改动的会保留，除非你选择一并删除（命令行为 `agstew kill <id> --cleanup-worktree`）。仍被其他打开任务使用的 Worktree 始终保留。
 
-![新建子任务面板：标题 checkout flow，Agent 为 claude，填写了提示词，勾选 Git Worktree 并命名为 checkout-flow（分支 agstew/checkout-flow），勾选 Pin Session](./docs/images/new-task.svg)
+![新建子任务面板：标题 checkout flow，Agent 为 claude，填写了提示词，勾选 Git Worktree，名称为 checkout-flow，提示分支为 agstew/<name>，勾选 Pin Session](./docs/images/new-task.svg)
 
 ### Daemon、升级与诊断
 
