@@ -2,6 +2,15 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## 0.1.3
+
+- **任务卡片改为 4 行**：依次为标题；独占一行的任务目录（带 `⎇` Worktree 标记）；状态与 Agent（`▶ RUN · Claude Code`，普通 Shell 只显示状态）；最新动态，即启动命令、最近一次 `agstew card --summary`、report 或发给该任务的一行输入。终端较矮时先省去动态行。
+- **状态栏不再与按键提示重叠**：工作组目录从左侧截短（`…/parent/dir`，保留最后一级目录），与 `Ctrl-b q Detach` 之间始终留出空格；剩余宽度连 12 列都不够时，改为让出提示。宽度按显示列计算，中文和 emoji 路径同样对齐。
+- **新增 `agstew screenshot`**：无需终端即可把 TUI 截成 text、ANSI 或 SVG（`--size`、`--group`、`--format`、`-o`），使用与 `agstew tui` 相同的渲染代码连接正在运行的 Daemon。不带输入动作时严格只读（不会把工作组标记为已查看）；带动作（`key:`、`type:`、`click:`、`resize:`、`wait:` 等，或 `--script`）时先操作 TUI 再截屏。详见 `agstew screenshot --help`。
+- **README 重写**：新增特性、概念（Daemon、工作组、任务、会话、会话页）与功能点章节，并入 CLI 参考和 Agent 支持表，截图放在其所展示的功能旁边。
+- **发布包**现在统一附带英文 `CHANGELOG.md`（0.1.2 的部分发布包带的是 `CHANGELOG_zh.md`），Release 说明取自英文 changelog 段落。资产名、校验和与安装脚本不变，从 0.1.2 执行 `agstew update` 照常可用。
+- 维护者向：CI 分为 Ubuntu 与 macOS 两个工作流；发版改为手动触发（`gh workflow run release.yml`），并可选择在维护者的 Mac 上构建 macOS 包（`scripts/release-macos.sh`，见 AGENTS.md 第 3 节）；修复 Linux 上偶发的 "Text file busy" 测试失败。
+
 ## 0.1.2
 
 - **任务卡片显示 Agent 名称**：卡片第二行开头标出运行该任务的 Agent（`Claude Code · …`、`Codex · …`、`Antigravity · …`、`OpenCode · …`、`Shell · …`；自定义适配器显示其 id）。卡片较窄时标签会缩短或省略，保证标题和摘要的空间。
