@@ -15,7 +15,7 @@ use agstew_proto::{
 };
 use agstew_server::{default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
 use anyhow::{anyhow, bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,6 +39,7 @@ Steward / Worker Coordination & Diagnostics:
   agstew logs t2 --tail 30                Read ANSI-stripped plain-text terminal tail
   agstew logs --crash                     Inspect crash backtraces (~/.agstew/logs/crash.log)
   agstew logs --daemon                    Inspect background daemon log (~/.agstew/logs/daemon.log)
+  agstew screenshot -f svg -o shot.svg    Capture what the TUI shows, headless and read-only
 
 Task IDs:
   Group-scoped: every WorkGroup numbers tasks from t1, full id is <group>.t<n> (e.g. g2.t3).
@@ -68,6 +69,58 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 }
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ShotFormat {
+    /// Plain text, one line per terminal row
+    Text,
+    /// Text with SGR colour escapes (view with `cat` / `less -R`)
+    Ansi,
+    /// A standalone SVG image
+    Svg,
+}
+
+const SCREENSHOT_AFTER_HELP: &str = "\
+Renders one frame with the real TUI renderer (the same code as `agstew tui`) attached headlessly
+to the running daemon. Never starts a daemon. It is for checking what the TUI shows (smoke
+tests, docs, bug reports); to follow a task's progress use `agstew status` / `inbox` /
+`logs <id> --tail N`, which are cheaper and structured.
+
+Read-only by default: without ACTIONs (and --script) nothing that changes daemon state is ever
+sent: no input, no layout / focus / pin change, no PTY resize (panes are drawn at the size the
+user's TUI gave them), no WorkGroup creation, no read / seen state. Focus, selection and the
+shown WorkGroup are local to this capture. `resize:` and `wait:` actions keep it read-only.
+
+With input actions (key, type, click, rclick, drag, scroll-*) the capture DRIVES the TUI: they act
+exactly like a user at a TUI, for real: keys typed in a focused pane reach that program, clicks
+can pin / move / close sessions, Enter in a dialog spawns tasks. Use an isolated daemon
+(--socket / $AGSTEW_SOCKET) for anything you do not want to happen. Even then this command adds
+no implicit side effects of its own (still no PTY resize, no WorkGroup creation).
+
+ACTIONS (one per argument, or per line of --script):
+  key:C-b c            key presses, space separated: C- Ctrl, M-/A- Alt, S- Shift, D- Super/Cmd;
+                       names Enter Esc Tab BackTab Backspace Delete Insert Up Down Left Right
+                       Home End PgUp PgDn Space F1..F12, or one character (upper case = Shift)
+  type:TEXT            type TEXT, one key press per character
+  click:X,Y            left click a cell (0-based column,row) ...
+  click:@TEXT          ... or the first cell of TEXT on screen
+  rclick:X,Y|@TEXT     right click (context menus)
+  drag:FROM->TO        left-button drag, each end X,Y or @TEXT
+  scroll-up:X,Y|@TEXT  mouse wheel (also scroll-down:)
+  resize:WxH           resize the virtual terminal
+  wait:TEXT            re-render until TEXT is on screen (fails after --timeout)
+  wait-gone:TEXT       re-render until TEXT is gone
+There is no fixed sleep: wait for what you expect to see instead. Quote actions with shell
+glob or space characters (zsh expands an unquoted `key:?`).
+On failure the command exits 1 and prints the last frame to stderr.
+
+Examples:
+  agstew screenshot                                 # current view of the first group, as text
+  agstew screenshot -g g2 --size 120x36 -f svg -o g2.svg
+  agstew screenshot -f ansi | less -R
+  agstew screenshot 'key:?' 'wait:Switch WorkGroup'   # the Shortcuts dialog (drives the TUI)
+  agstew screenshot 'rclick:@t2 ·' wait:Rename -f svg -o menu.svg   # a card's context menu
+  agstew --socket /tmp/t/agstew.sock screenshot --script steps.txt";
 
 #[derive(Subcommand, Debug)]
 enum Commands {
@@ -303,6 +356,43 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Capture the TUI as text / ANSI / SVG without a terminal (read-only unless input actions are given)
+    #[command(after_help = SCREENSHOT_AFTER_HELP)]
+    Screenshot {
+        /// Input actions to run before the capture, in order (see ACTIONS below). With none, the
+        /// capture is strictly read-only
+        #[arg(value_name = "ACTION")]
+        actions: Vec<String>,
+
+        /// WorkGroup to show: id (g2), name, or tab number (2). Defaults to $AGSTEW_GROUP_ID, else the first
+        #[arg(long, short = 'g')]
+        group: Option<String>,
+
+        /// Virtual terminal size, COLSxROWS
+        #[arg(long, default_value = "160x48")]
+        size: String,
+
+        /// Output format
+        #[arg(long, short = 'f', value_enum, default_value_t = ShotFormat::Text)]
+        format: ShotFormat,
+
+        /// Write to this file instead of stdout
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+
+        /// Read actions from a file (one per line, `#` comments; `-` = stdin), run before ACTIONs
+        #[arg(long)]
+        script: Option<PathBuf>,
+
+        /// Seconds each `wait:` / `wait-gone:` action may take before the command fails
+        #[arg(long, default_value_t = 10.0)]
+        timeout: f64,
+
+        /// SVG window title (defaults to "agstew — <group name>")
+        #[arg(long)]
+        title: Option<String>,
     },
 
     /// Inspect plain-text status of tasks in a WorkGroup (or a single task)
@@ -1131,6 +1221,31 @@ async fn async_main() -> Result<()> {
                     }
                 }
             }
+        }
+        Some(Commands::Screenshot {
+            actions,
+            group,
+            size,
+            format,
+            output,
+            script,
+            timeout,
+            title,
+        }) => {
+            run_screenshot(
+                &socket_path,
+                ScreenshotArgs {
+                    actions,
+                    group: group.or_else(|| env_non_empty(ENV_GROUP_ID)),
+                    size,
+                    format,
+                    output,
+                    script,
+                    timeout,
+                    title,
+                },
+            )
+            .await?;
         }
         Some(Commands::Status {
             task_id,
@@ -2332,6 +2447,146 @@ async fn stop_daemon(socket_path: &Path) {
         let _ = std::fs::remove_file(socket_path);
         println!("agstew daemon is not running.");
     }
+}
+
+struct ScreenshotArgs {
+    actions: Vec<String>,
+    group: Option<String>,
+    size: String,
+    format: ShotFormat,
+    output: Option<PathBuf>,
+    script: Option<PathBuf>,
+    timeout: f64,
+    title: Option<String>,
+}
+
+fn parse_size(s: &str) -> Result<(u16, u16)> {
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| anyhow!("--size must be COLSxROWS, e.g. 160x48"))?;
+    let (w, h): (u16, u16) = (
+        w.trim().parse().context("--size columns")?,
+        h.trim().parse().context("--size rows")?,
+    );
+    if w < 20 || h < 8 {
+        bail!("--size must be at least 20x8");
+    }
+    Ok((w, h))
+}
+
+/// Index of the WorkGroup named by `sel`: an id, a name, or a 1-based tab number.
+fn resolve_group_index(groups: &[agstew_proto::WorkGroupInfo], sel: &str) -> Result<usize> {
+    if let Some(i) = groups.iter().position(|g| g.id == sel) {
+        return Ok(i);
+    }
+    if let Some(i) = groups.iter().position(|g| g.name == sel) {
+        return Ok(i);
+    }
+    if let Ok(n) = sel.parse::<usize>() {
+        if (1..=groups.len()).contains(&n) {
+            return Ok(n - 1);
+        }
+    }
+    let known: Vec<String> = groups
+        .iter()
+        .map(|g| format!("{} ({})", g.id, g.name))
+        .collect();
+    bail!("no WorkGroup {sel:?}; groups: {}", known.join(", "))
+}
+
+async fn run_screenshot(socket_path: &Path, a: ScreenshotArgs) -> Result<()> {
+    use agstew_tui::drive::{parse_action, parse_script};
+    use agstew_tui::{snapshot, HeadlessTui, Observe};
+
+    let (w, h) = parse_size(&a.size)?;
+    if !(a.timeout.is_finite() && a.timeout > 0.0) {
+        bail!("--timeout must be a positive number of seconds");
+    }
+    // (label for error messages, action)
+    let mut actions = Vec::new();
+    if let Some(path) = &a.script {
+        let text = if path.as_os_str() == "-" {
+            std::io::read_to_string(std::io::stdin()).context("reading --script from stdin")?
+        } else {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading --script {}", path.display()))?
+        };
+        let parsed =
+            parse_script(&text).map_err(|e| anyhow!("--script {}: {e}", path.display()))?;
+        actions.extend(
+            parsed
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| (format!("--script action {}", i + 1), x)),
+        );
+    }
+    for arg in &a.actions {
+        actions.push((
+            format!("`{arg}`"),
+            parse_action(arg).map_err(|e| anyhow!(e))?,
+        ));
+    }
+    let mode = if actions.iter().any(|(_, x)| x.is_input()) {
+        Observe::Driven
+    } else {
+        Observe::ReadOnly
+    };
+
+    // Never bootstrap a daemon: a screenshot observes the one that is running.
+    let alive = match UdsClient::connect(socket_path).await {
+        Ok(mut c) => c.request(&RpcRequest::Ping).await.is_ok(),
+        Err(_) => false,
+    };
+    if !alive {
+        bail!(
+            "agstew daemon is not running at {} (`agstew screenshot` never starts one)",
+            socket_path.display()
+        );
+    }
+    let mut tui = HeadlessTui::observe(socket_path, mode, w, h).await?;
+    if tui.groups().is_empty() {
+        bail!("the daemon has no WorkGroup to show");
+    }
+    if let Some(sel) = &a.group {
+        let idx = resolve_group_index(tui.groups(), sel)?;
+        tui.select_group(idx).await?;
+    }
+
+    let timeout = Duration::from_secs_f64(a.timeout);
+    for (label, action) in &actions {
+        if let Err(err) = tui.run_action(action, timeout).await {
+            eprintln!("{}", tui.text());
+            bail!("action {label} failed: {err:#}");
+        }
+    }
+    if let Some(r) = tui.refused_requests().first() {
+        // Defence in depth: the read-only observer never needs a state-changing request.
+        bail!("internal error: a read-only screenshot tried to send {r}");
+    }
+
+    let buf = tui.buffer();
+    let out = match a.format {
+        ShotFormat::Text => snapshot::buffer_to_text(buf),
+        ShotFormat::Ansi => snapshot::buffer_to_ansi(buf),
+        ShotFormat::Svg => {
+            let title = a.title.clone().unwrap_or_else(|| {
+                let name = tui.active_group().map(|g| g.name.as_str()).unwrap_or("");
+                format!("agstew — {name}")
+            });
+            snapshot::buffer_to_svg(buf, &title)
+        }
+    };
+    match &a.output {
+        Some(path) => {
+            std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?
+        }
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(out.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_daemon(socket_path: &Path) -> Result<()> {

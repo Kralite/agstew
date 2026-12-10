@@ -544,6 +544,47 @@ pub enum RpcRequest {
     Shutdown,
 }
 
+impl RpcRequest {
+    /// Whether the request only observes daemon state. Observers such as `agstew screenshot`
+    /// send nothing else: no input, no PTY resize, no layout / settings / read-state change.
+    /// Unknown future requests default to "changes something" (the match is exhaustive).
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            RpcRequest::Ping
+            | RpcRequest::GetState { .. }
+            | RpcRequest::GetLogs { .. }
+            | RpcRequest::GetScreens { .. }
+            | RpcRequest::GetSettings
+            | RpcRequest::WorktreeStatus { .. } => true,
+            RpcRequest::GetInbox { mark_read, .. } => !mark_read,
+            RpcRequest::CreateGroup(_)
+            | RpcRequest::RenameGroup { .. }
+            | RpcRequest::CloseGroup { .. }
+            | RpcRequest::SpawnTask(_)
+            | RpcRequest::UpdateTask(_)
+            | RpcRequest::ReportTask(_)
+            | RpcRequest::ReplyTask(_)
+            | RpcRequest::WaitEvents(_)
+            | RpcRequest::WatchEvents { .. }
+            | RpcRequest::SendInput { .. }
+            | RpcRequest::WritePtyRaw { .. }
+            | RpcRequest::ResizePty { .. }
+            | RpcRequest::ScrollPty { .. }
+            | RpcRequest::UpdateSettings { .. }
+            | RpcRequest::SetPin { .. }
+            | RpcRequest::SetPreview { .. }
+            | RpcRequest::MoveCard { .. }
+            | RpcRequest::MoveSession { .. }
+            | RpcRequest::SetSessionWeights { .. }
+            | RpcRequest::KillTask { .. }
+            | RpcRequest::LiveRestart { .. }
+            // Marking a group seen clears its red dot for every attached TUI.
+            | RpcRequest::MarkGroupSeen { .. }
+            | RpcRequest::Shutdown => false,
+        }
+    }
+}
+
 /// Task ids are group-scoped: `<group>.t<n>` (e.g. `g2.t1`), numbered from `t1` in every group.
 /// The part after the last `.` is the short id shown in the UI.
 pub fn short_task_id(id: &str) -> &str {
@@ -690,4 +731,57 @@ pub enum RpcResponse {
     Error {
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_requests_are_exactly_the_observing_ones() {
+        let observe = [
+            RpcRequest::Ping,
+            RpcRequest::GetState { group_id: None },
+            RpcRequest::GetScreens { task_ids: vec![] },
+            RpcRequest::GetSettings,
+            RpcRequest::GetLogs {
+                task_id: "g1.t1".into(),
+                tail: 5,
+            },
+            RpcRequest::GetInbox {
+                task_id: "g1.t1".into(),
+                mark_read: false,
+            },
+        ];
+        assert!(observe.iter().all(RpcRequest::is_read_only));
+        let change = [
+            RpcRequest::GetInbox {
+                task_id: "g1.t1".into(),
+                mark_read: true,
+            },
+            RpcRequest::ResizePty {
+                task_id: "g1.t1".into(),
+                rows: 10,
+                cols: 10,
+            },
+            RpcRequest::ScrollPty {
+                task_id: "g1.t1".into(),
+                delta_lines: 1,
+            },
+            RpcRequest::WritePtyRaw {
+                task_id: "g1.t1".into(),
+                data: vec![],
+            },
+            RpcRequest::SetPreview {
+                group_id: "g1".into(),
+                task_id: None,
+            },
+            RpcRequest::MarkGroupSeen {
+                group_id: "g1".into(),
+                seq: 1,
+            },
+            RpcRequest::Shutdown,
+        ];
+        assert!(change.iter().all(|r| !r.is_read_only()));
+    }
 }

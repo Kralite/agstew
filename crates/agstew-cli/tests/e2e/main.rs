@@ -11,6 +11,7 @@
 //! - `nested`: subtask → sub-subtask chains, sibling-to-sibling wakeup, routing isolation.
 //! - `layout`: card order / session columns / splits / weights / worktree via CLI.
 //! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
+//! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
 //!
 //! See `docs/testing.md` for the design.
 //!
@@ -24,6 +25,7 @@ mod layout;
 mod lifecycle;
 mod mailbox;
 mod nested;
+mod screenshot;
 mod tui;
 mod wakeup;
 
@@ -43,5 +45,6 @@ fn main() {
     tests.extend(nested::tests());
     tests.extend(layout::tests());
     tests.extend(tui::tests());
+    tests.extend(screenshot::tests());
     support::runner::run(tests);
 }

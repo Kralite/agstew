@@ -84,6 +84,7 @@ The e2e binary uses `harness = false` and re-executes itself as a fake agent (`<
 | `layout` | `spawn` pin defaults (inside a task → unpinned, outside → "Pin New Tasks by Default", `--pin` / `--no-pin`), group directory following Main's live cwd, card order (append, `--index`, `--last`), pin / unpin, vertical split and unsplit, session pages (create, move, dense numbering), column and pane weights, default sizes of dropped boxes (copy the narrowest / shortest sibling, others keep their ratios, never below the minimum size), cleanup after kill, opt-in Git worktrees (branch, cwd, `.git/info/exclude`, `--cleanup-worktree` removing dir + branch, never removing a worktree another task still uses, error outside a repository) |
 | `guides` | The injected guides agents act on verbatim: Claude's Monitor call spelled out (ToolSearch `select:Monitor`, `description`, `timeout_ms`), the worker "report done" rule first and emphasized for every agent, `agstew card` (never the old `agstew update`), the steward delegation rule present for stewards only; `watch` streaming `event=status status=idle` when a worker goes quiet without reporting; `send` appending the report reminder for agent workers only (not with `--no-reminder`, `/slash` commands or plain shells); Claude `--resume` / `--continue` getting the guide through the `--settings` SessionStart (resume) hook and `hook session-start --agent claude` output |
 | `tui` | The real `TuiApp` attached headlessly (see below): the versioned brand (`agstew v<version>`), tab badges (`!N`; no `✉N`) and the unseen-updates red dot (set by a report reaching Main or a task leaving `running`, never on the viewed group, cleared in the daemon by switching to it), cards (role icon, worktree badge, status, summary), live session content from fake agents, PTYs resized to their pane, live updates; preview / pin / split / unsplit / unpin by click and keyboard; terminal focus with modified Enter reaching the agent; New Task / rename / settings / shortcuts / confirm-close modals, the `Ctrl-b` prefix and group tabs; right-click menus and quick spawn; dragging cards, pane headers and column borders; detach / re-attach; window too small, resize, scrollback and alternate-screen apps; session pages (`[` / `]`), Unpin / ✕ pane buttons, the shared theme and "Pin New Tasks by Default" settings, the worktree checkbox in the New Task dialog, the close dialog's worktree handling (clean → removed, unsaved work → kept unless ticked); text fields editing at the cursor (←/→, Home/End, Backspace/Delete); only titles start a move while borders / junctions only resize; the Main window's own complementary border accent; the status-bar directory cut with `…` (CJK / emoji path) and never running into the key hint at any width |
+| `screenshot` | `agstew screenshot` run as a binary. **Read-only contract**: after captures at other sizes, of another group (id, name, tab number, `$AGSTEW_GROUP_ID`), as text / ANSI / SVG file and with `resize:` / `wait:` actions, the layout, pins, preview, unread counters, Main's unread report, every group's unseen-updates state (a capture showing a group never clears its red dot, read-only or driven) and every PTY size are unchanged; it never starts a daemon or creates the default group. **Driving**: `key:?` + `wait:` captures the Shortcuts dialog, `rclick:@text` a card's context menu, `key:Enter` + `type:` + `wait:` runs a real command in a pane (seen in `logs`) without resizing its PTY, `--script` files with comments and `wait-gone:`, a timed-out wait exits 1 with the last frame on stderr, unknown text targets and bad syntax fail clearly |
 
 ---
 
@@ -103,6 +104,18 @@ let panes = &t.hit_map().panes; // the same hit map the mouse handler uses
 ```
 
 Text extraction measures glyphs exactly like ratatui, so wide characters (emoji, CJK) appear as a single `char` in `lines()` / `text()` and substring assertions read naturally. `run_tui` and `HeadlessTui` share `TuiApp::draw_frame` and `TuiApp::dispatch_event`, so the headless path cannot drift from the interactive one.
+
+The same driver backs `agstew screenshot` (`HeadlessTui::observe`), so smoke tests of a real binary need no tmux:
+
+```bash
+export AGSTEW_SOCKET=$TMP/agstew.sock                     # isolated daemon
+agstew screenshot -g g2 --size 120x36                     # read-only: text frame of group g2
+agstew screenshot -f ansi | grep -c $'\e\[[0-9;]*91m'     # colours (e.g. the red unseen dot)
+agstew screenshot 'key:?' 'wait:Switch WorkGroup' -f svg -o shortcuts.svg
+agstew screenshot key:Enter 'type:echo hi' key:Enter wait:hi   # real input into the focused pane
+```
+
+Without input actions a capture is strictly read-only: `Observe::ReadOnly` refuses every request that is not `RpcRequest::is_read_only` before it leaves the client (the CLI fails if one was attempted), and an observer never resizes PTYs or creates a WorkGroup, even when driven. Frames are converted by `agstew_tui::snapshot` (`buffer_to_text` / `buffer_to_ansi` / `buffer_to_svg`), which the README screenshot example uses too; actions are parsed by `agstew_tui::drive` (see `agstew screenshot --help`).
 
 ---
 

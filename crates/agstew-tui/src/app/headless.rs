@@ -8,20 +8,31 @@
 //! It stays a pure protocol client: every action still goes through the daemon over UDS.
 
 use super::TuiApp;
+use crate::drive::{Action, Target};
 use crate::render::{ContextMenu, HitMap, InputMode, PromptModal};
+use crate::snapshot;
 use agstew_proto::{ScreenSnapshot, WorkGroupInfo};
 use agstew_server::UdsClient;
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use ratatui::{backend::TestBackend, layout::Rect, style::Color, text::Span, Terminal};
+use ratatui::{backend::TestBackend, buffer::Buffer, layout::Rect, style::Color, Terminal};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-/// Display width of a buffer cell symbol, measured exactly like ratatui lays it out.
-fn cell_width(sym: &str) -> u16 {
-    Span::raw(sym).width() as u16
+use snapshot::cell_width;
+
+/// How an observer attaches (see [`HeadlessTui::observe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observe {
+    /// Only observe: every request that would change daemon state is refused client-side,
+    /// and input events are rejected.
+    ReadOnly,
+    /// Input actions are sent for real (keys, clicks, …) but the observer still adds no
+    /// implicit side effects of its own (no PTY resize, no WorkGroup creation).
+    Driven,
 }
 
 pub struct HeadlessTui {
@@ -41,6 +52,121 @@ impl HeadlessTui {
         Ok(me)
     }
 
+    /// Attach as an observer (`agstew screenshot`): unlike [`Self::attach`], never creates a
+    /// WorkGroup and never resizes PTYs; in [`Observe::ReadOnly`] mode nothing but read-only
+    /// requests ever reaches the daemon.
+    pub async fn observe(
+        socket_path: &Path,
+        mode: Observe,
+        width: u16,
+        height: u16,
+    ) -> Result<Self> {
+        let client = UdsClient::connect(socket_path).await?;
+        let read_only = mode == Observe::ReadOnly;
+        let app =
+            TuiApp::with_options(socket_path.to_path_buf(), client, None, true, read_only).await?;
+        let terminal = Terminal::new(TestBackend::new(width, height))?;
+        let mut me = Self { app, terminal };
+        me.tick().await?;
+        Ok(me)
+    }
+
+    /// Show group `idx` (client-side, like pressing its number), then re-render.
+    pub async fn select_group(&mut self, idx: usize) -> Result<()> {
+        if idx >= self.app.groups.len() {
+            bail!("no WorkGroup #{idx}");
+        }
+        self.app.active_group_idx = idx;
+        self.app.card_scroll_col = 0;
+        self.app.session_page = 0;
+        self.app.selected_task_id = None;
+        self.app.focused_pane_task_id = None;
+        self.tick().await
+    }
+
+    /// Requests a read-only observer refused to send (each as its `Debug` form).
+    pub fn refused_requests(&self) -> &[String] {
+        &self.app.refused
+    }
+
+    /// The last rendered frame.
+    pub fn buffer(&self) -> &Buffer {
+        self.terminal.backend().buffer()
+    }
+
+    /// Run one scripted action. Waits re-render until the text (dis)appears or `timeout`
+    /// passes; the poll interval only paces re-rendering, the condition is what ends the wait.
+    pub async fn run_action(&mut self, action: &Action, timeout: Duration) -> Result<()> {
+        match action {
+            Action::Keys(keys) => {
+                for (code, mods) in keys {
+                    self.key_mod(*code, *mods).await?;
+                }
+            }
+            Action::Type(text) => self.type_text(text).await?,
+            Action::Click(t) => {
+                let (x, y) = self.resolve(t)?;
+                self.click(x, y).await?;
+            }
+            Action::RightClick(t) => {
+                let (x, y) = self.resolve(t)?;
+                self.right_click(x, y).await?;
+                self.mouse(
+                    MouseEventKind::Up(MouseButton::Right),
+                    x,
+                    y,
+                    KeyModifiers::NONE,
+                )
+                .await?;
+            }
+            Action::Drag(a, b) => {
+                let (from, to) = (self.resolve(a)?, self.resolve(b)?);
+                self.drag(from, to).await?;
+            }
+            Action::Scroll { up, at } => {
+                let (x, y) = self.resolve(at)?;
+                let kind = if *up {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                };
+                self.mouse(kind, x, y, KeyModifiers::NONE).await?;
+            }
+            Action::Resize(w, h) => self.resize(*w, *h).await?,
+            Action::Wait(text) | Action::WaitGone(text) => {
+                let want = matches!(action, Action::Wait(_));
+                let deadline = Instant::now() + timeout;
+                loop {
+                    self.tick().await?;
+                    if self.contains(text) == want {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "timed out after {:.1}s waiting for {:?} to {} the screen",
+                            timeout.as_secs_f32(),
+                            text,
+                            if want { "appear on" } else { "leave" }
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, t: &Target) -> Result<(u16, u16)> {
+        let (w, h) = self.size();
+        match t {
+            Target::At(x, y) if *x < w && *y < h => Ok((*x, *y)),
+            Target::At(x, y) => bail!("cell {x},{y} is outside the {w}x{h} screen"),
+            Target::Text(text) => self.find(text).ok_or_else(|| {
+                anyhow!("{text:?} is not on screen (add `wait:{text}` before acting on it)")
+            }),
+        }
+    }
+
     /// One event-loop iteration without input: refresh daemon state + PTY screens, then draw.
     /// Two passes so PTY resizes triggered by the new layout are reflected in the screens.
     pub async fn tick(&mut self) -> Result<()> {
@@ -53,6 +179,9 @@ impl HeadlessTui {
 
     /// Feed one raw crossterm event through the real dispatcher, then refresh and redraw.
     pub async fn event(&mut self, ev: Event) -> Result<()> {
+        if self.app.read_only && !matches!(ev, Event::Resize(..)) {
+            bail!("read-only observer: input actions are not allowed");
+        }
         self.app.dispatch_event(ev).await;
         self.tick().await
     }
@@ -135,21 +264,7 @@ impl HeadlessTui {
     /// Rendered screen as text lines. Wide glyphs (emoji / CJK) occupy one `char` in the
     /// output even though they cover two terminal cells, so substring assertions read naturally.
     pub fn lines(&self) -> Vec<String> {
-        let buf = self.terminal.backend().buffer();
-        let area = buf.area;
-        let mut out = Vec::with_capacity(area.height as usize);
-        for y in 0..area.height {
-            let mut line = String::new();
-            let mut x = 0;
-            while x < area.width {
-                let sym = buf[(x, y)].symbol();
-                line.push_str(sym);
-                let w = cell_width(sym);
-                x += w.max(1);
-            }
-            out.push(line.trim_end().to_string());
-        }
-        out
+        snapshot::buffer_lines(self.terminal.backend().buffer())
     }
 
     pub fn text(&self) -> String {
