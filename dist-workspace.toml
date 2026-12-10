@@ -15,3 +15,21 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-da
 install-path = "~/.local/bin"
 # Whether to install an updater program
 install-updater = false
+
+# Releases are started by hand (see AGENTS.md, "Releases"), never by pushing a tag:
+#   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z                  # default: all on GitHub
+#   scripts/release-macos.sh stage vX.Y.Z                                   # macOS from this Mac
+# The choice is made when the run starts (the `macos` input, github | local), so one tag is
+# never released twice; `release-build.yml` refuses a tag that already has a release or draft.
+dispatch-releases = true
+# Builds come from the custom job `release-build.yml`: Linux always, macOS on GitHub's runners
+# (`macos=github`) or taken from the archives a Mac staged on the draft (`macos=local`).
+build-local-artifacts = false
+local-artifacts-jobs = ["./release-build"]
+# The root has README.md / README_zh.md and CHANGELOG.md / CHANGELOG_zh.md: dist's auto-include
+# takes one of each in directory order (v0.1.2's archives differ). Pin the English ones.
+auto-includes = false
+include = ["README.md", "LICENSE", "CHANGELOG.md"]
+# release.yml carries three marked hand edits ("agstew hand edit"); `dist generate` would drop
+# them, and `scripts/ci-local.sh` fails if they are missing.
+allow-dirty = ["ci"]

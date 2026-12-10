@@ -1,9 +1,11 @@
 name: CI
 
+# Ubuntu half of CI; the macOS half is `ci-macos.yml` (on by default, for everyone).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # A new push to a pull request cancels that PR's unfinished run. Pushes to main are grouped by
 # commit, so main runs never cancel (or replace) each other.
@@ -13,13 +15,8 @@ concurrency:
 
 jobs:
   check:
-    name: check / clippy / test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pull requests: Ubuntu only (fast feedback). Pushes to main: Ubuntu + macOS.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+    name: check / clippy / test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -118,11 +118,10 @@ Text extraction measures glyphs exactly like ratatui, so wide characters (emoji,
 
 ---
 
-## 7. Continuous integration (`.github/workflows/ci.yml`)
+## 7. Continuous integration (`.github/workflows/ci.yml`, `ci-macos.yml`)
 
-CI runs `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (unit tests and this e2e suite):
+CI runs `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (unit tests and this e2e suite) on **Ubuntu** (`CI`) and **macOS** (`CI (macOS)`), for every pull request and every push to `main`. A new push to a PR cancels that PR's unfinished runs; runs on `main` never cancel each other. Check that the latest `main` commit is green on both before tagging a release.
 
-- **Pull requests**: Ubuntu only, for fast feedback. A new push to a PR cancels that PR's unfinished run.
-- **Pushes to `main`**: Ubuntu **and** macOS; these runs never cancel each other. Platform-specific breakage (PTYs, `/bin/sh`, `git`) therefore shows up on `main`: check that the latest `main` commit is green on both before tagging a release.
+**macOS on the maintainer's Mac (opt-in, per PR).** GitHub's macOS runners can queue for a long time. On a Mac, `scripts/ci-local.sh` runs the same three commands for the committed `HEAD`; once the commit is pushed, running it again posts a `macos (local)` commit status on it, labels the PR `macos-local` and re-runs the PR's `CI (macOS)` run, which then skips (shown grey, not as a failure). A merge into `main` of such an up-to-date PR head skips GitHub's macOS run as well. Only people with write access can label or post statuses. Steps and rules: [AGENTS.md §3](../AGENTS.md#3-ci-releases-and-local-macos-runs).
 
-Releases are built separately by `.github/workflows/release.yml` (cargo-dist) when a `v*` tag is pushed.
+Releases are built by `.github/workflows/release.yml` (cargo-dist, builds in `release-build.yml`), started by hand: `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z` builds all four targets on GitHub; `scripts/release-macos.sh stage|publish` is the opt-in path with the macOS archives built on a Mac, and `scripts/release-macos.sh verify <tag>` checks any release (checksums, archive contents, binaries, installer, `agstew update` from the previous release). See [AGENTS.md §3](../AGENTS.md#3-ci-releases-and-local-macos-runs).
