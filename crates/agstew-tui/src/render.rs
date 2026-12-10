@@ -693,7 +693,7 @@ pub fn draw_workspace(frame: &mut Frame, view: &RenderView<'_>) -> HitMap {
                 .min(MAX_CARD_ROWS)
         })
         .unwrap_or(1);
-    let desired_upper_h = (card_rows_count as u16 * 5 + 2)
+    let desired_upper_h = (card_rows_count as u16 * CARD_HEIGHT + 2)
         .min(area.height.saturating_sub(8))
         .max(7);
 
@@ -998,6 +998,9 @@ fn render_upper_cards(
     }
 }
 
+/// Full height of a task card, borders included (title, directory, status · agent, summary).
+pub const CARD_HEIGHT: u16 = 6;
+
 /// Maximum card rows shown at once; further rows scroll vertically (`,` / `.` / wheel).
 pub const MAX_CARD_ROWS: usize = 2;
 
@@ -1212,14 +1215,9 @@ fn render_single_card(
     };
 
     if body_rect.height >= 2 {
-        // Row 2 inside box: Agent label + task directory path (+ optional worktree tag)
-        let agent_badge = card_agent_badge(task, inner.width as usize);
+        // Row 2 inside box: task directory path (+ optional worktree tag), full width.
         let mut spans = Vec::new();
         let mut used = 0usize;
-        if let Some(badge) = agent_badge {
-            used += display_width(&badge);
-            spans.push(Span::styled(badge, Style::default().fg(th().accent)));
-        }
         if let Some(ref wt) = task.worktree_name {
             let wt_badge = format!("⎇ {wt} ");
             used += display_width(&wt_badge);
@@ -1233,27 +1231,33 @@ fn render_single_card(
             format_directory_for_card(&task.cwd, dir_budget),
             Style::default().fg(th().muted),
         ));
-        let dir_line = Line::from(spans);
+        let mut lines = vec![Line::from(spans)];
 
-        // Row 3 inside box: Status + Execution summary
-        let prefix_w = display_width(status_tag) + 3;
-        let sum_budget = (inner.width as usize).saturating_sub(prefix_w);
-        let summary_text = if sum_budget > 0 && !task.summary.is_empty() {
-            format!(" · {}", truncate_str(&task.summary, sum_budget))
-        } else {
-            String::new()
-        };
-        let status_line = Line::from(vec![
-            Span::styled(
-                status_tag,
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(summary_text, Style::default().fg(Color::Gray)),
-        ]);
+        // Row 3 inside box: Status + agent label (status only for a plain shell task).
+        let mut status_spans = vec![Span::styled(
+            status_tag,
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(agent) = card_agent_suffix(
+            task,
+            (inner.width as usize).saturating_sub(display_width(status_tag)),
+        ) {
+            status_spans.push(Span::styled(agent, Style::default().fg(th().accent)));
+        }
+        lines.push(Line::from(status_spans));
 
-        frame.render_widget(Paragraph::new(vec![dir_line, status_line]), body_rect);
+        // Row 4 inside box: the latest command / activity summary (blank when there is none,
+        // so the card keeps its height).
+        if body_rect.height >= 3 {
+            lines.push(Line::from(Span::styled(
+                truncate_str(&task.summary, inner.width as usize),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+
+        frame.render_widget(Paragraph::new(lines), body_rect);
     } else {
         // Compact 2-line fallback when terminal height is tight: Status + Directory Path
         let prefix_w = display_width(status_tag) + 1;
@@ -2800,15 +2804,14 @@ fn render_modal(
     );
 }
 
-/// Narrowest card inner width that still shows the agent label on the directory row.
-pub const CARD_AGENT_MIN_WIDTH: usize = 16;
+/// Fewest columns left after the status tag that still show the agent label (`" · " + 3`).
+pub const CARD_AGENT_MIN_WIDTH: usize = 6;
 
-/// Agent label shown at the start of a card's directory row (`"Claude Code · "`): the daemon's
-/// human-friendly `agent_label`, else the raw `agent_id`, else `Shell` for a plain shell task.
-/// Capped at half the card width (truncated with `…`) and hidden on very narrow cards, so the
-/// directory keeps its share and the title/summary rows are never affected.
-fn card_agent_badge(task: &TaskInfo, inner_width: usize) -> Option<String> {
-    if inner_width < CARD_AGENT_MIN_WIDTH {
+/// Agent label shown after a card's status tag (`" · Claude Code"`): the daemon's human-friendly
+/// `agent_label`, else the raw `agent_id`. `None` for a task with no agent (a plain shell) or when
+/// fewer than [`CARD_AGENT_MIN_WIDTH`] columns remain, so no dangling separator is drawn.
+fn card_agent_suffix(task: &TaskInfo, budget: usize) -> Option<String> {
+    if budget < CARD_AGENT_MIN_WIDTH {
         return None;
     }
     let label = task
@@ -2816,10 +2819,8 @@ fn card_agent_badge(task: &TaskInfo, inner_width: usize) -> Option<String> {
         .as_deref()
         .or(task.agent_id.as_deref())
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .unwrap_or("Shell");
-    let max_label = inner_width / 2;
-    Some(format!("{} · ", truncate_str(label, max_label)))
+        .filter(|l| !l.is_empty())?;
+    Some(format!(" · {}", truncate_str(label, budget - 3)))
 }
 
 fn map_term_color(c: TermColor) -> Color {
@@ -3696,44 +3697,112 @@ mod tests {
     }
 
     #[test]
-    fn cards_show_the_agent_label_without_crowding_title_or_summary() {
+    fn cards_show_path_then_status_and_agent_then_latest_command() {
         let mut task = sample_group().tasks[1].clone();
         task.cwd = "/srv/projects/agstew".into();
         task.worktree_name = None;
-        task.summary = "Building endpoints".into();
+        task.status = TaskStatus::Idle;
+        task.summary = "cargo test --workspace".into();
 
-        // Wide card: friendly label, then the directory; title and summary rows untouched.
-        let rows = card_text(&task, 60, 5);
+        // Full card (4 content rows): title / path alone / status · agent / latest command.
+        let rows = card_text(&task, 60, CARD_HEIGHT);
         assert!(rows[1].contains("t2 · API Worker"), "{rows:#?}");
-        assert!(
-            rows[2].contains("Claude Code · /srv/projects/agstew"),
+        assert_eq!(
+            rows[2].trim_matches(['│', ' ']),
+            "/srv/projects/agstew",
             "{rows:#?}"
         );
-        assert!(rows[3].contains("Building endpoints"), "{rows:#?}");
+        assert_eq!(
+            rows[3].trim_matches(['│', ' ']),
+            "● IDLE · Claude Code",
+            "{rows:#?}"
+        );
+        assert_eq!(
+            rows[4].trim_matches(['│', ' ']),
+            "cargo test --workspace",
+            "{rows:#?}"
+        );
 
-        // Narrow (minimum-width) card: the label is capped at half the row and the directory
-        // keeps the rest (leaf name first); title and summary still render.
+        // Minimum-width card: the path gets the whole row; a long label and the command truncate.
         task.agent_label = Some("A Very Long Custom Agent Name".into());
-        let rows = card_text(&task, CARD_MIN_WIDTH, 5);
-        let inner = CARD_MIN_WIDTH as usize - 2;
-        assert!(rows[1].contains("API"), "{rows:#?}");
-        assert!(rows[2].contains("A Very Long … · "), "{rows:#?}");
-        assert!(rows[2].contains("agstew"), "{rows:#?}");
-        assert!(rows[3].contains("Buil"), "{rows:#?}");
-        let badge = card_agent_badge(&task, inner).unwrap();
-        assert!(display_width(&badge) <= inner / 2 + 3, "{badge:?}");
+        task.cwd = "/srv/projects/some/deeply/nested/agstew".into();
+        task.summary = "cargo test --workspace --all-targets".into();
+        let rows = card_text(&task, CARD_MIN_WIDTH, CARD_HEIGHT);
+        assert!(
+            rows[2].contains("agstew") && rows[2].contains('…'),
+            "{rows:#?}"
+        );
+        assert!(rows[3].contains("● IDLE · A Very Long Cust…"), "{rows:#?}");
+        assert!(rows[4].contains("cargo test --workspace --…"), "{rows:#?}");
 
-        // Very narrow card: no label at all, so nothing else is squeezed out.
-        assert_eq!(card_agent_badge(&task, CARD_AGENT_MIN_WIDTH - 1), None);
-        let rows = card_text(&task, CARD_AGENT_MIN_WIDTH as u16 + 1, 5);
-        assert!(!rows[2].contains('·'), "{rows:#?}");
-
-        // No agent: a plain shell task; unknown label falls back to the raw agent id.
+        // No agent (plain shell): only the status, no dangling separator.
         task.agent_label = None;
         task.agent_id = None;
-        assert_eq!(card_agent_badge(&task, 40).as_deref(), Some("Shell · "));
+        let rows = card_text(&task, 60, CARD_HEIGHT);
+        assert_eq!(rows[3].trim_matches(['│', ' ']), "● IDLE", "{rows:#?}");
+        // Unknown label falls back to the raw agent id.
         task.agent_id = Some("mybot".into());
-        assert_eq!(card_agent_badge(&task, 40).as_deref(), Some("mybot · "));
+        assert_eq!(card_agent_suffix(&task, 40).as_deref(), Some(" · mybot"));
+        // Too little room after the status tag: the label is dropped, not squeezed to `·`.
+        assert_eq!(card_agent_suffix(&task, CARD_AGENT_MIN_WIDTH - 1), None);
+        let rows = card_text(&task, 10, CARD_HEIGHT);
+        assert!(!rows[3].contains('·'), "{rows:#?}");
+
+        // Empty summary: the 4th row stays blank, the card keeps its height.
+        task.summary.clear();
+        let rows = card_text(&task, 60, CARD_HEIGHT);
+        assert_eq!(rows.len(), CARD_HEIGHT as usize);
+        assert_eq!(rows[4].trim_matches(['│', ' ']), "", "{rows:#?}");
+        assert!(rows[5].starts_with('└'), "{rows:#?}");
+
+        // Short card (3 content rows): the command row is dropped first.
+        task.summary = "make".into();
+        let rows = card_text(&task, 60, CARD_HEIGHT - 1);
+        assert!(
+            rows[3].contains("● IDLE · mybot") && !rows.concat().contains("make"),
+            "{rows:#?}"
+        );
+        // Shorter still (2 content rows): the compact status + directory line.
+        let rows = card_text(&task, 60, CARD_HEIGHT - 2);
+        assert!(
+            rows[2].contains("● IDLE") && rows[2].contains("agstew"),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn card_zone_is_sized_for_four_row_cards() {
+        let groups = vec![sample_group()];
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let screens = HashMap::new();
+        let prefs = UiPreferences::default();
+        let mut hit = HitMap::default();
+        terminal
+            .draw(|f| {
+                let view = RenderView {
+                    groups: &groups,
+                    active_group_idx: 0,
+                    selected_task_id: None,
+                    focused_pane_task_id: None,
+                    mode: InputMode::Normal,
+                    card_scroll_col: 0,
+                    session_page: 0,
+                    screens: &screens,
+                    selection: None,
+                    prefs: &prefs,
+                    drag_source: None,
+                    drop_preview: None,
+                    modal: None,
+                    context_menu: None,
+                    status_notice: None,
+                };
+                hit = draw_workspace(f, &view);
+            })
+            .unwrap();
+        assert!(!hit.cards.is_empty());
+        for c in &hit.cards {
+            assert_eq!(c.rect.height, CARD_HEIGHT, "card {}", c.task_id);
+        }
     }
 
     fn tab_row(groups: &[WorkGroupInfo], width: u16) -> String {

@@ -50,7 +50,7 @@ fn task(id: &str, role: TaskRole, title: &str, status: TaskStatus, summary: &str
         title: title.into(),
         status,
         summary: summary.into(),
-        // A plain shell task has no agent registered (the card shows "Shell").
+        // A plain shell task has no agent registered (its card shows only the status).
         agent_id: (agent != "shell").then(|| agent.to_string()),
         agent_label: card_label(agent).map(str::to_string),
         command: vec![agent.into()],
