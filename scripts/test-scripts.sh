@@ -89,7 +89,10 @@ for sh in "${shells[@]}"; do
       echo 'finished=1'
     } > "$tmp/guarded-$case.sh"
   done
-  expect nonzero "stopped before finishing" "release-macos guard, bash $v: a fatal error in a || list exits non-zero" \
+  # Where bash itself exits 0 (3.2), the guard must step in and say so; elsewhere bash's own
+  # non-zero status is kept.
+  if [ "$rc" = 0 ]; then want_text="stopped before finishing"; else want_text=""; fi
+  expect nonzero "$want_text" "release-macos guard, bash $v: a fatal error in a || list exits non-zero" \
     "$sh" "$tmp/guarded-fault.sh"
   expect 0 "" "release-macos guard, bash $v: a finished run exits 0" "$sh" "$tmp/guarded-ok.sh"
 done
