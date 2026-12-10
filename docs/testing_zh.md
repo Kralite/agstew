@@ -136,8 +136,10 @@ agstew screenshot key:Enter 'type:echo hi' key:Enter wait:hi   # 向聚焦窗格
 
 ## 7. 持续集成（`.github/workflows/ci.yml`、`ci-macos.yml`）
 
-CI 在 **Ubuntu**（`CI`）和 **macOS**（`CI (macOS)`）上运行 `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`（单元测试与本 e2e 套件），每个 Pull Request 和每次推送到 `main` 都跑。同一 PR 的新推送会取消该 PR 尚未完成的旧 run；`main` 上的 run 之间互不取消。打 tag 发版前，先确认 `main` 最新 commit 在两个平台上都是绿的。
+CI 在 **Ubuntu**（`CI`）和 **macOS**（`CI (macOS)`）上运行 `cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`（单元测试与本 e2e 套件），随后运行 `scripts/test-scripts.sh`，每个 Pull Request 和每次推送到 `main` 都跑。同一 PR 的新推送会取消该 PR 尚未完成的旧 run；`main` 上的 run 之间互不取消。打 tag 发版前，先确认 `main` 最新 commit 在两个平台上都是绿的。
 
-**在维护者的 Mac 上跑 macOS（按 PR 显式选择）。** GitHub 的 macOS runner 可能排队很久。在 Mac 上，`scripts/ci-local.sh` 对已提交的 `HEAD` 跑同样的三条命令；commit 推送后再运行一次，它会在该 commit 上发布 `macos (local)` commit status、给 PR 打上 `macos-local` 标签，并重跑该 PR 的 `CI (macOS)` run，重跑后该作业显示为跳过（灰色，不是失败）。这种 PR 的 head 与 main 同步时合并进 `main`，`main` 上的 GitHub macOS run 也会跳过。只有有写权限的人能打标签或发布 status。步骤与规则见 [AGENTS.md §3](../AGENTS.md#3-ci-releases-and-local-macos-runs)。
+**在维护者的 Mac 上跑 macOS（按 PR 显式选择）。** GitHub 的 macOS runner 可能排队很久。在 Mac 上，`scripts/ci-local.sh` 对已提交的 `HEAD` 跑同样的三条命令和脚本测试；commit 推送后再运行一次，它会在该 commit 上发布 `macos (local)` commit status、给 PR 打上 `macos-local` 标签，并重跑该 PR 的 `CI (macOS)` run，重跑后该作业显示为跳过（灰色，不是失败）。这种 PR 的 head 与 main 同步时合并进 `main`，`main` 上的 GitHub macOS run 也会跳过。只有有写权限的人能打标签或发布 status。步骤与规则见 [AGENTS.md §3](../AGENTS.md#3-ci-releases-and-local-macos-runs)。
+
+**脚本测试（`scripts/test-scripts.sh`）。** 维护脚本（`ci-local.sh`、`release-macos.sh`）的任何失败都必须以非 0 状态退出。该测试会运行 shellcheck（Ubuntu 上用 `--strict`，必须通过），并用手头所有的 bash 做语法检查。它还检查 `release-macos.sh` 的退出保护：在 macOS 自带的 `/bin/bash` 3.2 下，如果设置了 EXIT trap，`cmd || ...` 列表里发生的致命错误会以 0 退出，v0.1.4 那次 stage 就是这样无声中止的。在 macOS 上，它还会用假 `gh` 和 `/bin/bash` 运行 `release-macos.sh` 的每个子命令和 `ci-local.sh`，覆盖四种情况：GitHub 不可达、commit 尚未推送、CI run 无法停止、正常运行。它不联网，只在临时目录里写文件。
 
 发布包由 `.github/workflows/release.yml`（cargo-dist，构建在 `release-build.yml` 中）构建，手动触发：`gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z` 在 GitHub 上构建全部四个 target；`scripts/release-macos.sh stage|publish` 是可选路径，macOS 包在 Mac 上构建；`scripts/release-macos.sh verify <tag>` 可检查任意一个 release（校验和、包内文件、二进制、安装脚本、从上一版 `agstew update`）。见 [AGENTS.md §3](../AGENTS.md#3-ci-releases-and-local-macos-runs)。
