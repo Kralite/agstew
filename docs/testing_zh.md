@@ -128,6 +128,7 @@ agstew screenshot key:Enter 'type:echo hi' key:Enter wait:hi   # 向聚焦窗格
 3. 以用户或 Agent 的方式驱动产品：CLI 调用（`e.ok`、`e.ok_as`）、向 Agent 发送按键（`e.send`）或无头 TUI。
 4. 等待可观察状态（`wait_log`、`wait_task`、`wait_until`、`Bg::wait_line`），切勿用固定 sleep 保证正确性。
 5. 优先对结构化状态断言（`status --json`、`inbox --peek --json`），Agent 侧行为使用 `[fake:<id>]` 标记断言。
+6. 不要在测试进程里写出一个文件后再执行它（脚本、`agstew` 的副本）：测试是同一进程里的多个线程，别的线程 fork 出的子进程在 exec 之前都持有这个写 fd，此时在 Linux 上执行该文件会偶发 ETXTBSY（"Text file busy"）。请用 `E2e::script`（或 `write_executable`），它们通过子进程 `sh` 写入；复制二进制则像 `tests/update_cmd.rs` 的 `copy_bin` 那样用子进程 `cp`。回归测试为 `copied_binary_runs_while_other_threads_fork`。
 
 ---
 

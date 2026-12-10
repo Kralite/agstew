@@ -77,11 +77,16 @@ fn fake_release(root: &Path, tag: &str, good_checksum: bool) -> (String, String)
     )
 }
 
+/// A private copy of the binary (`agstew update` replaces it). `cp` writes it, not this process:
+/// a write fd opened here is inherited by every child another test thread forks until that child
+/// execs, and executing the copy while any process holds such an fd fails with ETXTBSY
+/// ("Text file busy") on Linux. `cp` has exited, its fd closed, before the copy is run.
 fn copy_bin(dir: &Path) -> PathBuf {
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let bin = bin_dir.join("agstew");
-    std::fs::copy(env!("CARGO_BIN_EXE_agstew"), &bin).unwrap();
+    let st = Command::new("cp").arg(env!("CARGO_BIN_EXE_agstew")).arg(&bin).status().unwrap();
+    assert!(st.success(), "cp agstew: {st}");
     bin
 }
 
@@ -429,5 +434,53 @@ fn overridden_api_does_not_fall_back_unless_a_release_page_is_given() {
             && err.contains("did not redirect to a /releases/tag/<tag> URL"),
         "{err}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Regression for the "Text file busy" flake: tests run as threads of one process, and a child
+/// forked by one thread holds every fd the process had open until it execs. Here children stay
+/// between fork and exec for 100 ms each, so a write fd left open by `copy_bin` while one of them
+/// forked would still be held when the copy is executed: ETXTBSY on Linux, every time.
+#[test]
+fn copied_binary_runs_while_other_threads_fork() {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let d = tmp("forking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let forkers: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut c = Command::new("/bin/true");
+                    // SAFETY: only sleeps, which is async-signal-safe, before exec.
+                    unsafe {
+                        c.pre_exec(|| {
+                            std::thread::sleep(Duration::from_millis(100));
+                            Ok(())
+                        });
+                    }
+                    let _ = c.status();
+                }
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut results = Vec::new();
+    for i in 0..6 {
+        let home = d.join(format!("h{i}"));
+        let bin = copy_bin(&home);
+        results.push(Command::new(&bin).arg("-V").output().map(|o| o.status.success()));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for f in forkers {
+        f.join().unwrap();
+    }
+    for (i, r) in results.iter().enumerate() {
+        assert!(matches!(r, Ok(true)), "copy {i} did not run: {r:?}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
