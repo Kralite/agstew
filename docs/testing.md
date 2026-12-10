@@ -128,6 +128,7 @@ Without input actions a capture is strictly read-only: `Observe::ReadOnly` refus
 3. Drive the product the way a user or agent would: CLI calls (`e.ok`, `e.ok_as`), keystrokes into agents (`e.send`), or the headless TUI.
 4. Wait on observable state (`wait_log`, `wait_task`, `wait_until`, `Bg::wait_line`); never use fixed sleeps for correctness.
 5. Prefer asserting on structured state (`status --json`, `inbox --peek --json`) and use `[fake:<id>]` markers for agent-side behaviour.
+6. Never write a file from the test process and then execute it (a script, a copy of `agstew`): tests run as threads of one process, a child another thread forks holds the write fd until it execs, and on Linux executing the file meanwhile fails with ETXTBSY ("Text file busy"), now and then. Use `E2e::script` (or `write_executable`), which write through a child `sh`, or copy with a child `cp` as `copy_bin` in `tests/update_cmd.rs` does; `copied_binary_runs_while_other_threads_fork` is the regression test.
 
 ---
 

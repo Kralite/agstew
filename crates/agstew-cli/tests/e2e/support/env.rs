@@ -182,12 +182,21 @@ impl Builder {
     }
 }
 
+/// Write an executable script through a child `sh`, never through a write fd of this process:
+/// such an fd is inherited by every child another test thread forks until that child execs, and
+/// executing the script while any process holds it fails with ETXTBSY ("Text file busy") on
+/// Linux. The child has exited, its fd closed, before anything runs the script.
 fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, body).unwrap();
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).unwrap();
+    use std::io::Write;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    let st = child.wait().unwrap();
+    assert!(st.success(), "write {}: {st}", path.display());
 }
 
 pub struct E2e {
