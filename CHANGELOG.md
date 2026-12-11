@@ -2,7 +2,9 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
-## Unreleased
+## 0.1.6
+
+_2026-12-11_
 
 - **Local builds say what they are**: a build that is not exactly a release tag reports a SemVer pre-release with build metadata, e.g. `agstew 0.1.6-dev.12+g32d6278` (12 commits after `v0.1.5`, `.dirty` with uncommitted changes), in `agstew --version` and the TUI's top bar. Release builds still report plain `0.1.x`. `agstew update` now compares versions as SemVer: on `0.1.6-dev.N` the `0.1.6` release is offered as an upgrade and `0.1.5` is not, and its messages say the running agstew is a local development build.
 - **Workers keep long waits in the background**: every worker guide now says that CI runs, release pipelines, and builds or test suites that take minutes must not block it. A worker covers both success and failure, keeps working or reports meanwhile, and says what is still pending if it reports first. Each guide names its agent's own facility: Claude Code, `run_in_background` / `Monitor`; `agy`, a Background Task; Codex, OpenCode and others, the command as an agstew subtask whose `exited` event (with the exit code) arrives in `agstew inbox`. Main's guide notes that it need not repeat this in `--prompt`.
