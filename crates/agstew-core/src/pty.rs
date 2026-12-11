@@ -341,7 +341,13 @@ impl PtySession {
             tail.extend_from_slice(b"\r\n");
             parser.process(&tail);
             shown.extend_from_slice(&tail);
-            log_ring.push_bytes(&shown);
+            // The plain log also holds what a full-screen program drew: start the banner on a
+            // line of its own there too.
+            log_ring.push_bytes(saved);
+            if !saved.ends_with(b"\n") {
+                log_ring.push_bytes(b"\r\n");
+            }
+            log_ring.push_bytes(&shown[saved.len()..]);
             if let Some(h) = history.as_mut() {
                 h.push(&shown);
             }
