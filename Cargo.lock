@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agstew-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "agstew-core",
  "agstew-proto",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "agstew-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "agstew-proto",
  "anyhow",
@@ -33,14 +33,14 @@ dependencies = [
 
 [[package]]
 name = "agstew-proto"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "agstew-server"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "agstew-core",
  "agstew-proto",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "agstew-tui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "agstew-proto",
  "agstew-server",

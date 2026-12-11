@@ -2,7 +2,9 @@
 
 [English](./CHANGELOG.md) | 中文
 
-## Unreleased
+## 0.1.6
+
+_2026-12-11_
 
 - **本地构建标明自己的身份**：不是恰好在 release tag 上的构建，会报告 SemVer 预发布 + 构建元数据形式的版本，例如 `agstew 0.1.6-dev.12+g32d6278`（`v0.1.5` 之后 12 个提交，有未提交修改时加 `.dirty`），显示在 `agstew --version` 和 TUI 顶栏。正式发版构建仍是纯 `0.1.x`。`agstew update` 改为按 SemVer 比较版本：当前为 `0.1.6-dev.N` 时，`0.1.6` 正式版会提示可升级，`0.1.5` 不会被当成升级；提示中会说明当前运行的是本地开发构建。
 - **子任务把长等待放后台**：所有子任务指南现在都写明，CI、发版流水线、需要几分钟的构建或测试套件不能阻塞子任务。子任务要覆盖成功和失败两种结局，期间继续干活或先汇报，先汇报时说明还在等什么。每份指南写的是该 Agent 自己的机制：Claude Code 用 `run_in_background` / `Monitor`；`agy` 用 Background Task；Codex、OpenCode 等把命令作为 agstew 子任务运行，其 `exited` 事件（带退出码）进入 `agstew inbox`。Main 的指南说明无需在 `--prompt` 中重复这一条。
