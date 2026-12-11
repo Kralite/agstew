@@ -3625,6 +3625,8 @@ mod tests {
                     waiting_on_mailbox: true,
                     exit_code: None,
                     created_at_ms: 0,
+                    agent_session: None,
+                    restored: None,
                 },
                 TaskInfo {
                     id: "t2".into(),
@@ -3646,6 +3648,8 @@ mod tests {
                     waiting_on_mailbox: false,
                     exit_code: None,
                     created_at_ms: 0,
+                    agent_session: None,
+                    restored: None,
                 },
                 TaskInfo {
                     id: "t3".into(),
@@ -3667,6 +3671,8 @@ mod tests {
                     waiting_on_mailbox: false,
                     exit_code: None,
                     created_at_ms: 0,
+                    agent_session: None,
+                    restored: None,
                 },
             ],
             card_grid: CardGridLayout {
@@ -3747,6 +3753,8 @@ mod tests {
             waiting_on_mailbox: false,
             exit_code: None,
             created_at_ms: 0,
+            agent_session: None,
+            restored: None,
         });
         group_with_preview.card_grid.rows[1].push("t4".into());
         group_with_preview.preview_task_id = Some("t4".into());

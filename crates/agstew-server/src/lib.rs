@@ -20,6 +20,9 @@ pub fn default_socket_path() -> PathBuf {
     base.join(".agstew").join("agstew.sock")
 }
 
+/// How often the reboot snapshot is brought up to date (when something changed).
+const SNAPSHOT_PERIOD_MS: u64 = 2_000;
+
 /// Error text of a watch stream whose connection dropped without `WatchEnded`.
 pub const WATCH_INTERRUPTED: &str = "watch connection interrupted";
 
@@ -41,8 +44,10 @@ pub fn default_settings_path() -> PathBuf {
 }
 
 /// Run the daemon; with `resume`, first rebuild state (and re-attach PTYs) from a live-restart
-/// hand-off file written by the previous daemon process. With `settings_file`, settings are
-/// read from it at start and written to it on every change (without, they live in memory only).
+/// hand-off file written by the previous daemon process. With `settings_file` (the real
+/// daemon), settings are read from it at start and written to it on every change, and the
+/// reboot snapshot is kept in `<socket dir>/state/` (see `agstew_core::reboot`); without, both
+/// live in memory only.
 pub async fn run_uds_daemon_with_resume(
     socket_path: PathBuf,
     resume: Option<PathBuf>,
@@ -86,9 +91,71 @@ pub async fn run_uds_daemon_with_resume(
         };
         append_log(&socket_path, LogFileKind::Daemon, "INFO", &msg);
     }
+    let persist_state = settings_file.is_some();
     if let Some(path) = settings_file {
         engine.use_settings_file(path, restored);
     }
+    let runtime_dir = engine.runtime_dir();
+    if persist_state && !restored {
+        // A fresh start (not `agstew reload`): what the previous daemon left becomes restorable.
+        let msg = match agstew_core::reboot::rotate_on_start(&runtime_dir) {
+            Ok(agstew_core::reboot::Rotation::Nothing) => None,
+            Ok(agstew_core::reboot::Rotation::Pending { groups }) => Some(format!(
+                "reboot snapshot: {groups} WorkGroup(s) of the previous daemon can be restored (`agstew resume`)"
+            )),
+            Ok(agstew_core::reboot::Rotation::KeptNewer(v)) => Some(format!(
+                "reboot snapshot: written by a newer agstew (schema {v}); kept, not restorable by this build"
+            )),
+            Ok(agstew_core::reboot::Rotation::ArchivedCorrupt(to, err)) => Some(format!(
+                "reboot snapshot: unreadable ({err}); moved to {}",
+                to.display()
+            )),
+            Err(err) => Some(format!("reboot snapshot: could not check the previous state: {err:#}")),
+        };
+        if let Some(msg) = msg {
+            append_log(&socket_path, LogFileKind::Daemon, "INFO", &msg);
+        }
+    }
+    let writer = std::sync::Arc::new(std::sync::Mutex::new(
+        agstew_core::reboot::SnapshotWriter::new(&runtime_dir),
+    ));
+    let save_snapshot = {
+        let writer = Arc::clone(&writer);
+        let engine = Arc::clone(&engine);
+        let sock = socket_path.clone();
+        move |clean: Option<bool>| {
+            if !persist_state {
+                return;
+            }
+            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            // `Some(clean)`: the final save before the daemon goes down.
+            let res = match clean {
+                None => w.save(&engine, false),
+                Some(clean) => w.close(&engine, clean),
+            };
+            if let Err(err) = res {
+                append_log(&sock, LogFileKind::Daemon, "WARN", &format!("reboot snapshot not saved: {err:#}"));
+            }
+        }
+    };
+    if persist_state {
+        // Saved a moment after changes, right away when a task / WorkGroup closes.
+        let save = save_snapshot.clone();
+        let eng = Arc::clone(&engine);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(SNAPSHOT_PERIOD_MS)) => {}
+                    _ = eng.persist_requested() => {}
+                }
+                let save = save.clone();
+                let _ = tokio::task::spawn_blocking(move || save(None)).await;
+            }
+        });
+    }
+    // The computer shutting down (or a plain `kill`): save the state as it is, then go.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let shutdown = Arc::new(Notify::new());
     let restart = Arc::new(RestartRequest::default());
     // Fallback wake-ups: `event=status status=idle` for workers that stop without reporting.
@@ -122,8 +189,24 @@ pub async fn run_uds_daemon_with_resume(
                     &format!("live restart failed, keeping current daemon: {err:#}"),
                 );
             }
+            _ = sigterm.recv() => {
+                save_snapshot(Some(false));
+                append_log(&socket_path, LogFileKind::Daemon, "INFO", "agstew daemon terminated by a signal (state saved for `agstew resume`)");
+                engine.shutdown_all();
+                let _ = std::fs::remove_file(&socket_path);
+                break;
+            }
+            _ = sighup.recv() => {
+                save_snapshot(Some(false));
+                append_log(&socket_path, LogFileKind::Daemon, "INFO", "agstew daemon hung up (state saved for `agstew resume`)");
+                engine.shutdown_all();
+                let _ = std::fs::remove_file(&socket_path);
+                break;
+            }
             _ = shutdown.notified() => {
                 append_log(&socket_path, LogFileKind::Daemon, "INFO", "agstew daemon shutting down");
+                // `agstew stop` closes everything on purpose: nothing to restore afterwards.
+                save_snapshot(Some(true));
                 engine.shutdown_all();
                 let _ = std::fs::remove_file(&socket_path);
                 break;
@@ -497,6 +580,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 pin_new_tasks,
                 blocked_escalation_ms,
                 notifications_enabled,
+                save_screen_history,
             } => Ok(RpcResponse::Settings {
                 settings: engine.update_settings(agstew_core::engine::SettingsChange {
                     idle_threshold_ms,
@@ -504,6 +588,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                     pin_new_tasks,
                     blocked_escalation_ms,
                     notifications_enabled,
+                    save_screen_history,
                 })?,
             }),
             RpcRequest::SetPin { task_id, pinned } => Ok(RpcResponse::TaskUpdated {
@@ -550,6 +635,23 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 cleanup_worktree,
             } => {
                 engine.kill_task(&task_id, cleanup_worktree)?;
+                Ok(RpcResponse::Ok)
+            }
+            RpcRequest::ListRestorable => {
+                let (snapshot, error) = engine.list_restorable();
+                Ok(RpcResponse::Restorable { snapshot, error })
+            }
+            RpcRequest::RestoreSnapshot {
+                group_ids,
+                task_ids,
+                rows,
+                cols,
+            } => {
+                let (groups, notes) = engine.restore_snapshot(group_ids, task_ids, rows, cols)?;
+                Ok(RpcResponse::Restored { groups, notes })
+            }
+            RpcRequest::DiscardRestorable => {
+                engine.discard_restorable()?;
                 Ok(RpcResponse::Ok)
             }
             RpcRequest::Shutdown => Ok(RpcResponse::Ok),

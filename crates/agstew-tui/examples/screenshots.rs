@@ -58,6 +58,8 @@ fn task(id: &str, role: TaskRole, title: &str, status: TaskStatus, summary: &str
         waiting_on_mailbox: false,
         exit_code: None,
         created_at_ms: 0,
+        agent_session: None,
+        restored: None,
     }
 }
 

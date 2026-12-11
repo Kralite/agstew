@@ -37,6 +37,7 @@ pub fn resolve_launch_plan(
             LaunchPlan {
                 command: explicit_cmd.to_vec(),
                 extra_envs: Vec::new(),
+                ..Default::default()
             },
             guide,
         ));
@@ -47,6 +48,7 @@ pub fn resolve_launch_plan(
         None => LaunchPlan {
             command: vec![default_shell()],
             extra_envs: Vec::new(),
+            ..Default::default()
         },
     };
 

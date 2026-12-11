@@ -72,6 +72,9 @@ pub struct AgentAdapterInfo {
     #[serde(default = "default_submit_key")]
     pub submit_key: String,
     pub builtin: bool,
+    /// How a session of this agent is resumed after a reboot (or that it cannot be).
+    #[serde(default)]
+    pub resume: String,
 }
 
 fn default_submit_key() -> String {
@@ -106,6 +109,96 @@ pub struct TaskInfo {
     pub waiting_on_mailbox: bool,
     pub exit_code: Option<i32>,
     pub created_at_ms: u64,
+    /// The agent's own session id (reported by the agent's hook or by `agstew` calls made from
+    /// inside it), used to resume it after a reboot.
+    #[serde(default)]
+    pub agent_session: Option<AgentSession>,
+    /// Set when the task was restored from the reboot snapshot, until it is used again.
+    #[serde(default)]
+    pub restored: Option<RestoreNote>,
+}
+
+/// An agent's native session (Claude session id, Codex thread id, Antigravity conversation id).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub agent: AgentId,
+    pub id: String,
+}
+
+/// How a task came back after a reboot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    /// The agent resumed its own session (e.g. `claude --resume <id>`).
+    Resumed,
+    /// The agent could not resume and started afresh, with a context prompt.
+    Fresh,
+    /// A shell, with its screen history replayed and its program reopened.
+    Reopened,
+    /// A shell, with its screen history replayed; the previous command was put at the
+    /// prompt (or printed), not run.
+    Prefilled,
+    /// A shell, with its screen history replayed (nothing was running in it).
+    Shell,
+}
+
+impl RestoreMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Resumed => "resumed",
+            Self::Fresh => "fresh",
+            Self::Reopened => "reopened",
+            Self::Prefilled => "prefilled",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreNote {
+    pub at_ms: u64,
+    pub mode: RestoreMode,
+    /// One line: what was restored and what was lost.
+    pub detail: String,
+}
+
+/// A task of the reboot snapshot, as `agstew resume --list` and the TUI's restore dialog show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorableTask {
+    pub id: TaskId,
+    pub title: String,
+    pub role: TaskRole,
+    pub parent_id: Option<TaskId>,
+    pub agent_label: Option<String>,
+    pub cwd: String,
+    pub worktree_path: Option<String>,
+    /// The worktree directory is gone: the task starts in its group's directory.
+    pub worktree_missing: bool,
+    pub pinned: bool,
+    /// What a restore does with it.
+    pub mode: RestoreMode,
+    /// Human-readable plan, e.g. "resume Claude Code session 4f1c…" or "shell; reopen `less a`".
+    pub plan: String,
+    /// Saved screen history (bytes).
+    pub history_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorableGroup {
+    pub id: GroupId,
+    pub name: String,
+    pub dir: String,
+    pub tasks: Vec<RestorableTask>,
+    /// Why it cannot be restored now (e.g. a WorkGroup with the same id is open).
+    pub conflict: Option<String>,
+}
+
+/// The session the previous daemon left behind (it was not stopped with `agstew stop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorableSnapshot {
+    pub saved_at_ms: u64,
+    pub agstew_version: String,
+    pub groups: Vec<RestorableGroup>,
 }
 
 fn default_true() -> bool {
@@ -487,6 +580,14 @@ pub struct DaemonSettings {
     /// TUI shows no markers; the ones already open are kept, hidden, for when it is on again.
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    /// Keep each session's screen history (raw output, up to 2 MiB) in `~/.agstew/state/` so it
+    /// can be replayed after a reboot. Off: nothing is written and saved history is deleted.
+    #[serde(default = "default_true")]
+    pub save_screen_history: bool,
+    /// Extra programs (command names) that a restore after a reboot may start again in a shell,
+    /// besides the built-in list of interactive programs without side effects.
+    #[serde(default)]
+    pub restore_programs: Vec<String>,
 }
 
 fn default_blocked_escalation_ms() -> u64 {
@@ -506,6 +607,8 @@ impl Default for DaemonSettings {
             pin_new_tasks: true,
             blocked_escalation_ms: default_blocked_escalation_ms(),
             notifications_enabled: true,
+            save_screen_history: true,
+            restore_programs: Vec::new(),
         }
     }
 }
@@ -552,6 +655,9 @@ pub struct UpdateTaskParams {
     /// expires and the pane is treated as a plain shell again.
     #[serde(default)]
     pub agent_pid: Option<u32>,
+    /// The agent's own session id, reported from inside the agent (see `TaskInfo::agent_session`).
+    #[serde(default)]
+    pub agent_session: Option<AgentSession>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -687,6 +793,9 @@ pub enum RpcRequest {
         /// See `DaemonSettings::notifications_enabled`.
         #[serde(default)]
         notifications_enabled: Option<bool>,
+        /// See `DaemonSettings::save_screen_history`.
+        #[serde(default)]
+        save_screen_history: Option<bool>,
     },
     SetPin {
         task_id: TaskId,
@@ -729,6 +838,22 @@ pub enum RpcRequest {
     WorktreeStatus {
         task_id: TaskId,
     },
+    /// What the previous daemon left behind and can be restored (answered with `Restorable`).
+    ListRestorable,
+    /// Restore the reboot snapshot: every WorkGroup, or only `group_ids` / `task_ids` (a group
+    /// always comes back with its Main). Whatever is not restored is archived.
+    RestoreSnapshot {
+        #[serde(default)]
+        group_ids: Option<Vec<GroupId>>,
+        #[serde(default)]
+        task_ids: Option<Vec<TaskId>>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
+    },
+    /// Archive the reboot snapshot under `~/.agstew/state/archive/` without restoring it.
+    DiscardRestorable,
     Shutdown,
 }
 
@@ -744,6 +869,7 @@ impl RpcRequest {
             | RpcRequest::GetScreens { .. }
             | RpcRequest::GetSettings
             | RpcRequest::ListNotifications { .. }
+            | RpcRequest::ListRestorable
             | RpcRequest::WorktreeStatus { .. } => true,
             RpcRequest::GetInbox { mark_read, .. } => !mark_read,
             RpcRequest::CreateGroup(_)
@@ -771,6 +897,8 @@ impl RpcRequest {
             // Handling a notification changes what every attached TUI shows.
             | RpcRequest::ResolveNotifications { .. }
             | RpcRequest::ReopenNotifications { .. }
+            | RpcRequest::RestoreSnapshot { .. }
+            | RpcRequest::DiscardRestorable
             | RpcRequest::Shutdown => false,
         }
     }
@@ -874,6 +1002,10 @@ impl RpcRequest {
             | Self::UpdateSettings { .. }
             | Self::SetSessionWeights { .. }
             | Self::LiveRestart { .. }
+            // Ids of the snapshot, not of live tasks: never expanded.
+            | Self::ListRestorable
+            | Self::RestoreSnapshot { .. }
+            | Self::DiscardRestorable
             | Self::Shutdown => {}
         }
         Ok(())
@@ -933,6 +1065,18 @@ pub enum RpcResponse {
     },
     WatchEvent {
         message: MailboxMessage,
+    },
+    Restorable {
+        /// `None`: nothing to restore.
+        snapshot: Option<RestorableSnapshot>,
+        /// The snapshot exists but cannot be used (newer schema, unreadable file).
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Restored {
+        groups: Vec<WorkGroupInfo>,
+        /// One line per thing worth knowing (lost questions, missing worktrees, …).
+        notes: Vec<String>,
     },
     Ok,
     Error {

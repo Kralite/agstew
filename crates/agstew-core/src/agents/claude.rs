@@ -9,9 +9,10 @@ use std::path::Path;
 
 pub struct ClaudeAdapter;
 
-/// `--settings` JSON registering a SessionStart hook (resume only) that prints the guide via
-/// `agstew hook session-start --agent claude`.
-fn resume_hook_settings() -> Option<String> {
+/// `--settings` JSON registering a SessionStart hook that runs
+/// `agstew hook session-start --agent claude`: it records the session id with the daemon (for
+/// a resume after a reboot) and, for a resumed conversation, prints the guide.
+pub fn session_hook_settings() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let exe = crate::shims::stable_agstew_exe(&exe);
     let command = format!("\"{}\" hook session-start --agent claude", exe.display());
@@ -19,12 +20,28 @@ fn resume_hook_settings() -> Option<String> {
         serde_json::json!({
             "hooks": {
                 "SessionStart": [
-                    { "matcher": "resume", "hooks": [ { "type": "command", "command": command } ] }
+                    { "matcher": "startup|resume|clear|compact", "hooks": [ { "type": "command", "command": command } ] }
                 ]
             }
         })
         .to_string(),
     )
+}
+
+impl ClaudeAdapter {
+    /// `claude --append-system-prompt <guide> [--settings <session hook>]`.
+    fn launch_base(&self, ctx: &TaskSessionEnv) -> Vec<String> {
+        let mut command = vec![
+            "claude".to_string(),
+            "--append-system-prompt".to_string(),
+            self.render_guide(ctx),
+        ];
+        if let Some(settings) = session_hook_settings() {
+            command.push("--settings".to_string());
+            command.push(settings);
+        }
+        command
+    }
 }
 
 impl AgentAdapter for ClaudeAdapter {
@@ -87,19 +104,39 @@ impl AgentAdapter for ClaudeAdapter {
     }
 
     fn build_direct_launch(&self, ctx: &TaskSessionEnv, prompt: Option<&str>) -> Result<LaunchPlan> {
-        let guide = self.render_guide(ctx);
-        let mut command = vec![
-            "claude".to_string(),
-            "--append-system-prompt".to_string(),
-            guide,
-        ];
+        let session_id = super::new_uuid_v4();
+        let mut command = self.launch_base(ctx);
+        command.push("--session-id".to_string());
+        command.push(session_id.clone());
         if let Some(p) = prompt {
             command.push(p.to_string());
         }
         Ok(LaunchPlan {
             command,
             extra_envs: Vec::new(),
+            session_id: Some(session_id),
         })
+    }
+
+    fn session_id_env(&self) -> Option<&str> {
+        Some("CLAUDE_CODE_SESSION_ID")
+    }
+
+    fn resume_args(&self, session_id: &str) -> Option<Vec<String>> {
+        Some(vec!["--resume".to_string(), session_id.to_string()])
+    }
+
+    fn build_resume_launch(&self, ctx: &TaskSessionEnv, session_id: &str) -> Result<Option<LaunchPlan>> {
+        // No `--session-id` here: Claude refuses it together with `--resume`. The SessionStart
+        // hook (`--settings`) adds the guide, which a resumed conversation does not take from
+        // `--append-system-prompt`.
+        let mut command = self.launch_base(ctx);
+        command.extend(self.resume_args(session_id).unwrap_or_default());
+        Ok(Some(LaunchPlan {
+            command,
+            extra_envs: Vec::new(),
+            session_id: Some(session_id.to_string()),
+        }))
     }
 
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan> {
@@ -118,7 +155,7 @@ impl AgentAdapter for ClaudeAdapter {
         // created with, so `--append-system-prompt` alone doesn't reach it. A session-scoped
         // SessionStart hook (matcher "resume") adds the guide as context in that case.
         if !orig_args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
-            if let Some(settings) = resume_hook_settings() {
+            if let Some(settings) = session_hook_settings() {
                 args.push("--settings".to_string());
                 args.push(settings);
             }

@@ -1363,6 +1363,7 @@ impl TuiApp {
                                     summary: None,
                                     agent_id: None,
                                     agent_pid: None,
+                                    agent_session: None,
                                 }))
                                 .await;
                         }
@@ -1548,6 +1549,7 @@ impl TuiApp {
                         pin_new_tasks: None,
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
+                        save_screen_history: None,
                     })
                     .await;
             }
@@ -1570,6 +1572,7 @@ impl TuiApp {
                         pin_new_tasks: None,
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
+                        save_screen_history: None,
                     })
                     .await;
             }
@@ -1592,6 +1595,7 @@ impl TuiApp {
                         pin_new_tasks: Some(self.prefs.pin_new_tasks),
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
+                        save_screen_history: None,
                     })
                     .await;
             }
@@ -1616,6 +1620,7 @@ impl TuiApp {
                 pin_new_tasks: None,
                 blocked_escalation_ms: None,
                 notifications_enabled: Some(on),
+                save_screen_history: None,
             })
             .await;
         if let Some(RpcResponse::Settings { settings }) = resp {

@@ -73,7 +73,39 @@ impl TaskSessionEnv {
 pub struct LaunchPlan {
     pub command: Vec<String>,
     pub extra_envs: Vec<(String, String)>,
+    /// The agent's own session id when agstew chose it up front (Claude `--session-id`).
+    pub session_id: Option<String>,
 }
+
+/// A random RFC 4122 version 4 UUID (lowercase, hyphenated).
+pub fn new_uuid_v4() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    if !filled {
+        // No /dev/urandom: time and pid are still unique enough for a session id.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        b[..16].copy_from_slice(&(t ^ ((std::process::id() as u128) << 64)).to_le_bytes());
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// Environment variables through which agents tell the commands they run their own session
+/// id. agstew removes them from every pane's environment (a daemon started from inside an
+/// agent would otherwise pass its session id to every task).
+pub const AGENT_SESSION_ENV_VARS: [&str; 3] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct ShimExecPlan {
@@ -150,6 +182,39 @@ pub trait AgentAdapter: Send + Sync {
     /// Transform `(args, extra_envs)` when the user invokes `<binary>` inside an `agstew` shell pane.
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan>;
 
+    /// Environment variable the agent sets for the commands it runs (its tool calls), holding
+    /// its own session id; `agstew` calls made from inside the agent report it to the daemon,
+    /// so the session can be resumed after a reboot.
+    fn session_id_env(&self) -> Option<&str> {
+        None
+    }
+
+    /// Arguments that resume the agent's session `session_id`, added to its launch command.
+    /// `None`: the agent cannot resume a session by id (a restore starts it afresh).
+    fn resume_args(&self, _session_id: &str) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Launch plan that resumes `session_id` (direct launch, no prompt, plus
+    /// [`resume_args`](Self::resume_args)); `None` when the agent cannot resume.
+    fn build_resume_launch(&self, ctx: &TaskSessionEnv, session_id: &str) -> Result<Option<LaunchPlan>> {
+        let Some(extra) = self.resume_args(session_id) else {
+            return Ok(None);
+        };
+        let mut plan = self.build_direct_launch(ctx, None)?;
+        plan.command.extend(extra);
+        plan.session_id = Some(session_id.to_string());
+        Ok(Some(plan))
+    }
+
+    /// One-line description of how a session is resumed, for `agstew agents` and docs.
+    fn resume_strategy(&self) -> String {
+        match self.resume_args("<id>") {
+            Some(args) => format!("`{} {}`", self.binary_name(), args.join(" ")),
+            None => "not supported: restarted with a context prompt".to_string(),
+        }
+    }
+
     /// Optional host-level hook registration executed during `agstew install` (e.g. `agy` `hooks.json`).
     fn install_host_hooks(
         &self,
@@ -188,6 +253,7 @@ pub trait AgentAdapter: Send + Sync {
             injection_strategy: self.injection_strategy().to_string(),
             submit_key: self.resolve_submit_key(&home),
             builtin: self.is_builtin(),
+            resume: self.resume_strategy(),
         }
     }
 }

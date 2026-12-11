@@ -157,6 +157,7 @@ impl AgentAdapter for AgyAdapter {
         Ok(LaunchPlan {
             command,
             extra_envs: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -217,6 +218,14 @@ impl AgentAdapter for AgyAdapter {
                 .to_string(),
             ),
         }
+    }
+
+    fn session_id_env(&self) -> Option<&str> {
+        Some("ANTIGRAVITY_CONVERSATION_ID")
+    }
+
+    fn resume_args(&self, session_id: &str) -> Option<Vec<String>> {
+        Some(vec!["--conversation".to_string(), session_id.to_string()])
     }
 
     fn resolve_submit_key(&self, home_dir: &Path) -> String {

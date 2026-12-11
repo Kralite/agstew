@@ -137,6 +137,7 @@ impl AgentAdapter for OpenCodeAdapter {
         Ok(LaunchPlan {
             command,
             extra_envs: vec![cfg_env],
+            ..Default::default()
         })
     }
 

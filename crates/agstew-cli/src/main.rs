@@ -33,6 +33,7 @@ Quick Start:
   agstew stop                             Stop the daemon, closing all sessions
   agstew restart                          stop + start (closes all sessions), reopen TUI
   agstew reload                           Hot-reload the daemon onto this binary, KEEPING sessions (after updating)
+  agstew resume                           After a reboot: restore the WorkGroups and tasks of the lost session
 
 Steward / Worker Coordination & Diagnostics:
   agstew spawn -t \"Auth API\" --agent agy --prompt \"Implement JWT\" --worktree feat-auth
@@ -163,6 +164,29 @@ enum Commands {
         /// Only reload the daemon; don't open the TUI afterwards
         #[arg(long)]
         no_tui: bool,
+    },
+
+    /// After a reboot (or a daemon crash): restore the WorkGroups and tasks the old daemon had
+    #[command(after_help = RESUME_AFTER_HELP)]
+    Resume {
+        /// Only list what can be restored (WorkGroups, their tasks, and what each one would do)
+        #[arg(long)]
+        list: bool,
+        /// Output machine-readable JSON (with --list; `null` when there is nothing to restore)
+        #[arg(long)]
+        json: bool,
+        /// Restore without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Restore only this WorkGroup (repeatable; e.g. -g g2)
+        #[arg(long = "group", short = 'g')]
+        groups: Vec<String>,
+        /// Restore only this task, with its WorkGroup's Main (repeatable; e.g. --task g1.t3 or t3)
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Archive the saved session under ~/.agstew/state/archive/ without restoring it
+        #[arg(long, conflicts_with_all = ["list", "yes", "groups", "tasks"])]
+        discard: bool,
     },
 
     /// Manage the background persistence daemon (internal/advanced: start, stop, restart, status)
@@ -562,7 +586,7 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
     },
 
     /// List registered Agent Adapters (built-in `claude`, `agy`, `codex`, `opencode` + `~/.agstew/agents/*.json`)
-    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id).")]
+    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands, session_id_env, resume_args} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id). session_id_env names the environment variable through which the agent tells the commands it runs its session id, and resume_args (e.g. [\"--resume\", \"{session_id}\"]) the arguments that resume that session after a reboot (`agstew resume`); without them a restored task starts the agent afresh with the task's context. The resume column says how each agent is resumed.")]
     Agents {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -653,6 +677,49 @@ enum GroupAction {
         group_id: String,
     },
 }
+
+const RESUME_AFTER_HELP: &str = "\
+The daemon keeps a snapshot of its state in ~/.agstew/state/current/ (updated a moment after \
+every change): WorkGroups, tasks (ids, titles, parents, agents, directories, worktrees), cards, \
+session pages / columns / splits / sizes, pinned panes, unread mailboxes, notifications, each \
+agent's own session id, the program in the foreground of each shell, and each session's screen \
+history (raw output, at most 2 MiB per session and 64 MiB in all).
+
+When the daemon dies without `agstew stop` (the computer restarted, it crashed or was killed), \
+the next daemon offers that state: `agstew` (the TUI) asks first, `agstew resume` restores it \
+from the command line. `agstew stop` / `restart` close everything on purpose, so nothing is \
+offered after them; `agstew reload` keeps the live sessions and needs no restore.
+
+A restored task keeps its id, title, card, place in the layout, pin and parent:
+  agent task (claude, codex, agy)   resumes the agent's own session (`claude --resume <id>`,
+                                    `codex resume <id>`, `agy --conversation <id>`), guide injected
+  agent task without a known id     starts the agent afresh with the task's title, summary and
+  (and opencode, custom w/o resume) last output as context
+  shell                             replays the screen history (display only), starts the shell
+                                    in its last directory, then:
+    - an agent was running in it    resumes that agent's session
+    - vim, less, man, htop, top, tail -f, `ssh host`, a bare REPL (python3, node, ...) or a
+      program listed in settings.json `restore_programs`: started again
+    - anything else (a build, `rm`, a deploy, ...): typed at the prompt, NOT run (zsh), or put
+      in the history and printed (bash, other shells)
+  task whose process had exited     a shell with its screen history
+Lost with the old processes (said on the card and in a notification): questions a task had
+reported `blocked` and was waiting on, running `agstew wait` / `watch` calls. A worktree that
+no longer exists is noted and the task starts in its WorkGroup's directory.
+
+Whatever is not restored (or declined) is moved to ~/.agstew/state/archive/<time>-<why>/, never
+deleted. Screen history can hold secrets: files are 0600 in 0700 directories; turn saving off in
+the TUI's Settings (`Save screen history`) or with \"save_screen_history\": false in
+~/.agstew/settings.json, and delete old ones with `agstew resume --discard` / rm -r
+~/.agstew/state/archive.
+
+Examples:
+  agstew resume --list                 # what can be restored
+  agstew resume --list --json
+  agstew resume --yes                  # restore everything
+  agstew resume -g g2 --yes            # only WorkGroup g2
+  agstew resume --task g1.t3 --yes     # g1 with its Main and t3 only
+  agstew resume --discard              # do not restore; archive it";
 
 const NOTIFY_AFTER_HELP: &str = "\
 Notifications are what the TUI's notification center (🔔, key `m`) shows the user. The daemon \
@@ -852,8 +919,82 @@ fn main() -> Result<()> {
 
 fn run_session_start_hook(agent: &str) -> Result<()> {
     let registry = AgentRegistry::default();
-    println!("{}", session_start_hook_json(&registry, agent));
+    // Claude passes `{"session_id", "source", ...}` on stdin: record the session (to resume it
+    // after a reboot); only a resumed conversation needs the guide again (a new one has it from
+    // `--append-system-prompt`).
+    let mut source = None;
+    if agent == "claude" {
+        use std::io::{IsTerminal, Read};
+        let mut input = String::new();
+        if !std::io::stdin().is_terminal() {
+            let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&input) {
+            if let Some(id) = v.get("session_id").and_then(|x| x.as_str()) {
+                report_agent_session("claude", id);
+            }
+            source = v.get("source").and_then(|x| x.as_str()).map(str::to_string);
+        }
+    }
+    if source.as_deref().is_some_and(|s| s != "resume") {
+        println!("{{}}");
+    } else {
+        println!("{}", session_start_hook_json(&registry, agent));
+    }
     Ok(())
+}
+
+/// Tell the daemon the agent's own session id for this pane's task (fire and forget, never
+/// starts a daemon): what a restore after a reboot resumes.
+fn report_agent_session(agent: &str, session_id: &str) {
+    #[cfg(unix)]
+    {
+        let (Some(sock), Some(tid)) = (env_non_empty(agstew_proto::ENV_SOCKET), env_non_empty(ENV_TASK_ID)) else {
+            return;
+        };
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+        let req = RpcRequest::UpdateTask(UpdateTaskParams {
+            task_id: tid,
+            title: None,
+            status: None,
+            summary: None,
+            agent_id: None,
+            agent_pid: None,
+            agent_session: Some(agstew_proto::AgentSession {
+                agent: agent.to_string(),
+                id: session_id.trim().to_string(),
+            }),
+        });
+        if let Ok(mut payload) = serde_json::to_vec(&req) {
+            payload.push(b'\n');
+            let _ = stream.write_all(&payload);
+            let _ = stream.flush();
+            let mut ack = [0u8; 256];
+            let _ = std::io::Read::read(&mut stream, &mut ack);
+        }
+    }
+}
+
+/// Inside an agent's tool call (`agstew report`, `card`, `status`, ...), the agent's session
+/// id is in its environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, ...): pass it on.
+fn report_agent_session_from_env(socket_path: &Path) {
+    if env_non_empty(ENV_TASK_ID).is_none() {
+        return;
+    }
+    let registry = AgentRegistry::with_runtime_dir(socket_path.parent().unwrap_or_else(|| Path::new("/tmp")));
+    for a in registry.adapters() {
+        if let Some(id) = a.session_id_env().and_then(env_non_empty) {
+            report_agent_session(a.id(), &id);
+            return;
+        }
+    }
 }
 
 fn exec_agent_shim(args: &[String]) -> Result<()> {
@@ -895,6 +1036,7 @@ fn exec_agent_shim(args: &[String]) -> Result<()> {
                             // `exec` below keeps this PID, so it is the agent's own PID: the
                             // registration expires automatically when the agent exits.
                             agent_pid: Some(std::process::id()),
+                            agent_session: None,
                         });
                         if let Ok(mut payload) = serde_json::to_vec(&req) {
                             payload.push(b'\n');
@@ -932,6 +1074,7 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse_from(card_compat_args(std::env::args().collect()));
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     install_panic_hook("cli", socket_path.clone(), None);
+    report_agent_session_from_env(&socket_path);
 
     match cli.command {
         None => {
@@ -996,6 +1139,18 @@ async fn async_main() -> Result<()> {
             use std::io::IsTerminal;
             if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 println!("agstew daemon running at {}", socket_path.display());
+                // Never restored here: only said, so scripts are not surprised.
+                if let Ok(mut client) = UdsClient::connect(&socket_path).await {
+                    if let Ok(RpcResponse::Restorable { snapshot: Some(s), .. }) =
+                        client.request(&RpcRequest::ListRestorable).await
+                    {
+                        let tasks: usize = s.groups.iter().map(|g| g.tasks.len()).sum();
+                        println!(
+                            "a session from before the restart can be restored ({} WorkGroup(s), {tasks} task(s)): `agstew resume`",
+                            s.groups.len()
+                        );
+                    }
+                }
             } else {
                 let cwd = std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
@@ -1003,6 +1158,18 @@ async fn async_main() -> Result<()> {
                     .to_string();
                 agstew_tui::run_tui(&socket_path, cwd).await?;
             }
+        }
+        Some(Commands::Resume {
+            list,
+            json,
+            yes,
+            groups,
+            tasks,
+            discard,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            run_resume(&mut client, list, json, yes, groups, tasks, discard).await?;
         }
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Run { resume } => {
@@ -1223,6 +1390,7 @@ async fn async_main() -> Result<()> {
                     summary,
                     agent_id: None,
                     agent_pid: None,
+                    agent_session: None,
                 }))
                 .await?
             {
@@ -1748,14 +1916,15 @@ async fn async_main() -> Result<()> {
                         .unwrap_or_else(|_| "not-found".to_string());
                     let source = if info.builtin { "builtin" } else { "custom" };
                     println!(
-                        "{}\t[{}]\tbin={} ({})\tsubmit_key=\"{}\"\twakeup=\"{}\"\tinjection=\"{}\"",
+                        "{}\t[{}]\tbin={} ({})\tsubmit_key=\"{}\"\twakeup=\"{}\"\tinjection=\"{}\"\tresume=\"{}\"",
                         info.id,
                         source,
                         info.binary,
                         detected,
                         info.submit_key,
                         info.wakeup_strategy,
-                        info.injection_strategy
+                        info.injection_strategy,
+                        info.resume
                     );
                 }
             }
@@ -2535,6 +2704,7 @@ async fn notify_switch(client: &mut UdsClient, set: Option<bool>, json: bool) ->
                 pin_new_tasks: None,
                 blocked_escalation_ms: None,
                 notifications_enabled: Some(on),
+                save_screen_history: None,
             })
             .await?,
         None => client.request(&RpcRequest::GetSettings).await?,
@@ -2672,6 +2842,134 @@ fn format_notification_line(n: &Notification) -> String {
         }
     }
     line
+}
+
+/// `agstew resume` (see `RESUME_AFTER_HELP`).
+async fn run_resume(
+    client: &mut UdsClient,
+    list: bool,
+    json: bool,
+    yes: bool,
+    groups: Vec<String>,
+    tasks: Vec<String>,
+    discard: bool,
+) -> Result<()> {
+    let (snapshot, error) = match client.request(&RpcRequest::ListRestorable).await? {
+        RpcResponse::Restorable { snapshot, error } => (snapshot, error),
+        other => bail!("unexpected daemon reply: {other:?}"),
+    };
+    if let Some(err) = error {
+        bail!("{err}");
+    }
+    let Some(snap) = snapshot else {
+        if json {
+            println!("null");
+        } else {
+            println!("Nothing to restore: no session was left behind by a previous daemon.");
+        }
+        return Ok(());
+    };
+    if discard {
+        client.request(&RpcRequest::DiscardRestorable).await?;
+        println!("The saved session was archived under ~/.agstew/state/archive/ (not restored).");
+        return Ok(());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&snap)?);
+        if list {
+            return Ok(());
+        }
+    } else {
+        print_restorable(&snap);
+        if list {
+            return Ok(());
+        }
+    }
+    // Short task ids (`t3`) name a task of the snapshot when unique.
+    let all: Vec<&str> = snap.groups.iter().flat_map(|g| g.tasks.iter().map(|t| t.id.as_str())).collect();
+    let mut task_ids = Vec::new();
+    for t in tasks {
+        if all.contains(&t.as_str()) {
+            task_ids.push(t);
+            continue;
+        }
+        let hits: Vec<&&str> = all.iter().filter(|id| agstew_proto::short_task_id(id) == t).collect();
+        match hits.as_slice() {
+            [one] => task_ids.push(one.to_string()),
+            [] => bail!("task {t} is not in the saved session"),
+            _ => bail!("task id {t} is ambiguous; use the full id ({})", hits.iter().map(|s| **s).collect::<Vec<_>>().join(", ")),
+        }
+    }
+    if !yes {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!("not restored: pass --yes to restore without asking (or --discard)");
+        }
+        print!("Restore it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Not restored (it stays available: `agstew resume`, or `agstew resume --discard`).");
+            return Ok(());
+        }
+    }
+    let resp = client
+        .request(&RpcRequest::RestoreSnapshot {
+            group_ids: (!groups.is_empty()).then_some(groups),
+            task_ids: (!task_ids.is_empty()).then_some(task_ids),
+            rows: None,
+            cols: None,
+        })
+        .await?;
+    let RpcResponse::Restored { groups, notes } = resp else {
+        bail!("unexpected daemon reply: {resp:?}");
+    };
+    if groups.is_empty() {
+        println!("Nothing was restored.");
+    }
+    for g in &groups {
+        println!("restored {} \"{}\" ({} task(s))", g.id, g.name, g.tasks.len());
+    }
+    for n in notes {
+        println!("  note: {n}");
+    }
+    if groups.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn print_restorable(snap: &agstew_proto::RestorableSnapshot) {
+    println!(
+        "Session saved {} ago (agstew {}) can be restored:",
+        format_age(snap.saved_at_ms),
+        snap.agstew_version
+    );
+    for g in &snap.groups {
+        println!("{}  \"{}\"  {}", g.id, g.name, g.dir);
+        if let Some(c) = &g.conflict {
+            println!("    ! {c}");
+        }
+        for t in &g.tasks {
+            let agent = t.agent_label.as_deref().unwrap_or("shell");
+            let mut extra = String::new();
+            if t.worktree_missing {
+                extra.push_str("  (worktree gone)");
+            }
+            if t.history_bytes > 0 {
+                extra.push_str(&format!("  [{} KiB history]", t.history_bytes.div_ceil(1024)));
+            }
+            println!(
+                "  {:<5} {:<24} {:<12} {}{}",
+                agstew_proto::short_task_id(&t.id),
+                t.title.chars().take(24).collect::<String>(),
+                agent,
+                t.plan,
+                extra
+            );
+        }
+    }
 }
 
 fn format_age(at_ms: u64) -> String {

@@ -83,6 +83,7 @@ impl AgentAdapter for CodexAdapter {
         Ok(LaunchPlan {
             command,
             extra_envs: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -107,6 +108,15 @@ impl AgentAdapter for CodexAdapter {
             args,
             extra_envs: Vec::new(),
         })
+    }
+
+    fn session_id_env(&self) -> Option<&str> {
+        Some("CODEX_THREAD_ID")
+    }
+
+    fn resume_args(&self, session_id: &str) -> Option<Vec<String>> {
+        // `codex [-c ...] resume <SESSION_ID>`: the global `-c developer_instructions` stays.
+        Some(vec!["resume".to_string(), session_id.to_string()])
     }
 
     fn resolve_submit_key(&self, home_dir: &Path) -> String {
