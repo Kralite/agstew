@@ -15,6 +15,7 @@ pub fn tests() -> Vec<Test> {
         steward_guides_carry_the_delegation_rule_workers_do_not,
         claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not,
         opencode_main_gets_the_reminder_through_a_launch_only_plugin,
+        worker_guides_keep_long_waits_in_the_background,
     ]
 }
 
@@ -473,4 +474,58 @@ console.log(JSON.stringify([await turn("s1"), await turn("s1")]));
     });
     assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
     assert_eq!(drive(&s, None), serde_json::json!([[none, none], [none, none]]), "[plugin/off]");
+}
+
+/// Every worker guide carries the long-wait rule, worded with what its agent really has; the
+/// steward guide only says workers already have it. The agstew route (a subtask's `exited`
+/// event with its code, in the spawning worker's inbox) works as the guide says.
+pub fn worker_guides_keep_long_waits_in_the_background() {
+    let e = E2e::new("long-wait");
+    let (g, s) = e.group_new("lw", None, &["/bin/sh"]);
+    let common = [
+        "Long waits (CI runs, release pipelines, builds or test suites that take minutes) must not block you:",
+        "Cover both success and failure end states, and keep working or report in the meantime; if you report before the result, say what is still pending.",
+    ];
+    for agent in BUILTIN_AGENTS.iter().copied().chain(["shell"]) {
+        let worker = context(&e, agent, &g, "g1.t9", Some(&s));
+        for needle in common {
+            assert!(worker.contains(needle), "{agent} worker: missing {needle:?}:\n{worker}");
+        }
+        let (own, not): (&[&str], &[&str]) = match agent {
+            "claude" => (
+                &["Bash tool's `run_in_background: true`", "`Monitor`", "select:Monitor"],
+                &["Background Task", "agstew spawn --title"],
+            ),
+            "agy" => (
+                &["Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500`)", "Reactive Wakeup"],
+                &["run_in_background", "agstew spawn --title"],
+            ),
+            _ => (
+                &["agstew spawn --title \"<what>\" -- sh -c '<cmd>'", "`event=exited` (with the exit code)", "`agstew inbox`"],
+                &["run_in_background", "Background Task", "Monitor"],
+            ),
+        };
+        for needle in own {
+            assert!(worker.contains(needle), "{agent} worker: missing {needle:?}:\n{worker}");
+        }
+        for needle in not {
+            assert!(!worker.contains(needle), "{agent} worker must not mention {needle:?}:\n{worker}");
+        }
+        // Still after the report-first rule.
+        assert!(worker.find("IMPORTANT").unwrap() < worker.find("Long waits").unwrap(), "{agent}");
+        let steward = context(&e, agent, &g, &s, None);
+        assert!(!steward.contains("Long waits (CI runs"), "{agent} steward must not carry the worker rule");
+        assert!(
+            steward.contains("workers' own guides already tell them to keep long waits in the background, so you need not repeat that"),
+            "{agent} steward lacks the long-wait note:\n{steward}"
+        );
+    }
+
+    // The agstew route: a worker's own subtask exits non-zero; the worker's inbox says so.
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "worker", "--", "/bin/sh"]);
+    let long = e.spawn(Some(as_task(&g, &w.id, Some(&s))), &["-t", "ci", "--", "sh", "-c", "sleep 0.3; exit 3"]);
+    assert_eq!(long.parent_id.as_deref(), Some(w.id.as_str()));
+    e.wait_until("exited event in the worker's inbox", || {
+        e.peek(&w.id).iter().any(|m| m.from_task_id == long.id && format!("{m:?}").contains("code 3"))
+    });
 }

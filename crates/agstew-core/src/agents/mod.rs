@@ -396,7 +396,7 @@ impl AgentRegistry {
 /// Steward-side guidance on when to delegate to a subtask vs. doing the work itself, shared by
 /// every adapter guide and placed first in it. [`STEWARD_TURN_REMINDER`] repeats its core with
 /// every user prompt where the agent has a per-prompt hook.
-pub const STEWARD_DELEGATION_RULE: &str = "Delegation first: you are the coordinator. Before acting on a request, and again whenever the work turns out bigger than it looked, decide whether to spawn. Spawn by default when any of these holds: it will take more than about 3 tool calls; it repeats over a list of items (files, documents, links, PRs, hosts), however simple each one is; it has two or more independent parts; it will keep you busy for more than a few minutes; or it changes the system (installs, uninstalls, upgrades). This applies equally to non-code work: lookups, reading or extracting from documents, research, writing. Keep your own scouting to 1–2 calls that size the job; once it shows a list or more work than that, stop and spawn with what you found (paths, ids), even if you have already started. Do it yourself only for a single short answer, or a step that strictly needs the previous result in your own context. Right after spawning, tell the user what you spawned. Your own part is splitting the work, combining the results and making the judgment calls. Spawning also fits a long command (run it as a subtask with `-- <cmd>`), work that would flood your context with output you only need a conclusion from, work that needs another agent (`--agent ...`) or isolation (`--worktree <name>` whenever subtasks may edit the same files), and work the user would want to watch or step into in its own pane. Split by independently checkable deliverables, not sequential steps, and run independent ones in parallel. A subtask sees only its `--prompt`: state the goal, scope, what is ruled out, how to verify, and what its final `agstew report --status done` must contain. After spawning, keep working or talking to the user; do not redo delegated work, but spot-check results that matter.";
+pub const STEWARD_DELEGATION_RULE: &str = "Delegation first: you are the coordinator. Before acting on a request, and again whenever the work turns out bigger than it looked, decide whether to spawn. Spawn by default when any of these holds: it will take more than about 3 tool calls; it repeats over a list of items (files, documents, links, PRs, hosts), however simple each one is; it has two or more independent parts; it will keep you busy for more than a few minutes; or it changes the system (installs, uninstalls, upgrades). This applies equally to non-code work: lookups, reading or extracting from documents, research, writing. Keep your own scouting to 1–2 calls that size the job; once it shows a list or more work than that, stop and spawn with what you found (paths, ids), even if you have already started. Do it yourself only for a single short answer, or a step that strictly needs the previous result in your own context. Right after spawning, tell the user what you spawned. Your own part is splitting the work, combining the results and making the judgment calls. Spawning also fits a long command (run it as a subtask with `-- <cmd>`), work that would flood your context with output you only need a conclusion from, work that needs another agent (`--agent ...`) or isolation (`--worktree <name>` whenever subtasks may edit the same files), and work the user would want to watch or step into in its own pane. Split by independently checkable deliverables, not sequential steps, and run independent ones in parallel. A subtask sees only its `--prompt`: state the goal, scope, what is ruled out, how to verify, and what its final `agstew report --status done` must contain (workers' own guides already tell them to keep long waits in the background, so you need not repeat that). After spawning, keep working or talking to the user; do not redo delegated work, but spot-check results that matter.";
 
 /// The one line added to every prompt the user sends Main (the steward), through the agent's
 /// per-prompt hook (`agstew hook user-prompt-submit`), unless `delegation_reminder` is off.
@@ -408,6 +408,21 @@ pub const STEWARD_COMPLETION_RULE: &str = "Completion rule: a subtask is finishe
 
 /// Worker-side completion rule shared by every adapter guide.
 pub const WORKER_DONE_RULE: &str = "IMPORTANT, this is the only way the steward learns you finished: end EVERY task, including follow-up instructions sent to you later, by running `agstew report --status done \"<complete final result>\"` as your very LAST action, after all work and final output are complete. The message must contain your full final result (key findings, numbers, files changed, conclusions) because it is all the steward sees; do not print anything after it. Use `agstew card --summary \"...\"` for progress (it does not wake the steward); never use `agstew report` for intermediate progress.";
+
+/// How a Claude Code worker keeps a long wait off its own turn (see [`worker_long_wait_rule`]).
+pub const LONG_WAIT_HOW_CLAUDE: &str = "run them in the background with the Bash tool's `run_in_background: true` (you are notified when the command exits, whatever its exit code), or with `Monitor` on a command that prints a line for every end state (call ToolSearch with query \"select:Monitor\" first)";
+/// How an Antigravity (`agy`) worker does it.
+pub const LONG_WAIT_HOW_AGY: &str = "run them as an Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500`); Reactive Wakeup wakes you when the command exits, whatever its exit code";
+/// How any other agent (Codex, OpenCode, custom, plain) does it: through agstew itself, whose
+/// `exited` event (with the exit code) reaches the task that spawned the command.
+pub const LONG_WAIT_HOW_AGSTEW: &str = "run them as your own agstew subtask (`agstew spawn --title \"<what>\" -- sh -c '<cmd>'`), whose `event=exited` (with the exit code) reaches you through `agstew inbox`, which you check between other steps, or `agstew wait --any --timeout 300` once nothing else is left to do";
+
+/// Worker-side rule for long waits, worded with the agent's own background facility (`how`).
+pub fn worker_long_wait_rule(how: &str) -> String {
+    format!(
+        "Long waits (CI runs, release pipelines, builds or test suites that take minutes) must not block you: {how}. Cover both success and failure end states, and keep working or report in the meantime; if you report before the result, say what is still pending."
+    )
+}
 
 /// Append the user's preferences section (`crate::prefs`) to a role guide.
 pub fn with_prefs(guide: String, ctx: &TaskSessionEnv) -> String {
@@ -445,8 +460,9 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
                 "[agstew worker] group={} task={} parent={parent}\n\
                  - {WORKER_DONE_RULE}\n\
                  - Update card progress: `agstew card --status working --summary \"...\"`\n\
-                 - Ask {parent} when blocked: `agstew report --status blocked \"...\"` then `agstew wait`",
-                ctx.group_id, ctx.task_id
+                 - Ask {parent} when blocked: `agstew report --status blocked \"...\"` then `agstew wait`\n\
+                 - {}",
+                ctx.group_id, ctx.task_id, worker_long_wait_rule(LONG_WAIT_HOW_AGSTEW)
             )
         }
     }

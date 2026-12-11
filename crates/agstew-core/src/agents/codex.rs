@@ -62,8 +62,9 @@ impl AgentAdapter for CodexAdapter {
                     "[agstew worker · codex] group={} task={} parent={parent}\n\
                      1. {}\n\
                      2. Update your task card via `agstew card --status working --summary \"...\"`.\n\
-                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"` followed by `agstew wait`.",
-                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE
+                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"` followed by `agstew wait`.\n\
+                     4. {}",
+                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE, super::worker_long_wait_rule(super::LONG_WAIT_HOW_AGSTEW)
                 )
             }
         }

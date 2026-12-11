@@ -100,8 +100,9 @@ impl AgentAdapter for ClaudeAdapter {
                     "[agstew worker · claude] group={} task={} parent={parent}\n\
                      1. {}\n\
                      2. Update your task card via `agstew card --status working --summary \"...\"`.\n\
-                     3. If blocked waiting on a decision from {parent}, run `agstew report --status blocked \"<question>\"` and wait via `agstew wait` (or `Monitor` on `agstew watch`: call ToolSearch with query \"select:Monitor\" first, then Monitor with command=\"agstew watch\", description=\"agstew replies\", timeout_ms=1800000).",
-                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE
+                     3. If blocked waiting on a decision from {parent}, run `agstew report --status blocked \"<question>\"` and wait via `agstew wait` (or `Monitor` on `agstew watch`: call ToolSearch with query \"select:Monitor\" first, then Monitor with command=\"agstew watch\", description=\"agstew replies\", timeout_ms=1800000).\n\
+                     4. {}",
+                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE, super::worker_long_wait_rule(super::LONG_WAIT_HOW_CLAUDE)
                 )
             }
         }

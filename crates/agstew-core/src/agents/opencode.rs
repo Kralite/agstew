@@ -192,8 +192,9 @@ impl AgentAdapter for OpenCodeAdapter {
                      - Context: `group={}` `task={}` `parent={parent}` `role=worker`\n\
                      - {}\n\
                      - Update card progress: `agstew card --status working --summary \"...\"`\n\
-                     - If blocked needing a decision from {parent}: `agstew report --status blocked \"<question>\"` then `agstew wait`",
-                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE
+                     - If blocked needing a decision from {parent}: `agstew report --status blocked \"<question>\"` then `agstew wait`\n\
+                     - {}",
+                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE, super::worker_long_wait_rule(super::LONG_WAIT_HOW_AGSTEW)
                 )
             }
         }
