@@ -129,9 +129,11 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         see(&mut t, "▲ BLOCK · Antigravity").await;
         assert!(!t.contains("1:alpha !") && !t.contains("1:alpha ●"), "{}", t.text());
         assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
-        // Brand carries this build's version (the TUI binary's own).
+        // Brand carries this build's version (the TUI binary's own, as `agstew --version`).
+        let version = e.ok(&["--version"]).trim().trim_start_matches("agstew ").to_string();
+        assert_eq!(version, env!("AGSTEW_BUILD_VERSION"));
         assert!(
-            t.lines()[0].starts_with(&format!(" agstew v{} ", env!("CARGO_PKG_VERSION"))),
+            t.lines()[0].starts_with(&format!(" agstew v{version} ")),
             "{}",
             t.text()
         );
@@ -1143,6 +1145,16 @@ pub fn notifications_switch_in_settings_and_the_center() {
         }
         t.key(KeyCode::Right).await.unwrap();
         see(&mut t, "Notifications                      < Off >").await;
+        // Row 7: Main's per-turn delegation reminder (on by default), a daemon setting too.
+        see(&mut t, "Main: Delegation Reminder Per Turn < On >").await;
+        t.key(KeyCode::Down).await.unwrap();
+        t.key(KeyCode::Down).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        see(&mut t, "Main: Delegation Reminder Per Turn < Off >").await;
+        assert!(!settings(&e).await.delegation_reminder, "[reminder/settings] reaches the daemon");
+        t.key(KeyCode::Left).await.unwrap();
+        see(&mut t, "Main: Delegation Reminder Per Turn < On >").await;
+        assert!(settings(&e).await.delegation_reminder, "[reminder/settings] back on");
         t.key(KeyCode::Esc).await.unwrap();
         assert!(!settings(&e).await.notifications_enabled, "[switch/settings] reaches the daemon");
         until(&mut t, "every marker hidden", marked_off).await;

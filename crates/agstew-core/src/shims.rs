@@ -87,10 +87,59 @@ if [ -n "$AGSTEW_SHIMS_DIR" ]; then
     *) export PATH="$AGSTEW_SHIMS_DIR:$PATH" ;;
   esac
 fi
+# Restored after a reboot: put the previous command at the prompt (not run) ...
+if [ -n "$AGSTEW_RESTORE_PREFILL" ]; then
+  print -z -- "$AGSTEW_RESTORE_PREFILL"
+  unset AGSTEW_RESTORE_PREFILL
+fi
+# ... or start the previous program again (interactive, no side effects) before the first prompt.
+if [ -n "$AGSTEW_RESTORE_RUN" ]; then
+  _agstew_restore_cmd="$AGSTEW_RESTORE_RUN"
+  unset AGSTEW_RESTORE_RUN
+  _agstew_restore_run() {
+    precmd_functions=(${precmd_functions:#_agstew_restore_run})
+    print -s -- "$_agstew_restore_cmd"
+    eval "$_agstew_restore_cmd"
+    unset _agstew_restore_cmd
+  }
+  precmd_functions+=(_agstew_restore_run)
+fi
 "#;
     std::fs::write(zdir.join(".zshenv"), zshenv)?;
     std::fs::write(zdir.join(".zshrc"), zshrc)?;
     Ok(zdir)
+}
+
+/// `--rcfile` for a bash restored after a reboot: sources the user's `~/.bashrc`, then starts
+/// `$AGSTEW_RESTORE_RUN` or puts `$AGSTEW_RESTORE_PREFILL` in the history (↑) and prints it
+/// (bash cannot pre-fill its prompt).
+pub fn ensure_bash_restore_rc(runtime_dir: &Path) -> Result<PathBuf> {
+    let dir = runtime_dir.join("bash");
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {:?}", dir))?;
+    let rc = dir.join("restore.bashrc");
+    let body = r#"[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+if [ -n "$AGSTEW_SHIMS_DIR" ]; then
+  case ":$PATH:" in
+    ":$AGSTEW_SHIMS_DIR:"*) ;;
+    *) export PATH="$AGSTEW_SHIMS_DIR:$PATH" ;;
+  esac
+fi
+if [ -n "$AGSTEW_RESTORE_PREFILL" ]; then
+  history -s "$AGSTEW_RESTORE_PREFILL"
+  printf 'agstew: previous command, not run (press Up to edit it): %s
+' "$AGSTEW_RESTORE_PREFILL"
+  unset AGSTEW_RESTORE_PREFILL
+fi
+if [ -n "$AGSTEW_RESTORE_RUN" ]; then
+  _agstew_restore_cmd="$AGSTEW_RESTORE_RUN"
+  unset AGSTEW_RESTORE_RUN
+  history -s "$_agstew_restore_cmd"
+  eval "$_agstew_restore_cmd"
+  unset _agstew_restore_cmd
+fi
+"#;
+    std::fs::write(&rc, body)?;
+    Ok(rc)
 }
 
 /// Build the `PATH` value injected into `agstew` child PTYs:
@@ -143,6 +192,16 @@ pub fn session_start_hook_json(registry: &AgentRegistry, agent: &str) -> String 
         .resolve(agent)
         .and_then(|a| a.render_hook_output("session-start", ctx.as_ref()))
         .unwrap_or_else(|| "{}".to_string())
+}
+
+/// Per-prompt hook payload for `agent` (`agstew hook user-prompt-submit`): the agent's JSON
+/// carrying the delegation reminder in Main's pane; `None` for a worker, outside agstew, or an
+/// agent without a per-prompt hook.
+pub fn user_prompt_submit_hook_output(registry: &AgentRegistry, agent: &str) -> Option<String> {
+    let ctx = TaskSessionEnv::from_process_env()?;
+    registry
+        .resolve(agent)?
+        .render_hook_output("user-prompt-submit", Some(&ctx))
 }
 
 /// Locate the real underlying CLI binary in `PATH`, skipping our own `shims` directory.

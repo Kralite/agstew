@@ -62,7 +62,24 @@ const VALUE_FLAGS: &[&str] = &[
     "--prompt-interactive",
     "--system-prompt",
     "--sys-ctx",
+    "--session-id",
+    "--resume",
+    "--conversation",
+    "--resume-session",
 ];
+
+/// Each agent's way of naming the session it resumes, and the variable through which it tells
+/// the commands it runs its session id (the real agents' contract; `opencode` has none).
+fn session_contract(agent: &str, args: &[String]) -> Option<(&'static str, Option<String>)> {
+    let after = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    match agent {
+        "claude" => Some(("CLAUDE_CODE_SESSION_ID", after("--resume").or_else(|| after("--session-id")))),
+        "codex" => Some(("CODEX_THREAD_ID", after("resume"))),
+        "agy" => Some(("ANTIGRAVITY_CONVERSATION_ID", after("--conversation"))),
+        "mybot" => Some(("MYBOT_SESSION", after("--resume-session"))),
+        _ => None,
+    }
+}
 const PASSTHROUGH: &[&str] = &["--help", "-h", "--version", "-V", "mcp", "auth", "login", "logout", "models", "config"];
 
 fn parse_hex(s: &str) -> Option<Vec<u8>> {
@@ -118,6 +135,11 @@ fn initial_prompt(args: &[String]) -> Option<String> {
             i += 2;
             continue;
         }
+        if a == "resume" && positional.is_none() {
+            // `codex resume <id>`: a subcommand, not the prompt.
+            i += 2;
+            continue;
+        }
         if positional.is_none() && !a.starts_with('-') {
             positional = Some(a.to_string());
         }
@@ -129,6 +151,12 @@ fn initial_prompt(args: &[String]) -> Option<String> {
 pub fn run(agent: &str, args: &[String]) -> i32 {
     record_invocation(agent, args);
     let tag = format!("[fake:{agent}]");
+    // Like the real agent: the commands it runs (tool calls) see its session id.
+    let session = session_contract(agent, args).map(|(var, resumed)| {
+        let id = resumed.unwrap_or_else(|| format!("fake-{agent}-{}", std::process::id()));
+        std::env::set_var(var, &id);
+        id
+    });
 
     if args.first().is_some_and(|a| PASSTHROUGH.contains(&a.as_str()))
         || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
@@ -184,6 +212,9 @@ pub fn run(agent: &str, args: &[String]) -> i32 {
         tx,
         tty,
     };
+    if let Some(id) = &session {
+        me.say(&format!("SESSION {id}"));
+    }
     me.say(&format!(
         "READY task={} role={} parent={}",
         std::env::var("AGSTEW_TASK_ID").unwrap_or_default(),

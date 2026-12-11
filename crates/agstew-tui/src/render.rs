@@ -359,6 +359,10 @@ pub struct UiPreferences {
     /// Mirror of `DaemonSettings::notifications_enabled`: off hides every marker (tabs, cards,
     /// the bell's count) and shows a muted bell.
     pub notifications_enabled: bool,
+    /// Mirror of `DaemonSettings::save_screen_history`.
+    pub save_screen_history: bool,
+    /// Mirror of `DaemonSettings::delegation_reminder`.
+    pub delegation_reminder: bool,
 }
 
 impl Default for UiPreferences {
@@ -369,6 +373,8 @@ impl Default for UiPreferences {
             auto_copy_selection: true,
             pin_new_tasks: true,
             notifications_enabled: true,
+            save_screen_history: true,
+            delegation_reminder: true,
         }
     }
 }
@@ -432,6 +438,8 @@ impl NotifPanel {
 #[derive(Debug, Clone)]
 pub enum PromptModal {
     Keybindings,
+    /// After a reboot: restore the session the previous daemon left (shown at start).
+    Restore(RestorePanel),
     /// Notification center (`m` / F3 / click 🔔).
     Notifications(NotifPanel),
     /// Multi-page session layout overview with drag-and-drop arrangement.
@@ -469,6 +477,206 @@ pub enum PromptModal {
         /// 0 title, 1 agent, 2 command/prompt, 3 use-worktree, 4 worktree name, 5 pin.
         active_field: usize,
     },
+}
+
+/// The restore dialog: every WorkGroup / task of the saved session, each with a checkbox.
+#[derive(Debug, Clone)]
+pub struct RestorePanel {
+    pub snapshot: agstew_proto::RestorableSnapshot,
+    /// Checked task ids (a group is restored with its Main when any of its tasks is checked).
+    pub checked: std::collections::HashSet<TaskId>,
+    /// Row under the cursor (see [`RestorePanel::rows`]).
+    pub cursor: usize,
+}
+
+/// One row of the restore dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreRow {
+    Group(usize),
+    Task(usize, usize),
+}
+
+impl RestorePanel {
+    pub fn new(snapshot: agstew_proto::RestorableSnapshot) -> Self {
+        let checked = snapshot
+            .groups
+            .iter()
+            .filter(|g| g.conflict.is_none())
+            .flat_map(|g| g.tasks.iter().map(|t| t.id.clone()))
+            .collect();
+        Self { snapshot, checked, cursor: 0 }
+    }
+
+    pub fn rows(&self) -> Vec<RestoreRow> {
+        let mut out = Vec::new();
+        for (gi, g) in self.snapshot.groups.iter().enumerate() {
+            out.push(RestoreRow::Group(gi));
+            for ti in 0..g.tasks.len() {
+                out.push(RestoreRow::Task(gi, ti));
+            }
+        }
+        out
+    }
+
+    fn group_checked(&self, gi: usize) -> bool {
+        self.snapshot.groups[gi].tasks.iter().any(|t| self.checked.contains(&t.id))
+    }
+
+    /// Space on the cursor row: a group (or its Main) toggles the whole group; a worker only
+    /// itself (checking a worker checks its group's Main too).
+    pub fn toggle(&mut self) {
+        let Some(row) = self.rows().get(self.cursor).copied() else { return };
+        let (gi, ti) = match row {
+            RestoreRow::Group(gi) => (gi, None),
+            RestoreRow::Task(gi, ti) => (gi, Some(ti)),
+        };
+        let g = &self.snapshot.groups[gi];
+        if g.conflict.is_some() {
+            return;
+        }
+        let main = g.tasks.iter().find(|t| t.role == agstew_proto::TaskRole::Steward).map(|t| t.id.clone());
+        match ti.map(|ti| &g.tasks[ti]) {
+            Some(t) if t.role != agstew_proto::TaskRole::Steward => {
+                if !self.checked.remove(&t.id) {
+                    self.checked.insert(t.id.clone());
+                    if let Some(m) = main {
+                        self.checked.insert(m);
+                    }
+                }
+            }
+            _ => {
+                let on = !self.group_checked(gi);
+                for t in &g.tasks {
+                    if on {
+                        self.checked.insert(t.id.clone());
+                    } else {
+                        self.checked.remove(&t.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `a`: everything (that can be restored) or nothing.
+    pub fn toggle_all(&mut self) {
+        let all = RestorePanel::new(self.snapshot.clone()).checked;
+        self.checked = if self.checked == all { Default::default() } else { all };
+    }
+
+    /// The `RestoreSnapshot` task filter: `None` restores everything.
+    pub fn selection(&self) -> Option<Vec<TaskId>> {
+        let total: usize = self.snapshot.groups.iter().map(|g| g.tasks.len()).sum();
+        if self.checked.len() == total {
+            return None;
+        }
+        let mut ids: Vec<TaskId> = self.checked.iter().cloned().collect();
+        ids.sort();
+        Some(ids)
+    }
+
+    fn is_checked(&self, row: RestoreRow) -> bool {
+        match row {
+            RestoreRow::Group(gi) => self.group_checked(gi),
+            RestoreRow::Task(gi, ti) => self.checked.contains(&self.snapshot.groups[gi].tasks[ti].id),
+        }
+    }
+}
+
+/// The restore dialog's title: a deliberate stop reads differently from a lost session.
+pub fn restore_title(ended_by: agstew_proto::SessionEnd) -> &'static str {
+    match ended_by {
+        agstew_proto::SessionEnd::Stop => " Restore the session you stopped with `agstew stop`? ",
+        agstew_proto::SessionEnd::Restart => " Restore the session you closed with `agstew restart`? ",
+        _ => " Restore the session from before the restart? ",
+    }
+}
+
+fn render_restore(frame: &mut Frame, area: Rect, panel: &RestorePanel) {
+    let rows = panel.rows();
+    let popup_w = 120.min(area.width.saturating_sub(4));
+    let popup_h = (rows.len() as u16 + 8).min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(popup_w) / 2,
+        y: area.y + area.height.saturating_sub(popup_h) / 2,
+        width: popup_w,
+        height: popup_h,
+    };
+    paint_floating_surface(frame, area, popup, true);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(surface_style())
+        .border_style(Style::default().fg(th().accent).bg(th().surface_bg))
+        .title(Span::styled(
+            restore_title(panel.snapshot.ended_by),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let w = inner.width as usize;
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_str(&panel.snapshot.origin, w),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            truncate_str(
+                &format!(
+                    "agstew {} left these WorkGroups. Agents resume their own sessions; shells replay their screens.",
+                    panel.snapshot.agstew_version
+                ),
+                w,
+            ),
+            Style::default().fg(th().muted),
+        )),
+        Line::from(""),
+    ];
+    // Keep the cursor row visible.
+    let list_h = inner.height.saturating_sub(5) as usize;
+    let skip = panel.cursor.saturating_sub(list_h.saturating_sub(1));
+    for (i, row) in rows.iter().enumerate().skip(skip).take(list_h) {
+        let mark = if panel.is_checked(*row) { "[x]" } else { "[ ]" };
+        let text = match *row {
+            RestoreRow::Group(gi) => {
+                let g = &panel.snapshot.groups[gi];
+                let mut t = format!("{mark} {}  {}  {}", g.id, g.name, g.dir);
+                if let Some(c) = &g.conflict {
+                    t = format!("    {}  {}  ({c})", g.id, g.name);
+                }
+                t
+            }
+            RestoreRow::Task(gi, ti) => {
+                let t = &panel.snapshot.groups[gi].tasks[ti];
+                format!(
+                    "    {mark} {:<4} {:<22} {:<12} {}{}",
+                    short_task_id(&t.id),
+                    truncate_str(&t.title, 22),
+                    t.agent_label.as_deref().unwrap_or("shell"),
+                    t.plan,
+                    if t.worktree_missing { "  (worktree gone)" } else { "" }
+                )
+            }
+        };
+        let mut style = match row {
+            RestoreRow::Group(_) => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            RestoreRow::Task(..) => Style::default().fg(Color::Gray),
+        };
+        if i == panel.cursor {
+            style = style.bg(th().accent_soft).fg(Color::Black);
+        }
+        lines.push(Line::from(Span::styled(truncate_str(&text, w), style)));
+    }
+    let footer_y = inner.y + inner.height.saturating_sub(1);
+    frame.render_widget(Paragraph::new(lines), Rect { height: inner.height.saturating_sub(1), ..inner });
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_str(
+                "Enter restore checked · Space toggle · a all/none · d don't restore (archive) · Esc later (`agstew resume`)",
+                w,
+            ),
+            Style::default().fg(th().accent),
+        )),
+        Rect { y: footer_y, height: 1, ..inner },
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -776,6 +984,7 @@ pub fn draw_workspace(frame: &mut Frame, view: &RenderView<'_>) -> HitMap {
         Some(PromptModal::Notifications(panel)) => {
             render_notifications(frame, area, panel, view, &mut hit);
         }
+        Some(PromptModal::Restore(panel)) => render_restore(frame, area, panel),
         Some(modal) => render_modal(frame, area, modal, view.prefs, &mut hit),
         None => {}
     }
@@ -796,7 +1005,7 @@ pub const TAB_UNSEEN_DOT: &str = " ●";
 /// `" agstew "` when the longer label would leave too little room for the group tabs and `[+]`
 /// (`tabs_w`, gaps included) within `avail` columns.
 pub fn brand_label(avail: u16, tabs_w: u16) -> String {
-    let long = format!(" agstew v{} ", env!("CARGO_PKG_VERSION"));
+    let long = format!(" agstew v{} ", agstew_proto::build_version());
     if display_width(&long) as u16 + 1 + tabs_w <= avail {
         long
     } else {
@@ -1182,6 +1391,8 @@ fn render_single_card(
     );
 
     let (status_tag, status_color) = match task.status {
+        // Restored after a reboot and not used since: say so instead of a fake state.
+        _ if task.restored.is_some() && task.status != TaskStatus::Running => ("↻ RESTORED", Color::Cyan),
         TaskStatus::Running => ("▶ RUN", Color::Green),
         TaskStatus::Idle => ("● IDLE", th().accent),
         TaskStatus::Blocked => ("▲ BLOCK", Color::LightRed),
@@ -1368,8 +1579,12 @@ fn render_single_card(
         // Row 4 inside box: the latest command / activity summary (blank when there is none,
         // so the card keeps its height).
         if body_rect.height >= 3 {
+            let summary = match &task.restored {
+                Some(note) if task.status != TaskStatus::Running => note.detail.as_str(),
+                _ => task.summary.as_str(),
+            };
             lines.push(Line::from(Span::styled(
-                truncate_str(&task.summary, inner.width as usize),
+                truncate_str(summary, inner.width as usize),
                 Style::default().fg(Color::Gray),
             )));
         }
@@ -2932,7 +3147,7 @@ fn render_modal(
         }
         PromptModal::Settings { .. } => (
             74.min(area.width.saturating_sub(4)),
-            15.min(area.height.saturating_sub(2)),
+            16.min(area.height.saturating_sub(2)),
         ),
         PromptModal::ConfirmClose { target, .. } => {
             let extra = match target {
@@ -3141,6 +3356,14 @@ fn render_modal(
                     "Notifications                      < {} >",
                     if prefs.notifications_enabled { "On" } else { "Off" }
                 ),
+                format!(
+                    "Save Screen History (for reboots)  < {} >",
+                    if prefs.save_screen_history { "On" } else { "Off" }
+                ),
+                format!(
+                    "Main: Delegation Reminder Per Turn < {} >",
+                    if prefs.delegation_reminder { "On" } else { "Off" }
+                ),
                 "Clear Active Text Selection        [ Enter ]".to_string(),
             ];
 
@@ -3257,6 +3480,7 @@ fn render_modal(
         }
         PromptModal::ConfirmClose { .. } => unreachable!("handled above"),
         PromptModal::PageLayout => unreachable!("rendered by render_page_layout"),
+        PromptModal::Restore(_) => unreachable!("rendered by render_restore"),
         PromptModal::Notifications(_) => unreachable!("rendered by render_notifications"),
     };
 
@@ -3625,6 +3849,8 @@ mod tests {
                     waiting_on_mailbox: true,
                     exit_code: None,
                     created_at_ms: 0,
+                    agent_session: None,
+                    restored: None,
                 },
                 TaskInfo {
                     id: "t2".into(),
@@ -3646,6 +3872,8 @@ mod tests {
                     waiting_on_mailbox: false,
                     exit_code: None,
                     created_at_ms: 0,
+                    agent_session: None,
+                    restored: None,
                 },
                 TaskInfo {
                     id: "t3".into(),
@@ -3667,6 +3895,8 @@ mod tests {
                     waiting_on_mailbox: false,
                     exit_code: None,
                     created_at_ms: 0,
+                    agent_session: None,
+                    restored: None,
                 },
             ],
             card_grid: CardGridLayout {
@@ -3747,6 +3977,8 @@ mod tests {
             waiting_on_mailbox: false,
             exit_code: None,
             created_at_ms: 0,
+            agent_session: None,
+            restored: None,
         });
         group_with_preview.card_grid.rows[1].push("t4".into());
         group_with_preview.preview_task_id = Some("t4".into());
@@ -4407,7 +4639,7 @@ mod tests {
 
     #[test]
     fn brand_shows_the_version_only_when_the_group_tabs_still_fit() {
-        let version = format!(" agstew v{} ", env!("CARGO_PKG_VERSION"));
+        let version = format!(" agstew v{} ", agstew_proto::build_version());
         let mut g2 = sample_group();
         g2.id = "g2".into();
         g2.name = "second-group".into();

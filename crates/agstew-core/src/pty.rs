@@ -31,6 +31,71 @@ struct PtyState {
     log_ring: PlainTextLogRing,
     rows: u16,
     cols: u16,
+    /// Raw output kept for the reboot snapshot (`None` = screen history saving is off).
+    history: Option<HistoryRing>,
+}
+
+/// Upper bound of the raw output kept per session for the reboot snapshot.
+pub const HISTORY_RING_MAX: usize = 2 * 1024 * 1024;
+
+/// The most recent raw PTY output (with ANSI), oldest bytes dropped first: what a session had
+/// put on screen, replayed after a reboot.
+#[derive(Default)]
+struct HistoryRing {
+    bytes: std::collections::VecDeque<u8>,
+    /// Bumped on every change, so the snapshot writer rewrites only sessions that changed.
+    generation: u64,
+    /// Older bytes were dropped: the first (partial) line is not exported.
+    truncated: bool,
+}
+
+impl HistoryRing {
+    fn push(&mut self, data: &[u8]) {
+        self.bytes.extend(data);
+        if self.bytes.len() > HISTORY_RING_MAX {
+            let excess = self.bytes.len() - HISTORY_RING_MAX;
+            self.bytes.drain(..excess);
+            self.truncated = true;
+        }
+        self.generation += 1;
+    }
+
+    /// At most the last `max` bytes, starting at a line boundary when anything was cut.
+    fn export(&self, max: usize) -> Vec<u8> {
+        let len = self.bytes.len();
+        let start = len.saturating_sub(max);
+        let mut out: Vec<u8> = self.bytes.range(start..).copied().collect();
+        if start > 0 || self.truncated {
+            match out.iter().position(|&b| b == b'\n') {
+                Some(nl) => {
+                    out.drain(..=nl);
+                }
+                None => out.clear(),
+            }
+        }
+        out
+    }
+}
+
+/// Extra options for [`PtySession::spawn`].
+#[derive(Debug, Clone, Default)]
+pub struct SpawnExtras {
+    /// Environment variables removed from the child (e.g. an agent session id the daemon
+    /// itself inherited, which must not leak into every pane).
+    pub env_remove: Vec<String>,
+    /// Keep raw output for the reboot snapshot.
+    pub keep_history: bool,
+    /// Output to put on screen before the program starts (display only, never input): a
+    /// session's saved history after a reboot, followed by a banner line.
+    pub replay: Option<(Vec<u8>, String)>,
+}
+
+/// The process in the foreground of a PTY (not the shell / program agstew started there).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundProcess {
+    pub pid: u32,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
 }
 
 /// Everything needed to re-attach a live PTY in a re-exec'd daemon (`agstew restart`).
@@ -155,6 +220,59 @@ pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Command line of a live process (macOS `KERN_PROCARGS2`, Linux `/proc/<pid>/cmdline`).
+pub fn process_argv(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut size = buf.len();
+        // SAFETY: `buf` is a writable buffer of `size` bytes; the mib names one process.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
+            return None;
+        }
+        buf.truncate(size);
+        let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
+        let mut rest = &buf[4..];
+        // Skip the executable path and the NUL padding after it.
+        let end = rest.iter().position(|&b| b == 0)?;
+        rest = &rest[end..];
+        let start = rest.iter().position(|&b| b != 0)?;
+        rest = &rest[start..];
+        let argv: Vec<String> = rest
+            .split(|&b| b == 0)
+            .take(argc)
+            .map(|a| String::from_utf8_lossy(a).to_string())
+            .collect();
+        Some(argv)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(
+            raw.split(|&b| b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).to_string())
+                .collect(),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 impl PtySession {
     /// Live working directory of the process running in this PTY (follows `cd`).
     pub fn current_dir(&self) -> Option<std::path::PathBuf> {
@@ -171,6 +289,7 @@ impl PtySession {
         cols: u16,
         log_capacity: usize,
         is_steward_shell: bool,
+        extras: &SpawnExtras,
         on_exit: F,
     ) -> Result<Arc<Self>>
     where
@@ -195,8 +314,43 @@ impl PtySession {
         }
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
+        for k in &extras.env_remove {
+            cmd.env_remove(k);
+        }
         for (k, v) in envs {
             cmd.env(k, v);
+        }
+
+        // Saved history goes on screen before the program can print anything.
+        let mut parser = vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES);
+        let mut log_ring = PlainTextLogRing::new(log_capacity);
+        let mut history = extras.keep_history.then(HistoryRing::default);
+        if let Some((saved, banner)) = &extras.replay {
+            let mut shown = saved.clone();
+            parser.process(saved);
+            if parser.screen().alternate_screen() {
+                // A full-screen program was open: leave its screen, as it is gone.
+                shown.extend_from_slice(b"\x1b[?1049l");
+                parser.process(b"\x1b[?1049l");
+            }
+            let mut tail = b"\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l".to_vec();
+            if parser.screen().cursor_position().1 > 0 {
+                tail.extend_from_slice(b"\r\n");
+            }
+            tail.extend_from_slice(banner.as_bytes());
+            tail.extend_from_slice(b"\r\n");
+            parser.process(&tail);
+            shown.extend_from_slice(&tail);
+            // The plain log also holds what a full-screen program drew: start the banner on a
+            // line of its own there too.
+            log_ring.push_bytes(saved);
+            if !saved.ends_with(b"\n") {
+                log_ring.push_bytes(b"\r\n");
+            }
+            log_ring.push_bytes(&shown[saved.len()..]);
+            if let Some(h) = history.as_mut() {
+                h.push(&shown);
+            }
         }
 
         let child = pair
@@ -215,7 +369,6 @@ impl PtySession {
         let master_fd = dup_cloexec(raw)?;
         drop(pair.master);
 
-        let parser = vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES);
         let boot_ms = now_ms();
         // Workers start active immediately; interactive Steward shell starts idle during initial prompt draw
         let initial_activity = if is_steward_shell { 0 } else { boot_ms };
@@ -225,7 +378,8 @@ impl PtySession {
             child_pid,
             (rows, cols),
             parser,
-            PlainTextLogRing::new(log_capacity),
+            log_ring,
+            history,
             boot_ms,
             initial_activity,
             u64::from(!is_steward_shell),
@@ -238,6 +392,7 @@ impl PtySession {
         task_id: TaskId,
         h: PtyHandoff,
         log_capacity: usize,
+        history_seed: Option<Vec<u8>>,
         on_exit: F,
     ) -> Result<Arc<Self>>
     where
@@ -257,6 +412,11 @@ impl PtySession {
             (h.rows, h.cols),
             parser,
             ring,
+            history_seed.map(|seed| {
+                let mut r = HistoryRing::default();
+                r.push(&seed);
+                r
+            }),
             h.spawned_at_ms,
             h.last_activity_ms,
             h.has_user_interaction,
@@ -304,6 +464,7 @@ impl PtySession {
         (rows, cols): (u16, u16),
         parser: vt100::Parser,
         log_ring: PlainTextLogRing,
+        history: Option<HistoryRing>,
         boot_ms: u64,
         initial_activity: u64,
         interacted: u64,
@@ -320,6 +481,7 @@ impl PtySession {
             log_ring,
             rows,
             cols,
+            history,
         }));
         let last_activity_ms = Arc::new(AtomicU64::new(initial_activity));
         let has_user_interaction = Arc::new(AtomicU64::new(interacted));
@@ -356,6 +518,9 @@ impl PtySession {
                             if let Ok(mut guard) = reader_state.lock() {
                                 guard.parser.process(&buf[..n]);
                                 guard.log_ring.push_bytes(&buf[..n]);
+                                if let Some(h) = guard.history.as_mut() {
+                                    h.push(&buf[..n]);
+                                }
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -377,6 +542,54 @@ impl PtySession {
         }
 
         Ok(session)
+    }
+
+    /// Generation of the saved raw output (`None` when history saving is off).
+    pub fn history_generation(&self) -> Option<u64> {
+        self.state.lock().ok()?.history.as_ref().map(|h| h.generation)
+    }
+
+    /// The last `max` bytes of raw output (from a line start), or `None` when not kept.
+    pub fn history_bytes(&self, max: usize) -> Option<Vec<u8>> {
+        self.state.lock().ok()?.history.as_ref().map(|h| h.export(max))
+    }
+
+    /// Turn keeping raw output on or off (off drops what was kept).
+    pub fn set_keep_history(&self, on: bool) {
+        if let Ok(mut g) = self.state.lock() {
+            match (on, g.history.is_some()) {
+                (true, false) => g.history = Some(HistoryRing::default()),
+                (false, true) => g.history = None,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
+    }
+
+    /// The process group in the foreground of the terminal when it is not the program agstew
+    /// started (e.g. `vim` run from the shell): its command line and working directory.
+    pub fn foreground_process(&self) -> Option<ForegroundProcess> {
+        // SAFETY: tcgetpgrp on our own PTY master descriptor.
+        let pgrp = unsafe { libc::tcgetpgrp(self.master_fd.as_raw_fd()) };
+        if pgrp <= 0 {
+            return None;
+        }
+        let pid = pgrp as u32;
+        if Some(pid) == self.child_pid {
+            return None;
+        }
+        let argv = process_argv(pid)?;
+        if argv.is_empty() {
+            return None;
+        }
+        Some(ForegroundProcess {
+            pid,
+            argv,
+            cwd: process_cwd(pid).map(|p| p.to_string_lossy().to_string()),
+        })
     }
 
     fn set_winsize(&self, rows: u16, cols: u16) {
@@ -649,6 +862,27 @@ fn convert_color(color: vt100::Color) -> TermColor {
 
 #[cfg(test)]
 mod cwd_tests {
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn process_argv_reads_own_command_line() {
+        let argv = super::process_argv(std::process::id()).expect("own argv");
+        let want: Vec<String> = std::env::args().collect();
+        assert_eq!(argv, want);
+    }
+
+    #[test]
+    fn history_ring_drops_oldest_and_exports_from_a_line_start() {
+        let mut r = super::HistoryRing::default();
+        r.push(b"one\ntwo\nthree\n");
+        assert_eq!(r.export(100), b"one\ntwo\nthree\n");
+        assert_eq!(r.export(8), b"three\n");
+        let big = vec![b'x'; super::HISTORY_RING_MAX];
+        r.push(&big);
+        r.push(b"\nlast\n");
+        assert!(r.truncated);
+        assert_eq!(r.export(usize::MAX), b"last\n");
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn process_cwd_reads_live_directory() {

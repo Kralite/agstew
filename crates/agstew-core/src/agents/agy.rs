@@ -133,8 +133,9 @@ impl AgentAdapter for AgyAdapter {
                     "[agstew worker · agy] group={} task={} parent={parent}\n\
                      1. {}\n\
                      2. Update your card via `agstew card --status working --summary \"...\"`.\n\
-                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"`, then launch `agstew wait` as an Antigravity Background Task (`WaitMsBeforeAsync: 500`) so Reactive Wakeup wakes you when {parent} replies.",
-                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE
+                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"`, then launch `agstew wait` as an Antigravity Background Task (`WaitMsBeforeAsync: 500`) so Reactive Wakeup wakes you when {parent} replies.\n\
+                     4. {}",
+                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE, super::worker_long_wait_rule(super::LONG_WAIT_HOW_AGY)
                 )
             }
         }
@@ -157,6 +158,7 @@ impl AgentAdapter for AgyAdapter {
         Ok(LaunchPlan {
             command,
             extra_envs: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -217,6 +219,14 @@ impl AgentAdapter for AgyAdapter {
                 .to_string(),
             ),
         }
+    }
+
+    fn session_id_env(&self) -> Option<&str> {
+        Some("ANTIGRAVITY_CONVERSATION_ID")
+    }
+
+    fn resume_args(&self, session_id: &str) -> Option<Vec<String>> {
+        Some(vec!["--conversation".to_string(), session_id.to_string()])
     }
 
     fn resolve_submit_key(&self, home_dir: &Path) -> String {

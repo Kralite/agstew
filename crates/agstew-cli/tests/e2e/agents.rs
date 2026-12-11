@@ -374,6 +374,7 @@ pub fn card_labels_are_friendly_names_with_custom_id_fallback() {
             summary: None,
             agent_id: Some(agent_id.to_string()),
             agent_pid: None,
+            agent_session: None,
         });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

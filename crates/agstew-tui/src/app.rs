@@ -4,7 +4,7 @@ use crate::text_input::TextInput;
 use crate::render::{
     card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, rect_contains, ConfirmCloseTarget, ContextAction,
     ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, NotifPanel, PromptModal,
-    ResizeHandle, ResizeKind,
+    ResizeHandle, ResizeKind, RestorePanel,
     RenderView, UiPreferences, AGENT_CHOICES,
 };
 use agstew_proto::{
@@ -97,6 +97,9 @@ pub struct TuiApp {
     /// (recorded in `refused`) instead of being sent.
     read_only: bool,
     refused: Vec<String>,
+    /// Directory for the first WorkGroup, created once the restore dialog is answered without
+    /// restoring anything (it is asked before a fresh daemon gets its default group).
+    deferred_first_group: Option<String>,
 }
 
 impl TuiApp {
@@ -120,9 +123,29 @@ impl TuiApp {
             set_theme(&settings.theme);
             prefs.pin_new_tasks = settings.pin_new_tasks;
             prefs.notifications_enabled = settings.notifications_enabled;
+            prefs.save_screen_history = settings.save_screen_history;
+            prefs.delegation_reminder = settings.delegation_reminder;
         }
 
         let mut groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
+        // After a reboot: ask before anything is created (a first WorkGroup would take `g1`).
+        let mut restore_modal = None;
+        let mut deferred_first_group = None;
+        if groups.is_empty() && !read_only && !passive {
+            if let Ok(RpcResponse::Restorable { snapshot: Some(snap), .. }) =
+                client.request_raw(&RpcRequest::ListRestorable).await
+            {
+                if !snap.groups.is_empty() {
+                    restore_modal = Some(PromptModal::Restore(RestorePanel::new(snap)));
+                }
+            }
+        }
+        let initial_dir = if restore_modal.is_some() {
+            deferred_first_group = initial_dir;
+            None
+        } else {
+            initial_dir
+        };
         if let (true, false, Some(initial_dir)) = (groups.is_empty(), read_only, initial_dir) {
             let default_name = Path::new(&initial_dir)
                 .file_name()
@@ -167,13 +190,14 @@ impl TuiApp {
             resize_drag: None,
             drag_can_move: false,
             prefix_armed: false,
-            modal: None,
+            modal: restore_modal,
             context_menu: None,
             status_notice: None,
             should_quit: false,
             passive,
             read_only,
             refused: Vec::new(),
+            deferred_first_group,
         })
     }
 
@@ -1188,6 +1212,38 @@ impl TuiApp {
             return Ok(());
         }
 
+        if let PromptModal::Restore(mut panel) = modal {
+            let rows = panel.rows().len();
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => panel.cursor = panel.cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => panel.cursor = (panel.cursor + 1).min(rows.saturating_sub(1)),
+                KeyCode::Char(' ') => panel.toggle(),
+                KeyCode::Char('a') => panel.toggle_all(),
+                KeyCode::Enter => {
+                    if panel.checked.is_empty() {
+                        self.status_notice = Some("Nothing checked: Space checks a task, `d` declines".into());
+                    } else {
+                        self.restore_snapshot(panel.selection()).await;
+                        return Ok(());
+                    }
+                }
+                KeyCode::Char('d') => {
+                    let _ = self.rpc(&RpcRequest::DiscardRestorable).await;
+                    self.status_notice = Some("Not restored: the saved session was archived in ~/.agstew/state/archive/".into());
+                    self.create_deferred_first_group().await;
+                    return Ok(());
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.status_notice = Some("Not restored now: `agstew resume` restores it later".into());
+                    self.create_deferred_first_group().await;
+                    return Ok(());
+                }
+                _ => {}
+            }
+            self.modal = Some(PromptModal::Restore(panel));
+            return Ok(());
+        }
+
         if let PromptModal::Notifications(_) = modal {
             self.modal = Some(modal);
             self.handle_notifications_key(key).await;
@@ -1363,6 +1419,7 @@ impl TuiApp {
                                     summary: None,
                                     agent_id: None,
                                     agent_pid: None,
+                                    agent_session: None,
                                 }))
                                 .await;
                         }
@@ -1486,6 +1543,7 @@ impl TuiApp {
                     | PromptModal::Notifications(_)
                     | PromptModal::Settings { .. }
                     | PromptModal::ConfirmClose { .. }
+                    | PromptModal::Restore(_)
                     | PromptModal::PageLayout => {}
                 }
                 return Ok(());
@@ -1548,6 +1606,8 @@ impl TuiApp {
                         pin_new_tasks: None,
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: None,
                     })
                     .await;
             }
@@ -1570,6 +1630,8 @@ impl TuiApp {
                         pin_new_tasks: None,
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: None,
                     })
                     .await;
             }
@@ -1592,11 +1654,61 @@ impl TuiApp {
                         pin_new_tasks: Some(self.prefs.pin_new_tasks),
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: None,
                     })
                     .await;
             }
             5 => self.set_notifications_enabled(!self.prefs.notifications_enabled).await,
             6 => {
+                let on = !self.prefs.save_screen_history;
+                if let Some(RpcResponse::Settings { settings }) = self
+                    .rpc(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: None,
+                        blocked_escalation_ms: None,
+                        notifications_enabled: None,
+                        save_screen_history: Some(on),
+                        delegation_reminder: None,
+                    })
+                    .await
+                {
+                    self.prefs.save_screen_history = settings.save_screen_history;
+                    self.status_notice = Some(if on {
+                        "Screen history is saved for a restore after a reboot (~/.agstew/state, 0600)".into()
+                    } else {
+                        "Screen history is no longer saved; what was saved is deleted".into()
+                    });
+                }
+            }
+            7 => {
+                let on = !self.prefs.delegation_reminder;
+                if let Some(RpcResponse::Settings { settings }) = self
+                    .rpc(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: None,
+                        blocked_escalation_ms: None,
+                        notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: Some(on),
+                    })
+                    .await
+                {
+                    self.prefs.delegation_reminder = settings.delegation_reminder;
+                    self.status_notice = Some(if settings.delegation_reminder {
+                        "Main gets a one-line delegation reminder with every prompt (where its agent has a per-prompt hook)".into()
+                    } else {
+                        "No per-turn delegation reminder for Main (its guide still has the rule)".into()
+                    });
+                }
+            }
+            8 => {
                 self.selection = None;
                 self.status_notice = Some("Selection cleared".to_string());
             }
@@ -1616,6 +1728,8 @@ impl TuiApp {
                 pin_new_tasks: None,
                 blocked_escalation_ms: None,
                 notifications_enabled: Some(on),
+                save_screen_history: None,
+                delegation_reminder: None,
             })
             .await;
         if let Some(RpcResponse::Settings { settings }) = resp {
@@ -2991,6 +3105,69 @@ impl TuiApp {
     }
 }
 
+impl TuiApp {
+    /// Restore the reboot snapshot (all, or the checked tasks), then show the first group.
+    async fn restore_snapshot(&mut self, task_ids: Option<Vec<TaskId>>) {
+        let resp = self
+            .rpc(&RpcRequest::RestoreSnapshot {
+                group_ids: None,
+                task_ids,
+                rows: None,
+                cols: None,
+            })
+            .await;
+        if let Some(RpcResponse::Restored { groups, notes }) = resp {
+            let tasks: usize = groups.iter().map(|g| g.tasks.len()).sum();
+            let mut msg = format!("Restored {} WorkGroup(s), {tasks} task(s)", groups.len());
+            if !notes.is_empty() {
+                msg.push_str(&format!(" · {} note(s) on the cards and in the notification center", notes.len()));
+            }
+            self.status_notice = Some(msg);
+        }
+        if let Ok(groups) = Self::fetch_groups(&mut self.client).await {
+            self.groups = groups;
+        }
+        if self.groups.is_empty() {
+            self.create_deferred_first_group().await;
+        } else {
+            self.deferred_first_group = None;
+            self.active_group_idx = 0;
+            self.selected_task_id = self.groups.first().map(|g| g.steward_id.clone());
+            self.focused_pane_task_id = self.selected_task_id.clone();
+        }
+    }
+
+    /// The first WorkGroup a fresh daemon would have had, once the restore dialog is gone.
+    async fn create_deferred_first_group(&mut self) {
+        let Some(dir) = self.deferred_first_group.take() else { return };
+        if !self.groups.is_empty() {
+            return;
+        }
+        let name = Path::new(&dir)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let _ = self
+            .rpc(&RpcRequest::CreateGroup(CreateGroupParams {
+                name,
+                root_dir: dir,
+                steward_title: None,
+                steward_agent: None,
+                steward_command: None,
+                rows: Some(24),
+                cols: Some(80),
+            }))
+            .await;
+        if let Ok(groups) = Self::fetch_groups(&mut self.client).await {
+            self.groups = groups;
+        }
+        self.active_group_idx = 0;
+        self.selected_task_id = self.groups.first().map(|g| g.steward_id.clone());
+        self.focused_pane_task_id = self.selected_task_id.clone();
+    }
+}
+
 pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
     install_panic_hook(
         "tui",
@@ -3047,7 +3224,7 @@ const SESSION_MIN_RESIZE_HEIGHT: u16 = crate::render::SESSION_MIN_BOX_HEIGHT;
 
 /// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
 /// clear selection).
-const SETTINGS_ROWS: usize = 7;
+const SETTINGS_ROWS: usize = 9;
 
 /// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
 /// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.
@@ -3076,6 +3253,7 @@ fn active_text_input(modal: &mut PromptModal) -> Option<&mut TextInput> {
         | PromptModal::Notifications(_)
         | PromptModal::Settings { .. }
         | PromptModal::ConfirmClose { .. }
+        | PromptModal::Restore(_)
         | PromptModal::PageLayout => None,
     }
 }

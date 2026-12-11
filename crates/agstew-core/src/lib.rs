@@ -6,6 +6,7 @@ pub mod logging;
 pub mod prefs;
 pub mod presets;
 pub mod pty;
+pub mod reboot;
 pub mod shims;
 pub mod worktree;
 

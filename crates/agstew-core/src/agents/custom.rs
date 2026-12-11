@@ -28,6 +28,13 @@ pub struct DeclarativeAgentSpec {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub passthrough_subcommands: Vec<String>,
+    /// Environment variable the agent sets for the commands it runs, holding its session id.
+    #[serde(default)]
+    pub session_id_env: Option<String>,
+    /// Arguments that resume a session after a reboot, `{session_id}` standing for the id
+    /// (e.g. `["--resume", "{session_id}"]`). Empty: restored agents start afresh.
+    #[serde(default)]
+    pub resume_args: Vec<String>,
 }
 
 pub struct DeclarativeAgentAdapter {
@@ -141,6 +148,7 @@ impl AgentAdapter for DeclarativeAgentAdapter {
         Ok(LaunchPlan {
             command,
             extra_envs,
+            ..Default::default()
         })
     }
 
@@ -173,6 +181,23 @@ impl AgentAdapter for DeclarativeAgentAdapter {
         Ok(ShimExecPlan { args, extra_envs })
     }
 
+    fn session_id_env(&self) -> Option<&str> {
+        self.spec.session_id_env.as_deref().filter(|v| !v.trim().is_empty())
+    }
+
+    fn resume_args(&self, session_id: &str) -> Option<Vec<String>> {
+        if self.spec.resume_args.is_empty() {
+            return None;
+        }
+        Some(
+            self.spec
+                .resume_args
+                .iter()
+                .map(|a| a.replace("{session_id}", session_id))
+                .collect(),
+        )
+    }
+
     fn resolve_submit_key(&self, home_dir: &Path) -> String {
         super::submit::check_user_submit_override(&self.spec.id, home_dir)
             .or_else(|| self.spec.submit_key.clone())
@@ -190,6 +215,7 @@ impl AgentAdapter for DeclarativeAgentAdapter {
             injection_strategy: self.injection_strategy().to_string(),
             submit_key: self.resolve_submit_key(&home),
             builtin: false,
+            resume: self.resume_strategy(),
         }
     }
 }
