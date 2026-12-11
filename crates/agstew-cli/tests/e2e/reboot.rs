@@ -316,6 +316,17 @@ pub fn reboot_shell_reopens_safe_programs_and_only_prefills_others() {
                 && snapshot_task(s, b).is_some_and(|t| t["foreground"]["argv"][0].as_str().is_some_and(|a| a.ends_with("sleep")))
         })
     });
+    // The snapshot can name `less` before its screen reached the saved history (the program
+    // started, its first draw not yet saved): wait for the history too, or the crash loses it.
+    for (name, viewer, _, _) in &cases {
+        let scroll = e.runtime_dir().join(format!("state/current/scrollback/{viewer}.bin"));
+        assert!(
+            poll(Duration::from_secs(20), || {
+                String::from_utf8_lossy(&std::fs::read(&scroll).unwrap_or_default()).contains("BEFORE_CONTENT")
+            }),
+            "[{name}] saved history never showed the viewer's screen"
+        );
+    }
     crash(&e);
     for (_, _, _, secs) in &cases {
         assert!(!pgrep(&format!("sleep {secs}")), "the crash should have ended sleep {secs}");
