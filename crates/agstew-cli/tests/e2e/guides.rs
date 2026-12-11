@@ -14,6 +14,7 @@ pub fn tests() -> Vec<Test> {
         claude_resume_gets_the_guide_through_a_session_start_hook,
         steward_guides_carry_the_delegation_rule_workers_do_not,
         claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not,
+        opencode_main_gets_the_reminder_through_a_launch_only_plugin,
     ]
 }
 
@@ -357,4 +358,119 @@ pub fn claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not() {
     assert_eq!(hook(Some((&s, None)), &sock), out, "[hook/on again]");
     std::fs::remove_file(e.home.join(".agstew/settings.json")).unwrap();
     assert_eq!(hook(Some((&s, None)), &gone), out, "[hook/no-daemon] default on");
+}
+
+/// OpenCode: Main's launch config (`OPENCODE_CONFIG_CONTENT`, never opencode's own config
+/// directories) adds an agstew plugin under `<runtime>/context/`; a worker's does not. Run under
+/// node with opencode's plugin hook contract, the plugin adds the reminder to the system prompt
+/// once per request in Main's pane, nothing in a worker's or with the setting off.
+pub fn opencode_main_gets_the_reminder_through_a_launch_only_plugin() {
+    let e = E2e::new("opencode-reminder");
+    let (g, s) = e.group_new("oc", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "worker", "--", "/bin/sh"]);
+    e.send(&s, "OPENCODE_CONFIG_CONTENT='{\"plugin\":[\"user-plugin\"]}' opencode '@print OC_MAIN'");
+    e.wait_log(&s, "\nOC_MAIN");
+    e.send(&w.id, "opencode '@print OC_WORKER'");
+    e.wait_log(&w.id, "\nOC_WORKER");
+    let cfg = |task: &str| -> Value {
+        let inv = e.invocation_for("opencode", task);
+        serde_json::from_str(inv["opencode_config"].as_str().expect("OPENCODE_CONFIG_CONTENT")).unwrap()
+    };
+    let plugin_path = e.runtime_dir().join("context/agstew-opencode-delegation-reminder.js");
+    let plugin_url = format!("file://{}", plugin_path.display());
+    let main = cfg(&s);
+    assert_eq!(
+        main["plugin"],
+        serde_json::json!(["user-plugin", plugin_url]),
+        "[launch/main] the user's plugins kept, ours added once: {main}"
+    );
+    assert!(main["instructions"].is_array(), "[launch/main] guide kept: {main}");
+    let worker = cfg(&w.id);
+    assert!(worker.get("plugin").is_none(), "[launch/worker] no reminder plugin: {worker}");
+    let src = std::fs::read_to_string(&plugin_path).unwrap();
+    assert!(src.contains("\"chat.message\"") && src.contains("\"experimental.chat.system.transform\""), "{src}");
+    assert!(src.contains("hook\", \"user-prompt-submit\", \"--agent\", \"opencode\""), "{src}");
+    // Nothing written to opencode's own (global or project) config directories: the global one
+    // holds only the suite's seeded `tui.json`, the others do not exist.
+    let global: Vec<String> = std::fs::read_dir(e.home.join(".config/opencode"))
+        .map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    assert!(global.iter().all(|f| f == "tui.json"), "~/.config/opencode touched: {global:?}");
+    for dir in [e.home.join(".opencode"), e.project.join(".opencode")] {
+        assert!(!dir.exists(), "{} must not be created", dir.display());
+    }
+
+    // The hook command the plugin runs: the plain line for Main, nothing for a worker.
+    let as_role = |c: &mut std::process::Command, task: &str, parent: Option<&str>| {
+        c.env("AGSTEW_GROUP_ID", &g)
+            .env("AGSTEW_TASK_ID", task)
+            .env("AGSTEW_ROLE", if parent.is_some() { "worker" } else { "steward" });
+        if let Some(p) = parent {
+            c.env("AGSTEW_PARENT_ID", p);
+        }
+    };
+    let hook = |task: &str, parent: Option<&str>| -> String {
+        let mut c = e.cmd();
+        as_role(&mut c, task, parent);
+        let out = c.args(["hook", "user-prompt-submit", "--agent", "opencode"]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert_eq!(hook(&s, None), format!("{REMINDER}\n"), "[hook/main]");
+    assert_eq!(hook(&w.id, Some(&s)), "", "[hook/worker]");
+
+    // The plugin itself, driven the way opencode calls its hooks (needs node on PATH).
+    let node = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p).map(|d| d.join("node")).find(|f| f.is_file())
+    });
+    let Some(node) = node else {
+        eprintln!("opencode_main_gets_the_reminder_through_a_launch_only_plugin: node not on PATH, plugin run skipped");
+        return;
+    };
+    let driver = e.script(
+        "drive-plugin.mjs",
+        r#"const mod = await import(process.argv[2]);
+const hooks = await Object.values(mod)[0]({});
+const turn = async (sid) => {
+  await hooks["chat.message"]({ sessionID: sid }, { message: {}, parts: [] });
+  const a = { system: ["base"] }, b = { system: ["base"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: sid }, a);
+  await hooks["experimental.chat.system.transform"]({ sessionID: sid }, a);
+  await hooks["experimental.chat.system.transform"]({ sessionID: sid }, b);
+  return [a.system, b.system];
+};
+console.log(JSON.stringify([await turn("s1"), await turn("s1")]));
+"#,
+    );
+    let drive = |task: &str, parent: Option<&str>| -> Value {
+        let mut c = std::process::Command::new(&node);
+        c.env_clear();
+        for (k, v) in e.cmd().get_envs() {
+            if let Some(v) = v {
+                c.env(k, v);
+            }
+        }
+        as_role(&mut c, task, parent);
+        let out = c.arg(&driver).arg(&plugin_url).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let once = serde_json::json!(["base", REMINDER]);
+    // One line per request, the same on every turn (never accumulates).
+    assert_eq!(drive(&s, None), serde_json::json!([[once, once], [once, once]]), "[plugin/main]");
+    let none = serde_json::json!(["base"]);
+    assert_eq!(drive(&w.id, Some(&s)), serde_json::json!([[none, none], [none, none]]), "[plugin/worker]");
+    let resp = e.rpc(agstew_proto::RpcRequest::UpdateSettings {
+        idle_threshold_ms: None,
+        group_id: None,
+        preferred_card_rows: None,
+        theme: None,
+        pin_new_tasks: None,
+        blocked_escalation_ms: None,
+        notifications_enabled: None,
+        save_screen_history: None,
+        delegation_reminder: Some(false),
+    });
+    assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
+    assert_eq!(drive(&s, None), serde_json::json!([[none, none], [none, none]]), "[plugin/off]");
 }

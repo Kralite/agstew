@@ -618,12 +618,12 @@ enum HookEvent {
         #[arg(long, default_value = "agy")]
         agent: String,
     },
-    /// Per-prompt hook (Claude Code `UserPromptSubmit`, registered for Main only): prints the
-    /// one-line delegation reminder as `additionalContext` when run in Main's pane and the
+    /// Per-prompt hook (Claude Code `UserPromptSubmit`, the opencode reminder plugin; Main only): prints the
+    /// one-line delegation reminder (Claude: as `additionalContext` JSON; opencode: plain) when run in Main's pane and the
     /// `delegation_reminder` setting is on (TUI Settings, `~/.agstew/settings.json`); prints
     /// nothing for a worker, outside agstew, or when the setting is off
     UserPromptSubmit {
-        /// Agent whose hook format to emit (`claude`)
+        /// Agent whose hook format to emit (`claude` or `opencode`)
         #[arg(long, default_value = "claude")]
         agent: String,
     },
