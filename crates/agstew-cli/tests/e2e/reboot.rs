@@ -241,9 +241,28 @@ pub fn reboot_restores_groups_layout_and_resumes_agent_sessions() {
     assert!(args.iter().any(|a| a == "--append-system-prompt"), "the guide is injected on resume too: {args:?}");
     assert!(!args.iter().any(|a| a == "--session-id"), "{args:?}");
 
-    // opencode cannot resume by id: started afresh, told what the task was.
-    let oc_log = e.wait_log(&oc.id, "restored after the computer restarted");
-    assert!(oc_log.contains("opencode worker"), "{oc_log}");
+    // opencode cannot resume by id: started afresh, told what the task was. Checked on the
+    // prompt it was launched with (the fake agent runs prompt lines as shell commands, so this
+    // prose never shows in its log as such: only bash echoes a failed line, dash does not).
+    let mut oc_prompt = String::new();
+    let ok = poll(Duration::from_secs(20), || {
+        oc_prompt = e
+            .invocations("opencode")
+            .into_iter()
+            .filter(|inv| inv["task_id"] == oc.id.as_str())
+            .filter_map(|inv| {
+                let a: Vec<String> = serde_json::from_value(inv["args"].clone()).unwrap_or_default();
+                a.iter().position(|x| x == "--prompt").and_then(|i| a.get(i + 1).cloned())
+            })
+            .find(|p| p.contains("restored after the computer restarted"))
+            .unwrap_or_default();
+        !oc_prompt.is_empty()
+    });
+    assert!(ok, "opencode not started afresh with the restore prompt: {:#?}", e.invocations("opencode"));
+    for needle in ["opencode worker", "cannot resume a session by id", "Do not redo work blindly"] {
+        assert!(oc_prompt.contains(needle), "restore prompt lacks {needle:?}: {oc_prompt}");
+    }
+    e.wait_log(&oc.id, "TURN 1 BEGIN");
 
     // A shell's screen is replayed (display only), with a separator.
     let log = e.wait_log(&wt.id, "restored after a restart");
