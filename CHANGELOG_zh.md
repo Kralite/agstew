@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **Main 先派子任务，并且每轮都被提醒**：派子任务规则现在是每份 steward 指南的第一条指令，并给出可数的触发条件。Main 在动手前、以及每当发现工作比看起来更大时都要决定是否派出；预计超过约 3 次工具调用、要逐个处理一个列表（文件、文档、链接、PR、主机）、有互不依赖的部分、要忙超过几分钟、或会改动系统（安装、卸载、升级）时默认派出，代码与非代码工作一样；自己只用 1–2 次调用侦察，然后带着已找到的信息派出。使用 Claude Code 时，Main（不含子任务）发给它的每条消息还会通过会话级 `UserPromptSubmit` 钩子（`agstew hook user-prompt-submit`）附带一行提醒；在 Settings → *Main: Delegation Reminder Per Turn* 或 `~/.agstew/settings.json` 中写 `"delegation_reminder": false` 可关闭。
 - **重启后恢复**：Daemon 把状态快照保存在 `~/.agstew/state/current/`（最多每 2 秒写一次，关闭任务或工作组后立即写；文件 `0600`、目录 `0700`），包括工作组、任务、卡片、页 / 列 / 拆分 / 尺寸、Pin、未读信箱、通知、各 Agent 自己的会话 ID、各 Shell 的前台程序和目录，以及每个会话最多 2 MiB（合计 64 MiB）的原始屏幕历史。Daemon 不是经 `agstew stop` 退出时（电脑重启、崩溃或被杀），下一次 `agstew` 在创建工作组之前先询问：每个工作组和任务带复选框并写明恢复时做什么（`Space`、`a`，`Enter` 恢复，`d` 不恢复，`Esc` 稍后）。命令行用 `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` 和 `agstew resume --discard`；`agstew start --no-tui` 只给出提示。不恢复、被替换或已恢复的快照移到 `~/.agstew/state/archive/`，不会删除。
   - 恢复的任务保持原 ID、标题、父任务、卡片、布局和 Pin，被使用前显示 `↻ RESTORED`，ID 计数器接着旧 ID 继续。仍存在的 Worktree 重新挂上；已不存在的会注明，任务改在工作组目录中启动。
   - Agent 恢复到各自原来的会话，并照常注入指南：Claude Code `--resume <id>`（新任务现在以 `--session-id` 启动，SessionStart 钩子在 `/clear`、`/compact` 之后也会记录 ID），Codex `codex resume <id>`，`agy --conversation <id>`。OpenCode 以及从未拿到会话 ID 的 Agent 带着任务标题、摘要和最后输出重新启动。自定义 Agent 可在 JSON 中声明 `session_id_env` 和 `resume_args`。`agstew agents` 显示每个 Agent 的恢复方式。

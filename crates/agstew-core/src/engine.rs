@@ -232,6 +232,7 @@ pub struct SettingsChange {
     pub blocked_escalation_ms: Option<u64>,
     pub notifications_enabled: Option<bool>,
     pub save_screen_history: Option<bool>,
+    pub delegation_reminder: Option<bool>,
 }
 
 #[path = "engine_reboot.rs"]
@@ -550,6 +551,9 @@ impl StewardEngine {
             }
             self.persist.notify_one();
         }
+        if let Some(on) = change.delegation_reminder {
+            guard.settings.delegation_reminder = on;
+        }
         if let Some(on) = change.notifications_enabled {
             if !on {
                 // Questions asked so far never escalate later: turning notifications back on
@@ -569,7 +573,7 @@ impl StewardEngine {
     /// Keep the settings in `path` (`~/.agstew/settings.json`) from now on. A fresh daemon
     /// (`restored == false`) takes every setting from the file; after `agstew reload` the
     /// handed-over settings stand, except `notifications_enabled`, which only this file keeps
-    /// across a reload through a build that does not know it. A missing or unreadable file
+    /// across a reload through a build that does not know it (and `delegation_reminder`, likewise). A missing or unreadable file
     /// changes nothing (and is written at the next change).
     pub fn use_settings_file(&self, path: PathBuf, restored: bool) {
         let from_file = std::fs::read(&path)
@@ -584,6 +588,9 @@ impl StewardEngine {
             }
             if let Some(on) = value.get("notifications_enabled").and_then(|v| v.as_bool()) {
                 guard.settings.notifications_enabled = on;
+            }
+            if let Some(on) = value.get("delegation_reminder").and_then(|v| v.as_bool()) {
+                guard.settings.delegation_reminder = on;
             }
         }
         *self.settings_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
@@ -2649,21 +2656,27 @@ mod notification_tests {
         let e = StewardEngine::new(sock.clone());
         e.use_settings_file(file.clone(), false);
         assert!(e.notifications_enabled());
-        e.update_settings(SettingsChange { notifications_enabled: Some(false), theme: Some("ocean".into()), ..Default::default() })
-            .unwrap();
+        assert!(e.get_settings().delegation_reminder, "the delegation reminder is on by default");
+        e.update_settings(SettingsChange {
+            notifications_enabled: Some(false),
+            delegation_reminder: Some(false),
+            theme: Some("ocean".into()),
+            ..Default::default()
+        })
+        .unwrap();
         let saved: DaemonSettings = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert!(!saved.notifications_enabled && saved.theme == "ocean");
+        assert!(!saved.notifications_enabled && !saved.delegation_reminder && saved.theme == "ocean");
         // A fresh daemon takes every setting from the file.
         let fresh = StewardEngine::new(sock.clone());
         fresh.use_settings_file(file.clone(), false);
         assert_eq!(fresh.get_settings(), saved);
-        // After a reload the handed-over settings stand, but the switch comes from the file
+        // After a reload the handed-over settings stand, but the switches come from the file
         // (a hand-off from a build that does not know it says nothing about it).
         let reloaded = StewardEngine::new(sock.clone());
         reloaded.inner.lock().unwrap().settings.theme = "violet".into();
         reloaded.use_settings_file(file.clone(), true);
         let st = reloaded.get_settings();
-        assert_eq!((st.theme.as_str(), st.notifications_enabled), ("violet", false));
+        assert_eq!((st.theme.as_str(), st.notifications_enabled, st.delegation_reminder), ("violet", false, false));
         // Off: nothing raised, `raise` refused; questions asked before never escalate.
         assert!(fresh
             .raise_notification(Some("g1"), None, NotificationKind::Decision, "x", "")

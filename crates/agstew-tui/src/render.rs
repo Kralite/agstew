@@ -361,6 +361,8 @@ pub struct UiPreferences {
     pub notifications_enabled: bool,
     /// Mirror of `DaemonSettings::save_screen_history`.
     pub save_screen_history: bool,
+    /// Mirror of `DaemonSettings::delegation_reminder`.
+    pub delegation_reminder: bool,
 }
 
 impl Default for UiPreferences {
@@ -372,6 +374,7 @@ impl Default for UiPreferences {
             pin_new_tasks: true,
             notifications_enabled: true,
             save_screen_history: true,
+            delegation_reminder: true,
         }
     }
 }
@@ -3343,6 +3346,10 @@ fn render_modal(
                 format!(
                     "Save Screen History (for reboots)  < {} >",
                     if prefs.save_screen_history { "On" } else { "Off" }
+                ),
+                format!(
+                    "Main: Delegation Reminder Per Turn < {} >",
+                    if prefs.delegation_reminder { "On" } else { "Off" }
                 ),
                 "Clear Active Text Selection        [ Enter ]".to_string(),
             ];

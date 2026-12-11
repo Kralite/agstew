@@ -618,6 +618,15 @@ enum HookEvent {
         #[arg(long, default_value = "agy")]
         agent: String,
     },
+    /// Per-prompt hook (Claude Code `UserPromptSubmit`, registered for Main only): prints the
+    /// one-line delegation reminder as `additionalContext` when run in Main's pane and the
+    /// `delegation_reminder` setting is on (TUI Settings, `~/.agstew/settings.json`); prints
+    /// nothing for a worker, outside agstew, or when the setting is off
+    UserPromptSubmit {
+        /// Agent whose hook format to emit (`claude`)
+        #[arg(long, default_value = "claude")]
+        agent: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -944,6 +953,58 @@ fn run_session_start_hook(agent: &str) -> Result<()> {
         println!("{}", session_start_hook_json(&registry, agent));
     }
     Ok(())
+}
+
+/// `agstew hook user-prompt-submit`: the agent's per-prompt reminder for Main (nothing for a
+/// worker, outside agstew, or with the `delegation_reminder` setting off). Never fails: a hook
+/// error must not block the user's prompt.
+fn run_user_prompt_submit_hook(agent: &str, socket_path: &Path) {
+    {
+        // Drain the agent's hook input (the prompt); its content is not needed.
+        use std::io::{IsTerminal, Read};
+        if !std::io::stdin().is_terminal() {
+            let _ = std::io::copy(&mut std::io::stdin().take(1 << 22), &mut std::io::sink());
+        }
+    }
+    let registry = AgentRegistry::default();
+    let Some(out) = agstew_core::shims::user_prompt_submit_hook_output(&registry, agent) else {
+        return;
+    };
+    if delegation_reminder_enabled(socket_path) {
+        println!("{out}");
+    }
+}
+
+/// The `delegation_reminder` setting: asked of the running daemon (200 ms at most, never starts
+/// one), else read from `~/.agstew/settings.json`; on when neither says otherwise.
+fn delegation_reminder_enabled(socket_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::BufRead;
+        let sock = env_non_empty(agstew_proto::ENV_SOCKET)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| socket_path.to_path_buf());
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            if let Ok(mut payload) = serde_json::to_vec(&RpcRequest::GetSettings) {
+                payload.push(b'\n');
+                if stream.write_all(&payload).is_ok() {
+                    let mut line = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut line);
+                    if let Ok(RpcResponse::Settings { settings }) = serde_json::from_str::<RpcResponse>(&line) {
+                        return settings.delegation_reminder;
+                    }
+                }
+            }
+        }
+    }
+    let file = agstew_core::agents::submit::default_home_dir().join(".agstew").join("settings.json");
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("delegation_reminder").and_then(|x| x.as_bool()))
+        .unwrap_or(true)
 }
 
 /// Tell the daemon the agent's own session id for this pane's task (fire and forget, never
@@ -1942,6 +2003,9 @@ async fn async_main() -> Result<()> {
             HookEvent::SessionStart { agent } => {
                 run_session_start_hook(&agent)?;
             }
+            HookEvent::UserPromptSubmit { agent } => {
+                run_user_prompt_submit_hook(&agent, &socket_path);
+            }
         },
     }
 
@@ -2707,6 +2771,7 @@ async fn notify_switch(client: &mut UdsClient, set: Option<bool>, json: bool) ->
                 blocked_escalation_ms: None,
                 notifications_enabled: Some(on),
                 save_screen_history: None,
+                delegation_reminder: None,
             })
             .await?,
         None => client.request(&RpcRequest::GetSettings).await?,

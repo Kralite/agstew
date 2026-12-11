@@ -588,6 +588,11 @@ pub struct DaemonSettings {
     /// besides the built-in list of interactive programs without side effects.
     #[serde(default)]
     pub restore_programs: Vec<String>,
+    /// Add a one-line delegation reminder to every prompt the user sends Main (the steward),
+    /// through the agent's per-prompt hook where it has one (Claude Code `UserPromptSubmit`).
+    /// Workers never get it.
+    #[serde(default = "default_true")]
+    pub delegation_reminder: bool,
 }
 
 fn default_blocked_escalation_ms() -> u64 {
@@ -609,6 +614,7 @@ impl Default for DaemonSettings {
             notifications_enabled: true,
             save_screen_history: true,
             restore_programs: Vec::new(),
+            delegation_reminder: true,
         }
     }
 }
@@ -796,6 +802,9 @@ pub enum RpcRequest {
         /// See `DaemonSettings::save_screen_history`.
         #[serde(default)]
         save_screen_history: Option<bool>,
+        /// See `DaemonSettings::delegation_reminder`.
+        #[serde(default)]
+        delegation_reminder: Option<bool>,
     },
     SetPin {
         task_id: TaskId,

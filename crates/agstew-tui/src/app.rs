@@ -124,6 +124,7 @@ impl TuiApp {
             prefs.pin_new_tasks = settings.pin_new_tasks;
             prefs.notifications_enabled = settings.notifications_enabled;
             prefs.save_screen_history = settings.save_screen_history;
+            prefs.delegation_reminder = settings.delegation_reminder;
         }
 
         let mut groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
@@ -1606,6 +1607,7 @@ impl TuiApp {
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
                         save_screen_history: None,
+                        delegation_reminder: None,
                     })
                     .await;
             }
@@ -1629,6 +1631,7 @@ impl TuiApp {
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
                         save_screen_history: None,
+                        delegation_reminder: None,
                     })
                     .await;
             }
@@ -1652,6 +1655,7 @@ impl TuiApp {
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
                         save_screen_history: None,
+                        delegation_reminder: None,
                     })
                     .await;
             }
@@ -1668,6 +1672,7 @@ impl TuiApp {
                         blocked_escalation_ms: None,
                         notifications_enabled: None,
                         save_screen_history: Some(on),
+                        delegation_reminder: None,
                     })
                     .await
                 {
@@ -1680,6 +1685,30 @@ impl TuiApp {
                 }
             }
             7 => {
+                let on = !self.prefs.delegation_reminder;
+                if let Some(RpcResponse::Settings { settings }) = self
+                    .rpc(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: None,
+                        blocked_escalation_ms: None,
+                        notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: Some(on),
+                    })
+                    .await
+                {
+                    self.prefs.delegation_reminder = settings.delegation_reminder;
+                    self.status_notice = Some(if settings.delegation_reminder {
+                        "Main gets a one-line delegation reminder with every prompt (where its agent has a per-prompt hook)".into()
+                    } else {
+                        "No per-turn delegation reminder for Main (its guide still has the rule)".into()
+                    });
+                }
+            }
+            8 => {
                 self.selection = None;
                 self.status_notice = Some("Selection cleared".to_string());
             }
@@ -1700,6 +1729,7 @@ impl TuiApp {
                 blocked_escalation_ms: None,
                 notifications_enabled: Some(on),
                 save_screen_history: None,
+                delegation_reminder: None,
             })
             .await;
         if let Some(RpcResponse::Settings { settings }) = resp {
@@ -3194,7 +3224,7 @@ const SESSION_MIN_RESIZE_HEIGHT: u16 = crate::render::SESSION_MIN_BOX_HEIGHT;
 
 /// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
 /// clear selection).
-const SETTINGS_ROWS: usize = 8;
+const SETTINGS_ROWS: usize = 9;
 
 /// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
 /// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.

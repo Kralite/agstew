@@ -16,7 +16,8 @@
   - **自动随子任务关闭而退出**：当工作组内被监听的子任务全部退出或在界面/命令行中被关闭（`Close` / `agstew kill`）时，Daemon 立即结束 `watch` 流，使 `agstew watch` 进程以 `exit 0` 立即退出，从而联动关闭 Claude Code 后台的 `Monitor`（不会残留 30 分钟超时等待；若需手动永久监听可传 `--persistent`）。子进程**自然退出**会推送 `exited` 事件；**用户主动关闭**子任务则不写信箱、不推送事件，避免主任务被唤醒后对"关闭"一事发表评论（只留下 `Monitor` 结束那一行）。
 - **子任务忘记汇报时的兜底**：(1) 子任务指南把“每个任务（包括之后追派的指令）都以 `agstew report --status done` 结束”放在第一条并标注 IMPORTANT；(2) `agstew send` 发给 Agent 子任务时会追加一行提醒其执行 `agstew report --status done`（`/斜杠命令`、`!shell` 输入、已经提到 `agstew report` 的文本、`--no-reminder` 或设置了 `AGSTEW_NO_REPORT_REMINDER=1` 时不追加）；(3) 子任务在一段运行期内持续输出至少 10 秒后未汇报就静默下来，Daemon 会向最近的存活祖先推送 `event=status status=idle`（每个忙碌周期一次，附最后一行输出），`watch` / `wait` 依然能唤醒主任务，主任务再用 `agstew logs <id> --tail 80` 查看。这段时间从第一次输出算到最后一次输出，短于空闲阈值的停顿不会打断它，窗格尺寸变化或 `agstew reload` 后的重绘不计入。因此单个字节、一小段输出或周期性的少量输出（时钟、进度刷新）都不会唤醒主任务。
 - **Claude `--resume` / `--continue`**：Claude Code 恢复会话时不会应用 `--append-system-prompt`，因此窗格 Shim 还会通过 `--settings` 传入一个 SessionStart 钩子（matcher 为 `resume`），执行 `agstew hook session-start --agent claude`，以 `additionalContext` 返回指南。不会改动用户的 Claude 配置。
-- **Main 何时派子任务**（steward 指南，所有 Agent）：Main 开工前先评估任务。如果包含两块以上互不依赖的工作，或预计自己要连续工作超过几分钟，默认先派子任务并行，自己只做拆分、汇总和判断，并在派出后立即告诉用户派了什么。只有几步就能完成、或后一步严格依赖前一步结果时才自己做。子任务指南不含这条规则。
+- **Main 何时派子任务**（steward 指南，所有 Agent；是指南的第一条指令）：*Delegation first*。Main 在处理请求前、**以及每当发现工作比看起来更大时**，都要重新决定是否派子任务。满足任一条件即默认派出：预计超过约 3 次工具调用；要逐个处理一个列表（文件、文档、链接、PR、主机），无论每项多简单；包含两块以上互不依赖的部分；自己要忙超过几分钟；或会改动系统（安装、卸载、升级）。非代码工作同样适用（查询、阅读或从文档中提取、调研、写作）。自己的侦察只用 1–2 次调用来估量规模；一旦发现列表或更多工作，即使已经开始也要停下，带着已找到的信息（路径、ID）派出。只有单个简短回答、或严格需要上一步结果留在自己上下文中的步骤才自己做，并在派出后立即告诉用户派了什么。子任务指南不含这条规则。
+- **Main 的每轮提醒**（设置 `delegation_reminder`，默认开启）：只在会话开始时注入一次的规则在长对话里会逐渐失效，因此在 Agent 提供「每次提交提示词」钩子时，用户发给 Main 的每条消息还会附带一行上下文：`[agstew] Main: spawn if this takes more than ~3 tool calls, repeats over a list, has independent parts or changes the system — code or not; scout with 1–2 calls at most, then delegate.` 它按轮附加（不会在提示词中累积），只给 Main，不给子任务。**Claude Code**：Main 的 `--settings`（与 SessionStart 钩子同一份会话级 JSON，不改动用户的 Claude 配置）注册一个 `UserPromptSubmit` 钩子，执行 `agstew hook user-prompt-submit --agent claude`；它在 Main 的窗格中输出 `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"<那一行>"}}`，对子任务、agstew 之外或设置关闭时不输出任何内容。钩子向运行中的 Daemon 查询设置（最多 200 ms），查不到时读 `~/.agstew/settings.json`，再不行视为开启。在 Settings（*Main: Delegation Reminder Per Turn*）中关闭，或在 `~/.agstew/settings.json` 中写 `"delegation_reminder": false`（Daemon 启动时读取）。其他 Agent（`agy`、`codex`、`opencode`）：见 §3 的支持表。
 - **`done` 汇报的输出落定（Settle）后再唤醒**：交互式 Agent（尤其 Claude Code）常在调用 `agstew report --status done` 工具后继续流式输出最终答复。为避免主任务在子任务最终输出完成前就开始总结，`watch` / `wait` 对 `status=done` 的汇报会先等待发送方 PTY 静默满一个空闲阈值（最长 60s，`DONE_SETTLE_MAX_MS`）再投递；`blocked`、普通汇报、`reply` 与 `exited` 事件仍立即投递。同时注入的协同提示词约定：子任务必须把 `report --status done "<完整最终结果>"` 作为**最后一步**且正文携带完整结果，进度更新只用 `agstew card`；主任务只有收到 `status=done` 或 `exited` 才视为子任务完成，总结前须用 `agstew status` 确认所有派发的子任务均已完成。
 - **单次退出唤醒 `agstew wait --any`（适配 Antigravity `agy` Background Task）**
   - `agy` 通过 `run_command`（设 `WaitMsBeforeAsync: 500`）将 `agstew wait --any` 挂入后台任务栏并正常结束当前回合；任一事件到达时命令打印纯文本并 `exit 0`，直接触发 `agy` 的 **Reactive Wakeup** 自动唤醒（处理完后若仍有活跃子任务再续挂一条即可）。
@@ -128,10 +129,19 @@ id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以�
 
 | Agent ID | 二进制 | 推荐唤醒方式 | 静默上下文注入实现 |
 |---|---|---|---|
-| `claude` | `claude` | `Monitor` 工具后台流式运行 `agstew watch` | 窗格 Shim 自动追加 `--append-system-prompt "<guide>"` 以及 `--settings` 恢复会话钩子 |
+| `claude` | `claude` | `Monitor` 工具后台流式运行 `agstew watch` | 窗格 Shim 自动追加 `--append-system-prompt "<guide>"` 以及 `--settings` 钩子（SessionStart；Main 另有每轮 `UserPromptSubmit` 提醒） |
 | `agy` | `agy` | Background Task (`WaitMsBeforeAsync: 500`) 运行 `agstew wait --any` | 条件 `SessionStart` 钩子注入隐藏 `systemMessage` + 窗格 Shim 补充 `--add-dir ~/.agstew` |
 | `codex` | `codex` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 自动追加 `-c developer_instructions="<guide>"` |
 | `opencode` | `opencode` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 动态生成 `~/.agstew/context/<task>-opencode.md` 并无损合并至 `OPENCODE_CONFIG_CONTENT` 的 `"instructions"` |
+
+**Main 的每轮派子任务提醒**（`delegation_reminder`，见 §1）：各 Agent 的支持情况。
+
+| Agent | 每次提交提示词的钩子 | 提醒 | 原因 |
+|---|---|---|---|
+| `claude` | `UserPromptSubmit`（`additionalContext`），会话级 `--settings` | 有 | 可按次启动开启，不写用户配置 |
+| `codex` | `UserPromptSubmit`（可经 `-c hooks.UserPromptSubmit=...` 传入） | 无 | 未标记为可信的钩子会被跳过，除非 Codex 以 `--dangerously-bypass-hook-trust` 运行，agstew 不会替用户加这个参数 |
+| `agy` | `PreInvocation`（每次模型调用），`injectSteps` | 无 | 只能写在全局 `~/.gemini/config/hooks.json` 或受信任工作区的 `.agents/hooks.json`，且注入的步骤会留在对话里，提醒会逐轮累积 |
+| `opencode` | 插件 `experimental.chat.system.transform` / `chat.message`（JS 插件可经 `OPENCODE_CONFIG_CONTENT` 传入） | 暂无 | 插件 API 仍是实验性的，留待后续 |
 
 **重启后恢复**（`agstew resume`，见[架构文档](./architecture_zh.md#重启后恢复reboot-snapshot)）：每个适配器说明如何得知并恢复会话（`AgentAdapter::session_id_env`、`resume_args`、`build_resume_launch`；`agstew agents` 的 `resume` 列）。
 

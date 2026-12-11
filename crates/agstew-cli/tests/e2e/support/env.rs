@@ -410,6 +410,7 @@ impl E2e {
             blocked_escalation_ms: Some(ms),
             notifications_enabled: None,
             save_screen_history: None,
+            delegation_reminder: None,
         });
         assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
     }

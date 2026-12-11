@@ -194,6 +194,16 @@ pub fn session_start_hook_json(registry: &AgentRegistry, agent: &str) -> String 
         .unwrap_or_else(|| "{}".to_string())
 }
 
+/// Per-prompt hook payload for `agent` (`agstew hook user-prompt-submit`): the agent's JSON
+/// carrying the delegation reminder in Main's pane; `None` for a worker, outside agstew, or an
+/// agent without a per-prompt hook.
+pub fn user_prompt_submit_hook_output(registry: &AgentRegistry, agent: &str) -> Option<String> {
+    let ctx = TaskSessionEnv::from_process_env()?;
+    registry
+        .resolve(agent)?
+        .render_hook_output("user-prompt-submit", Some(&ctx))
+}
+
 /// Locate the real underlying CLI binary in `PATH`, skipping our own `shims` directory.
 pub fn resolve_real_binary(agent_bin: &str, agstew_exe: Option<&Path>) -> Result<PathBuf> {
     let path_os = std::env::var_os("PATH").unwrap_or_default();
