@@ -5,10 +5,10 @@ use super::*;
 use crate::agents::AGENT_SESSION_ENV_VARS;
 use crate::presets::default_shell;
 use crate::reboot::{
-    archive_pending, fresh_agent_prompt, load_pending, pending_history, pending_history_len,
-    plain_tail, plan_task, GroupSnapshot, RebootSnapshot, TaskPlan, TaskSnapshot, SNAPSHOT_SCHEMA,
+    archive_pending, fresh_agent_prompt, load_pending, origin_text, pending_history,
+    pending_history_len, plain_tail, plan_task, snapshot_end, GroupSnapshot, RebootSnapshot, TaskPlan, TaskSnapshot, SNAPSHOT_SCHEMA,
 };
-use agstew_proto::{RestorableGroup, RestorableSnapshot, RestorableTask, RestoreNote};
+use agstew_proto::{RestorableGroup, RestorableSnapshot, RestorableTask, RestoreNote, SessionEnd};
 use std::collections::HashSet;
 
 /// Live sessions whose screen history the snapshot writer saves.
@@ -43,7 +43,8 @@ impl StewardEngine {
     }
 
     /// The state for `~/.agstew/state/current/` and the sessions whose history to save.
-    pub fn export_reboot(&self, clean_shutdown: bool) -> (RebootSnapshot, HistorySources) {
+    /// `ended_by`: set by the final save only (how the daemon is going down).
+    pub fn export_reboot(&self, ended_by: Option<SessionEnd>) -> (RebootSnapshot, HistorySources) {
         let registry = self.registry();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let threshold = guard.settings.idle_threshold_ms;
@@ -116,7 +117,8 @@ impl StewardEngine {
             agstew_version: env!("CARGO_PKG_VERSION").to_string(),
             saved_at_ms: now_ms(),
             daemon_pid: std::process::id(),
-            clean_shutdown,
+            clean_shutdown: ended_by.is_some_and(SessionEnd::is_deliberate),
+            ended_by,
             next_group_num: guard.next_group_num,
             next_seq: guard.next_seq,
             next_notification_id: guard.next_notification_id,
@@ -188,19 +190,47 @@ impl StewardEngine {
                     .collect(),
             })
             .collect();
+        let ended_by = snapshot_end(snap.ended_by, snap.clean_shutdown);
         (
             Some(RestorableSnapshot {
                 saved_at_ms: snap.saved_at_ms,
                 agstew_version: snap.agstew_version,
                 groups,
+                ended_by,
+                origin: origin_text(ended_by, snap.saved_at_ms),
             }),
             None,
         )
     }
 
-    /// Archive the pending snapshot without restoring it.
+    /// Archive the pending snapshot without restoring it. With no WorkGroup open, the group
+    /// numbers kept free for it ([`Self::reserve_pending_ids`]) are given back.
     pub fn discard_restorable(&self) -> Result<Option<PathBuf>> {
-        archive_pending(&self.runtime_dir(), "declined")
+        let to = archive_pending(&self.runtime_dir(), "declined")?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((before, reserved)) = guard.group_num_reserved.take() {
+            if to.is_some() && guard.groups.is_empty() && guard.next_group_num == reserved {
+                guard.next_group_num = before;
+            }
+        }
+        Ok(to)
+    }
+
+    /// A fresh daemon with a pending snapshot numbers new WorkGroups after the snapshot's, so
+    /// that one created meanwhile (the TUI's first group after `Esc`, `agstew group new`)
+    /// never takes an id the snapshot needs: `agstew resume` still restores it later.
+    pub fn reserve_pending_ids(&self) {
+        let Ok(Some(snap)) = load_pending(&self.runtime_dir()) else { return };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let highest = snap
+            .groups
+            .iter()
+            .filter_map(|g| g.id.strip_prefix('g').and_then(|n| n.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0);
+        let before = guard.next_group_num;
+        guard.next_group_num = before.max(snap.next_group_num).max(highest);
+        guard.group_num_reserved = Some((before, guard.next_group_num));
     }
 
     /// Restore the pending snapshot (see [`agstew_proto::RpcRequest::RestoreSnapshot`]).
@@ -261,7 +291,8 @@ impl StewardEngine {
                 .filter(|t| by_id.contains_key(*t))
                 .cloned()
                 .collect();
-            match self.restore_group(g, &keep, &by_id, &registry, &settings, rows, cols) {
+            let end = snapshot_end(snap.ended_by, snap.clean_shutdown);
+            match self.restore_group(g, &keep, &by_id, &registry, &settings, (rows, cols), end) {
                 Ok(mut n) => {
                     notes.append(&mut n);
                     restored_ids.push(g.id.clone());
@@ -310,8 +341,8 @@ impl StewardEngine {
         by_id: &HashMap<TaskId, TaskSnapshot>,
         registry: &AgentRegistry,
         settings: &DaemonSettings,
-        rows: Option<u16>,
-        cols: Option<u16>,
+        (rows, cols): (Option<u16>, Option<u16>),
+        end: SessionEnd,
     ) -> Result<Vec<String>> {
         let rt = self.runtime_dir();
         let keep_set: HashSet<&TaskId> = keep.iter().collect();
@@ -338,7 +369,7 @@ impl StewardEngine {
             if t.info.role == TaskRole::Worker && parent.is_none() {
                 parent = Some(g.steward_id.clone());
             }
-            match self.restore_task(t, parent, &group_dir, registry, settings, &rt, rows, cols) {
+            match self.restore_task(t, parent, &group_dir, registry, settings, &rt, (rows, cols), end) {
                 Ok((rec, mut task_notes)) => {
                     lost.append(&mut task_notes);
                     records.push((tid.clone(), rec));
@@ -431,8 +462,8 @@ impl StewardEngine {
         registry: &AgentRegistry,
         settings: &DaemonSettings,
         rt: &Path,
-        rows: Option<u16>,
-        cols: Option<u16>,
+        (rows, cols): (Option<u16>, Option<u16>),
+        end: SessionEnd,
     ) -> Result<(TaskRecord, Vec<String>)> {
         let tid = t.info.id.clone();
         let gid = t.info.group_id.clone();
@@ -489,7 +520,7 @@ impl StewardEngine {
             }
             TaskPlan::FreshAgent { agent, reason } => {
                 let adapter = registry.resolve(agent).ok_or_else(|| anyhow!("agent {agent} is not registered"))?;
-                let prompt = fresh_agent_prompt(t, reason, &plain_tail(&history, 20));
+                let prompt = fresh_agent_prompt(t, reason, end, &plain_tail(&history, 20));
                 let lp = adapter.build_direct_launch(&ctx, Some(&prompt))?;
                 extra_env.extend(lp.extra_envs);
                 lost.push(format!("{tid}: {} could not resume its session ({reason}); it started afresh with the task's context", adapter.card_label()));

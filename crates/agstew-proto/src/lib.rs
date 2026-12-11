@@ -193,12 +193,44 @@ pub struct RestorableGroup {
     pub conflict: Option<String>,
 }
 
-/// The session the previous daemon left behind (it was not stopped with `agstew stop`).
+/// How the daemon that saved a reboot snapshot ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEnd {
+    /// `agstew stop` (the user closed everything on purpose).
+    Stop,
+    /// `agstew restart` (stop + start).
+    Restart,
+    /// `SIGTERM` / `SIGHUP`: the computer shutting down, a logout, a plain `kill`.
+    Signal,
+    /// No final save: a crash, a power cut, `kill -9`.
+    Unexpected,
+}
+
+impl SessionEnd {
+    /// The user ended the daemon on purpose (`agstew stop` / `restart`).
+    pub fn is_deliberate(self) -> bool {
+        matches!(self, Self::Stop | Self::Restart)
+    }
+}
+
+/// The session the previous daemon left behind (any way it ended, except `--discard`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorableSnapshot {
     pub saved_at_ms: u64,
     pub agstew_version: String,
     pub groups: Vec<RestorableGroup>,
+    /// How the previous daemon ended (older daemons: `unexpected`, or `stop` when clean).
+    #[serde(default = "unexpected_end")]
+    pub ended_by: SessionEnd,
+    /// One sentence for the user: how and when (local time) it ended, e.g. "You stopped it
+    /// with `agstew stop` at 2026-12-11 14:03."
+    #[serde(default)]
+    pub origin: String,
+}
+
+fn unexpected_end() -> SessionEnd {
+    SessionEnd::Unexpected
 }
 
 fn default_true() -> bool {
@@ -863,7 +895,18 @@ pub enum RpcRequest {
     },
     /// Archive the reboot snapshot under `~/.agstew/state/archive/` without restoring it.
     DiscardRestorable,
+    /// Stop the daemon (`agstew stop`; an older client's form of [`RpcRequest::StopDaemon`]
+    /// with no options).
     Shutdown,
+    /// Stop the daemon. Its final snapshot stays restorable for the next daemon (marked as
+    /// ended by `agstew stop`, or `agstew restart` with `restart`), unless `discard`: then it
+    /// is archived as `<time>-discarded` and nothing is offered.
+    StopDaemon {
+        #[serde(default)]
+        restart: bool,
+        #[serde(default)]
+        discard: bool,
+    },
 }
 
 impl RpcRequest {
@@ -908,7 +951,8 @@ impl RpcRequest {
             | RpcRequest::ReopenNotifications { .. }
             | RpcRequest::RestoreSnapshot { .. }
             | RpcRequest::DiscardRestorable
-            | RpcRequest::Shutdown => false,
+            | RpcRequest::Shutdown
+            | RpcRequest::StopDaemon { .. } => false,
         }
     }
 }
@@ -1015,7 +1059,8 @@ impl RpcRequest {
             | Self::ListRestorable
             | Self::RestoreSnapshot { .. }
             | Self::DiscardRestorable
-            | Self::Shutdown => {}
+            | Self::Shutdown
+            | Self::StopDaemon { .. } => {}
         }
         Ok(())
     }
@@ -1154,6 +1199,7 @@ mod tests {
                 body: String::new(),
             },
             RpcRequest::Shutdown,
+            RpcRequest::StopDaemon { restart: true, discard: false },
         ];
         assert!(change.iter().all(|r| !r.is_read_only()));
     }

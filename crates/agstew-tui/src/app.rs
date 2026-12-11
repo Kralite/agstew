@@ -1234,7 +1234,7 @@ impl TuiApp {
                     return Ok(());
                 }
                 KeyCode::Esc | KeyCode::Char('q') => {
-                    self.status_notice = Some("Not restored now: `agstew resume` restores it while no WorkGroup uses its ids".into());
+                    self.status_notice = Some("Not restored now: `agstew resume` restores it later".into());
                     self.create_deferred_first_group().await;
                     return Ok(());
                 }

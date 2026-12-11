@@ -184,9 +184,9 @@ pub fn help_contract_covers_every_subcommand() {
 
     let cases: &[(&[&str], &[&str])] = &[
         (&["tui"], &["--dir"]),
-        (&["stop"], &[]),
+        (&["stop"], &["--discard", "agstew resume", "Examples:"]),
         (&["start"], &["--no-tui"]),
-        (&["restart"], &["--no-tui"]),
+        (&["restart"], &["--no-tui", "--discard", "agstew resume --yes"]),
         (&["reload"], &["--no-tui"]),
         (&["group", "new"], &["--name", "--dir", "--agent", "--json"]),
         (&["group", "list"], &["--json"]),

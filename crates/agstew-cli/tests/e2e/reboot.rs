@@ -3,7 +3,7 @@
 //! `~/.agstew/state/current/` (`agstew resume`, the TUI's dialog).
 
 use crate::support::env::{poll, As, E2e};
-use agstew_proto::{RestorableSnapshot, TaskInfo, WorkGroupInfo};
+use agstew_proto::{RestorableSnapshot, SessionEnd, TaskInfo, WorkGroupInfo};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -12,7 +12,10 @@ pub fn tests() -> Vec<crate::support::runner::Test> {
     crate::e2e_tests!("reboot";
         reboot_restores_groups_layout_and_resumes_agent_sessions,
         reboot_shell_reopens_safe_programs_and_only_prefills_others,
-        reboot_decline_archives_and_closed_or_stopped_work_is_not_offered,
+        reboot_decline_archives_and_closed_work_is_not_offered,
+        reboot_stop_and_restart_stay_restorable_and_say_so,
+        reboot_stop_discard_archives_without_asking,
+        reboot_new_daemon_never_overwrites_the_previous_snapshot,
         reboot_snapshot_coexists_with_reload_and_survives_bad_files,
         reboot_tui_asks_before_creating_a_group,
     )
@@ -338,9 +341,8 @@ pub fn reboot_shell_reopens_safe_programs_and_only_prefills_others() {
     }
 }
 
-/// `--discard` (the TUI's `d`) archives; work closed before the crash is not offered, and
-/// neither is anything after a deliberate `agstew stop` / `restart`.
-pub fn reboot_decline_archives_and_closed_or_stopped_work_is_not_offered() {
+/// `--discard` (the TUI's `d`) archives; work closed before the crash is not offered.
+pub fn reboot_decline_archives_and_closed_work_is_not_offered() {
     let e = E2e::new("reboot-decline");
     let (g1, st1) = e.group_new("keep", None, &["/bin/sh"]);
     let who = Some(As { group: &g1, task: &st1, parent: None });
@@ -369,15 +371,6 @@ pub fn reboot_decline_archives_and_closed_or_stopped_work_is_not_offered() {
         dirs.iter().any(|d| d.to_string_lossy().ends_with("declined") && d.join("snapshot.json").exists()),
         "declined snapshot kept in the archive: {dirs:?}"
     );
-
-    // A deliberate stop or restart closes everything: nothing to offer afterwards.
-    e.group_new("after", None, &["/bin/sh"]);
-    e.ok(&["stop"]);
-    assert!(read_snapshot(&e)["clean_shutdown"].as_bool() == Some(true));
-    assert!(restorable(&e).is_none(), "nothing is offered after `agstew stop`");
-    e.group_new("again", None, &["/bin/sh"]);
-    e.ok(&["restart", "--no-tui"]);
-    assert!(restorable(&e).is_none(), "nothing is offered after `agstew restart`");
 
     // Partial restore: only the picked task (with its Main) comes back.
     let (g, st) = e.group_new("partial", None, &["/bin/sh"]);
@@ -443,6 +436,172 @@ pub fn reboot_snapshot_coexists_with_reload_and_survives_bad_files() {
     assert!(out.stderr.contains("newer agstew"), "{out:?}");
     assert!(e.ok(&["daemon", "status"]).contains("groups=0"));
     assert!(e.runtime_dir().join("state/pending/snapshot.json").exists(), "kept for the newer agstew");
+}
+
+fn archived(e: &E2e) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(e.runtime_dir().join("state/archive"))
+        .map(|rd| rd.flatten().map(|d| d.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn pending_snapshot(e: &E2e) -> serde_json::Value {
+    std::fs::read_to_string(e.runtime_dir().join("state/pending/snapshot.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// `agstew stop` and `restart` close every session, but the next daemon offers them back,
+/// saying how and when they ended; work closed by hand is still not offered; restoring brings
+/// the group back. A group created meanwhile (the TUI's `Esc`) never takes a saved id.
+pub fn reboot_stop_and_restart_stay_restorable_and_say_so() {
+    let e = E2e::new("reboot-stop");
+    let (g1, st1) = e.group_new("stopped work", None, &["/bin/sh"]);
+    let who = Some(As { group: &g1, task: &st1, parent: None });
+    let kept = e.spawn(who, &["-t", "kept task", "--", "/bin/sh"]);
+    let gone = e.spawn(who, &["-t", "closed task", "--", "/bin/sh"]);
+    let (g2, _) = e.group_new("closed group", None, &["/bin/sh"]);
+    e.send(&kept.id, "echo STOP_MARK_$((40+2))");
+    e.wait_log(&kept.id, "STOP_MARK_42");
+    e.ok(&["kill", &gone.id]);
+    e.ok(&["group", "close", &g2]);
+    wait_snapshot(&e, "the history of the kept task", |_| {
+        e.runtime_dir().join(format!("state/current/scrollback/{}.bin", kept.id)).exists()
+    });
+
+    let out = e.ok(&["stop"]);
+    assert!(out.contains("stopped") && out.contains("can be restored at the next start"), "{out}");
+    let saved = read_snapshot(&e);
+    assert_eq!(saved["ended_by"], "stop", "{saved:#}");
+    assert_eq!(saved["clean_shutdown"], true);
+
+    // The next daemon offers it, labelled as a deliberate stop (not a crash).
+    let out = e.ok(&["start", "--no-tui"]);
+    assert!(out.contains("`agstew resume`") && out.contains("agstew stop"), "{out}");
+    assert!(e.state().is_empty(), "never restored by itself");
+    let snap = restorable(&e).expect("offered after `agstew stop`");
+    assert_eq!(snap.ended_by, SessionEnd::Stop);
+    assert!(snap.origin.contains("You stopped it with `agstew stop` at"), "{}", snap.origin);
+    assert_eq!(snap.groups.len(), 1, "a group closed by hand is not offered: {snap:?}");
+    let ids: Vec<_> = snap.groups[0].tasks.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(ids, vec![st1.clone(), kept.id.clone()], "a task closed by hand is not offered");
+    let list = e.ok(&["resume", "--list"]);
+    assert!(list.contains("You stopped it with `agstew stop` at") && list.contains("kept task"), "{list}");
+
+    // A group created meanwhile (the TUI's `Esc`, `group new`) does not take g1: resume works.
+    let (other, _) = e.group_new("meanwhile", None, &["/bin/sh"]);
+    assert_ne!(other, g1, "a new group must not take a saved id");
+    let snap = restorable(&e).unwrap();
+    assert!(snap.groups[0].conflict.is_none(), "{snap:?}");
+    let out = e.ok(&["resume", "--yes"]);
+    assert!(out.contains(&format!("restored {g1}")), "{out}");
+    let titles: Vec<_> = e.group(&g1).tasks.iter().map(|t| t.title.clone()).collect();
+    assert!(titles.contains(&"kept task".to_string()), "{titles:?}");
+    e.wait_log(&kept.id, "STOP_MARK_42");
+    assert!(archived(&e).iter().any(|d| d.ends_with("-restored")), "{:?}", archived(&e));
+
+    // `restart`: offered too, labelled as such; never restored by itself.
+    let out = e.ok(&["restart", "--no-tui"]);
+    assert!(out.contains("all sessions closed") && out.contains("agstew restart"), "{out}");
+    assert!(e.state().is_empty(), "restart does not restore by itself");
+    let snap = restorable(&e).expect("offered after `agstew restart`");
+    assert_eq!(snap.ended_by, SessionEnd::Restart);
+    assert!(snap.origin.contains("`agstew restart`"), "{}", snap.origin);
+    assert_eq!(snap.groups.len(), 2, "{snap:?}");
+
+    // The TUI asks, saying it was a restart.
+    use agstew_tui::render::PromptModal;
+    block_on(async {
+        let mut t = agstew_tui::HeadlessTui::attach(&e.sock, &e.project.display().to_string(), 160, 48)
+            .await
+            .unwrap();
+        tui_until(&mut t, "the restore dialog", |t| matches!(t.modal(), Some(PromptModal::Restore(_)))).await;
+        assert!(t.contains("closed with `agstew restart`"), "{}", t.text());
+        assert!(t.contains("You restarted the daemon with `agstew restart` at"), "{}", t.text());
+        assert!(!t.contains("from before the restart"), "{}", t.text());
+    });
+}
+
+/// `agstew stop --discard` (and `restart --discard`): archived as `<time>-discarded`, nothing
+/// is offered and the TUI does not ask.
+pub fn reboot_stop_discard_archives_without_asking() {
+    let e = E2e::new("reboot-discard");
+    let (_, st) = e.group_new("throwaway", None, &["/bin/sh"]);
+    wait_snapshot(&e, "the group", |s| snapshot_task(s, &st).is_some());
+    let out = e.ok(&["stop", "--discard"]);
+    assert!(out.contains("stopped") && out.contains("--discard"), "{out}");
+    assert!(!snapshot_path(&e).exists(), "current/ moved away");
+    let dirs = archived(&e);
+    assert!(dirs.iter().any(|d| d.ends_with("-discarded")), "{dirs:?}");
+    let kept = e.runtime_dir().join("state/archive").join(dirs.iter().find(|d| d.ends_with("-discarded")).unwrap());
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(kept.join("snapshot.json")).unwrap()).unwrap();
+    assert_eq!(v["ended_by"], "stop");
+
+    let out = e.ok(&["start", "--no-tui"]);
+    assert!(!out.contains("resume"), "{out}");
+    assert!(restorable(&e).is_none(), "nothing offered after --discard");
+    // The TUI does not ask: the usual first group appears.
+    block_on(async {
+        let mut t = agstew_tui::HeadlessTui::attach(&e.sock, &e.project.display().to_string(), 160, 48)
+            .await
+            .unwrap();
+        tui_until(&mut t, "a fresh first group", |t| t.groups().len() == 1).await;
+        assert!(t.modal().is_none(), "no restore dialog after --discard");
+    });
+    assert_eq!(e.state()[0].id, "g1", "ids start afresh");
+
+    e.ok(&["restart", "--no-tui", "--discard"]);
+    assert!(restorable(&e).is_none(), "nothing offered after restart --discard");
+    assert_eq!(archived(&e).iter().filter(|d| d.contains("-discarded")).count(), 2, "{:?}", archived(&e));
+}
+
+/// A fresh daemon never writes over what the previous one left: a snapshot still pending
+/// (never restored nor declined) is archived as superseded when the next one arrives, whether
+/// the daemon in between was stopped cleanly or crashed.
+pub fn reboot_new_daemon_never_overwrites_the_previous_snapshot() {
+    let e = E2e::new("reboot-keep");
+    let (_, st) = e.group_new("first", None, &["/bin/sh"]);
+    wait_snapshot(&e, "first", |s| snapshot_task(s, &st).is_some());
+    crash(&e);
+    e.ok(&["start", "--no-tui"]);
+    let first = pending_snapshot(&e);
+    assert_eq!(first["groups"][0]["name"], "first", "{first:#}");
+
+    // Left pending (the TUI's `Esc`): a new group meanwhile, then a clean stop.
+    let (g, st) = e.group_new("second", None, &["/bin/sh"]);
+    assert_ne!(g, "g1");
+    wait_snapshot(&e, "second", |s| snapshot_task(s, &st).is_some());
+    e.ok(&["stop"]);
+    e.ok(&["start", "--no-tui"]);
+    assert_eq!(pending_snapshot(&e)["groups"][0]["name"], "second");
+    let sup: Vec<_> = archived(&e).into_iter().filter(|d| d.ends_with("-superseded")).collect();
+    assert_eq!(sup.len(), 1, "{:?}", archived(&e));
+    let old = e.runtime_dir().join("state/archive").join(&sup[0]).join("snapshot.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(old).unwrap()).unwrap();
+    assert_eq!(v["groups"][0]["name"], "first", "the first snapshot is kept");
+
+    // Again, but the daemon in between crashes (unclean).
+    let (_, st) = e.group_new("third", None, &["/bin/sh"]);
+    wait_snapshot(&e, "third", |s| snapshot_task(s, &st).is_some());
+    crash(&e);
+    let snap = restorable(&e).expect("the crashed daemon's session");
+    assert_eq!(snap.ended_by, SessionEnd::Unexpected);
+    assert!(snap.origin.contains("unexpectedly"), "{}", snap.origin);
+    assert_eq!(snap.groups[0].name, "third");
+    let sup: Vec<_> = archived(&e).into_iter().filter(|d| d.ends_with("-superseded")).collect();
+    assert_eq!(sup.len(), 2, "{:?}", archived(&e));
+    let names: Vec<String> = sup
+        .iter()
+        .map(|d| {
+            let p = e.runtime_dir().join("state/archive").join(d).join("snapshot.json");
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            v["groups"][0]["name"].as_str().unwrap_or_default().to_string()
+        })
+        .collect();
+    assert!(names.contains(&"first".into()) && names.contains(&"second".into()), "{names:?}");
+    assert!(e.ok(&["logs", "--daemon", "-n", "200"]).contains("never restored, moved to"));
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {

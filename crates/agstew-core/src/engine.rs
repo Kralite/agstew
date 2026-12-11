@@ -200,6 +200,8 @@ const HANDOFF_VERSION: u32 = 1;
 #[derive(Default)]
 struct EngineInner {
     next_group_num: u64,
+    /// `(before, reserved)`: `next_group_num` before and after [`StewardEngine::reserve_pending_ids`].
+    group_num_reserved: Option<(u64, u64)>,
     next_seq: u64,
     settings: DaemonSettings,
     group_order: Vec<GroupId>,

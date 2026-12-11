@@ -582,10 +582,19 @@ impl RestorePanel {
     }
 }
 
+/// The restore dialog's title: a deliberate stop reads differently from a lost session.
+pub fn restore_title(ended_by: agstew_proto::SessionEnd) -> &'static str {
+    match ended_by {
+        agstew_proto::SessionEnd::Stop => " Restore the session you stopped with `agstew stop`? ",
+        agstew_proto::SessionEnd::Restart => " Restore the session you closed with `agstew restart`? ",
+        _ => " Restore the session from before the restart? ",
+    }
+}
+
 fn render_restore(frame: &mut Frame, area: Rect, panel: &RestorePanel) {
     let rows = panel.rows();
     let popup_w = 120.min(area.width.saturating_sub(4));
-    let popup_h = (rows.len() as u16 + 7).min(area.height.saturating_sub(2));
+    let popup_h = (rows.len() as u16 + 8).min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + area.width.saturating_sub(popup_w) / 2,
         y: area.y + area.height.saturating_sub(popup_h) / 2,
@@ -598,7 +607,7 @@ fn render_restore(frame: &mut Frame, area: Rect, panel: &RestorePanel) {
         .style(surface_style())
         .border_style(Style::default().fg(th().accent).bg(th().surface_bg))
         .title(Span::styled(
-            " Restore the session from before the restart? ",
+            restore_title(panel.snapshot.ended_by),
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(popup);
@@ -606,9 +615,13 @@ fn render_restore(frame: &mut Frame, area: Rect, panel: &RestorePanel) {
     let w = inner.width as usize;
     let mut lines = vec![
         Line::from(Span::styled(
+            truncate_str(&panel.snapshot.origin, w),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
             truncate_str(
                 &format!(
-                    "agstew {} left these WorkGroups when it stopped without `agstew stop`. Agents resume their own sessions; shells replay their screens.",
+                    "agstew {} left these WorkGroups. Agents resume their own sessions; shells replay their screens.",
                     panel.snapshot.agstew_version
                 ),
                 w,
@@ -618,7 +631,7 @@ fn render_restore(frame: &mut Frame, area: Rect, panel: &RestorePanel) {
         Line::from(""),
     ];
     // Keep the cursor row visible.
-    let list_h = inner.height.saturating_sub(4) as usize;
+    let list_h = inner.height.saturating_sub(5) as usize;
     let skip = panel.cursor.saturating_sub(list_h.saturating_sub(1));
     for (i, row) in rows.iter().enumerate().skip(skip).take(list_h) {
         let mark = if panel.is_checked(*row) { "[x]" } else { "[ ]" };

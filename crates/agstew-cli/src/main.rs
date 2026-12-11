@@ -30,10 +30,11 @@ Quick Start:
   agstew install                          Install to ~/.local/bin/agstew & register silent agy hook
   agstew agents                           List built-in (claude/agy/codex/opencode) & custom adapters
   agstew start                            Start the daemon (if needed) and open the TUI
-  agstew stop                             Stop the daemon, closing all sessions
+  agstew stop                             Stop the daemon, closing all sessions (restorable next start)
+  agstew stop --discard                   ... and keep nothing to restore (archived, not offered)
   agstew restart                          stop + start (closes all sessions), reopen TUI
   agstew reload                           Hot-reload the daemon onto this binary, KEEPING sessions (after updating)
-  agstew resume                           After a reboot: restore the WorkGroups and tasks of the lost session
+  agstew resume                           Restore the WorkGroups and tasks of the previous daemon (reboot, crash, stop)
 
 Steward / Worker Coordination & Diagnostics:
   agstew spawn -t \"Auth API\" --agent agy --prompt \"Implement JWT\" --worktree feat-auth
@@ -139,7 +140,7 @@ enum Commands {
     },
 
     /// Start the background daemon (if not running), then open the TUI
-    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon (and says so when a session from before a restart can be restored: `agstew resume`; it never restores by itself). The TUI asks first.\n\nstop / restart are deliberate: nothing is offered for restore after them.")]
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon (and says so when the previous daemon's session can be restored: `agstew resume`; it never restores by itself). The TUI asks first.\n\nWhat the previous daemon had is offered however it ended (a reboot, a crash, `agstew stop` / `restart`), labelled with how and when; `agstew stop --discard` / `restart --discard` keep nothing to offer.")]
     Start {
         /// Only start the daemon; don't open the TUI afterwards
         #[arg(long)]
@@ -147,15 +148,22 @@ enum Commands {
     },
 
     /// Stop the background daemon, CLOSING every session (groups, panes, mailboxes)
-    #[command(after_help = "Everything managed by agstew is terminated. To upgrade without losing sessions, use `agstew reload` instead.")]
-    Stop,
+    #[command(after_help = STOP_AFTER_HELP)]
+    Stop {
+        /// Keep nothing to restore: archive the final snapshot (~/.agstew/state/archive/<time>-discarded)
+        #[arg(long)]
+        discard: bool,
+    },
 
     /// Restart the daemon: stop it (CLOSING all sessions), start a fresh one, open the TUI
-    #[command(after_help = "start / stop / restart are the daemon lifecycle trio; restart = stop + start, so every session is closed.\nTo upgrade agstew WITHOUT losing sessions, use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.")]
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio; restart = stop + start, so every session is closed.\nTo upgrade agstew WITHOUT losing sessions, use `agstew reload`.\n\nLike after `agstew stop`, the closed WorkGroups are offered for restore, never restored by themselves: the TUI asks first (the dialog says they were closed by `agstew restart` at <time>); in scripts `agstew resume --yes` restores them. With --discard nothing is kept to offer (archived as <time>-discarded).\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.\n\nExamples:\n  agstew restart                 # fresh daemon; the TUI offers the closed WorkGroups back\n  agstew restart --no-tui && agstew resume --yes\n  agstew restart --discard       # fresh daemon, nothing offered")]
     Restart {
         /// Only restart the daemon; don't open the TUI afterwards
         #[arg(long)]
         no_tui: bool,
+        /// Keep nothing to restore (archive the final snapshot as <time>-discarded)
+        #[arg(long)]
+        discard: bool,
     },
 
     /// Hot-reload the daemon onto this agstew binary, KEEPING all sessions, then open the TUI
@@ -166,7 +174,7 @@ enum Commands {
         no_tui: bool,
     },
 
-    /// After a reboot (or a daemon crash): restore the WorkGroups and tasks the old daemon had
+    /// Restore the WorkGroups and tasks the previous daemon had (after a reboot, a crash, `agstew stop`)
     #[command(after_help = RESUME_AFTER_HELP)]
     Resume {
         /// Only list what can be restored (WorkGroups, their tasks, and what each one would do)
@@ -634,9 +642,17 @@ enum DaemonAction {
     /// Ensure background daemon is running
     Start,
     /// Gracefully stop background daemon, terminate managed PTYs, and remove socket
-    Stop,
+    Stop {
+        /// Keep nothing to restore (archive the final snapshot)
+        #[arg(long)]
+        discard: bool,
+    },
     /// Stop any running daemon and start a clean background daemon instance
-    Restart,
+    Restart {
+        /// Keep nothing to restore (archive the final snapshot)
+        #[arg(long)]
+        discard: bool,
+    },
     /// Check daemon socket connection, active WorkGroup count, and task count
     Status,
     /// Internal foreground server loop (spawned automatically)
@@ -696,10 +712,15 @@ session pages / columns / splits / sizes, pinned panes, unread mailboxes, notifi
 agent's own session id, the program in the foreground of each shell, and each session's screen \
 history (raw output, at most 2 MiB per session and 64 MiB in all).
 
-When the daemon dies without `agstew stop` (the computer restarted, it crashed or was killed), \
-the next daemon offers that state: `agstew` (the TUI) asks first, `agstew resume` restores it \
-from the command line. `agstew stop` / `restart` close everything on purpose, so nothing is \
-offered after them; `agstew reload` keeps the live sessions and needs no restore.
+However the daemon ended (the computer restarted, it crashed or was killed, or `agstew stop` / \
+`restart`), the next daemon offers that state: `agstew` (the TUI) asks first, `agstew resume` \
+restores it from the command line. The dialog and `--list` say how and when it ended (\"You \
+stopped it with `agstew stop` at <time>\" vs. an unexpected end). WorkGroups and tasks you closed \
+yourself are never offered. `agstew stop --discard` / `restart --discard` keep nothing to offer; \
+`agstew reload` keeps the live sessions and needs no restore. A new daemon never writes over the \
+previous snapshot: an older one still pending is moved to the archive (`<time>-superseded`), and \
+new WorkGroups are numbered after the saved ones, so `agstew resume` still works after the TUI's \
+`Esc` (later).
 
 A restored task keeps its id, title, card, place in the layout, pin and parent:
   agent task (claude, codex, agy)   resumes the agent's own session (`claude --resume <id>`,
@@ -718,8 +739,8 @@ Lost with the old processes (said on the card and in a notification): questions 
 reported `blocked` and was waiting on, running `agstew wait` / `watch` calls. A worktree that
 no longer exists is noted and the task starts in its WorkGroup's directory.
 
-Whatever is not restored (or declined) is moved to ~/.agstew/state/archive/<time>-<why>/, never
-deleted. Screen history can hold secrets: files are 0600 in 0700 directories; turn saving off in
+Whatever is not restored (declined, discarded, superseded, unreadable) is moved to
+~/.agstew/state/archive/<time>-<why>/, never deleted. Screen history can hold secrets: files are 0600 in 0700 directories; turn saving off in
 the TUI's Settings (`Save screen history`) or with \"save_screen_history\": false in
 ~/.agstew/settings.json, and delete old ones with `agstew resume --discard` / rm -r
 ~/.agstew/state/archive.
@@ -731,6 +752,20 @@ Examples:
   agstew resume -g g2 --yes            # only WorkGroup g2
   agstew resume --task g1.t3 --yes     # g1 with its Main and t3 only
   agstew resume --discard              # do not restore; archive it";
+
+const STOP_AFTER_HELP: &str = "\
+Everything managed by agstew is terminated. To upgrade without losing sessions, use `agstew reload` instead.
+
+The daemon saves its state one last time: the next `agstew` offers the WorkGroups back (the \
+dialog says you stopped it with `agstew stop` at <time>), and `agstew resume` restores them. \
+Nothing is restored by itself. WorkGroups and tasks you closed yourself are not offered.
+
+--discard: keep nothing to offer. The final snapshot is moved to \
+~/.agstew/state/archive/<time>-discarded/ (kept, never deleted) and the next start does not ask.
+
+Examples:
+  agstew stop                # restorable next time (`agstew resume`, the TUI asks)
+  agstew stop --discard      # nothing to restore next time";
 
 const NOTIFY_AFTER_HELP: &str = "\
 Notifications are what the TUI's notification center (🔔, key `m`) shows the user. The daemon \
@@ -1157,11 +1192,11 @@ async fn async_main() -> Result<()> {
                 .to_string();
             agstew_tui::run_tui(&socket_path, cwd).await?;
         }
-        Some(Commands::Stop) => {
-            stop_daemon(&socket_path).await;
+        Some(Commands::Stop { discard }) => {
+            stop_daemon(&socket_path, false, discard).await;
         }
-        Some(Commands::Restart { no_tui }) => {
-            stop_daemon(&socket_path).await;
+        Some(Commands::Restart { no_tui, discard }) => {
+            stop_daemon(&socket_path, true, discard).await;
             ensure_daemon(&socket_path).await?;
             use std::io::IsTerminal;
             if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -1169,6 +1204,7 @@ async fn async_main() -> Result<()> {
                     "agstew daemon restarted at {} (all sessions closed)",
                     socket_path.display()
                 );
+                print_restorable_hint(&socket_path).await;
             } else {
                 let cwd = std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
@@ -1203,17 +1239,7 @@ async fn async_main() -> Result<()> {
             if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 println!("agstew daemon running at {}", socket_path.display());
                 // Never restored here: only said, so scripts are not surprised.
-                if let Ok(mut client) = UdsClient::connect(&socket_path).await {
-                    if let Ok(RpcResponse::Restorable { snapshot: Some(s), .. }) =
-                        client.request(&RpcRequest::ListRestorable).await
-                    {
-                        let tasks: usize = s.groups.iter().map(|g| g.tasks.len()).sum();
-                        println!(
-                            "a session from before the restart can be restored ({} WorkGroup(s), {tasks} task(s)): `agstew resume`",
-                            s.groups.len()
-                        );
-                    }
-                }
+                print_restorable_hint(&socket_path).await;
             } else {
                 let cwd = std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
@@ -1242,11 +1268,11 @@ async fn async_main() -> Result<()> {
                 ensure_daemon(&socket_path).await?;
                 println!("agstew daemon running at {}", socket_path.display());
             }
-            DaemonAction::Stop => {
-                stop_daemon(&socket_path).await;
+            DaemonAction::Stop { discard } => {
+                stop_daemon(&socket_path, false, discard).await;
             }
-            DaemonAction::Restart => {
-                stop_daemon(&socket_path).await;
+            DaemonAction::Restart { discard } => {
+                stop_daemon(&socket_path, true, discard).await;
                 ensure_daemon(&socket_path).await?;
                 println!("agstew daemon restarted at {}", socket_path.display());
             }
@@ -3013,6 +3039,9 @@ fn print_restorable(snap: &agstew_proto::RestorableSnapshot) {
         format_age(snap.saved_at_ms),
         snap.agstew_version
     );
+    if !snap.origin.is_empty() {
+        println!("{}", snap.origin);
+    }
     for g in &snap.groups {
         println!("{}  \"{}\"  {}", g.id, g.name, g.dir);
         if let Some(c) = &g.conflict {
@@ -3106,9 +3135,39 @@ async fn live_restart_daemon_onto(socket_path: &Path, exe: Option<&Path>) -> Res
     Ok(true)
 }
 
-async fn stop_daemon(socket_path: &Path) {
+/// Says (never restores) when the previous daemon's session can be restored.
+async fn print_restorable_hint(socket_path: &Path) {
     if let Ok(mut client) = UdsClient::connect(socket_path).await {
-        let _ = client.request(&RpcRequest::Shutdown).await;
+        if let Ok(RpcResponse::Restorable { snapshot: Some(s), .. }) =
+            client.request(&RpcRequest::ListRestorable).await
+        {
+            let tasks: usize = s.groups.iter().map(|g| g.tasks.len()).sum();
+            println!(
+                "the previous session can be restored ({} WorkGroup(s), {tasks} task(s)): `agstew resume`. {}",
+                s.groups.len(),
+                s.origin
+            );
+        }
+    }
+}
+
+/// `agstew stop` / `restart` (`restart`: how the snapshot is labelled). The final snapshot
+/// stays restorable unless `discard`.
+async fn stop_daemon(socket_path: &Path, restart: bool, discard: bool) {
+    if let Ok(mut client) = UdsClient::connect(socket_path).await {
+        let groups = match client.request(&RpcRequest::GetState { group_id: None }).await {
+            Ok(RpcResponse::State { groups, .. }) => groups.len(),
+            _ => 0,
+        };
+        // A daemon older than `StopDaemon` refuses it: stop it the old way (it then saves a
+        // clean snapshot, offered as an `agstew stop`), and archive that ourselves on --discard.
+        let mut legacy = false;
+        if !matches!(client.request(&RpcRequest::StopDaemon { restart, discard }).await, Ok(RpcResponse::Ok)) {
+            legacy = true;
+            if let Ok(mut c) = UdsClient::connect(socket_path).await {
+                let _ = c.request(&RpcRequest::Shutdown).await;
+            }
+        }
         for _ in 0..30 {
             if UdsClient::connect(socket_path).await.is_err() {
                 break;
@@ -3116,7 +3175,22 @@ async fn stop_daemon(socket_path: &Path) {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         let _ = std::fs::remove_file(socket_path);
+        if legacy && discard {
+            if let Some(rt) = socket_path.parent() {
+                let _ = agstew_core::reboot::discard_current(rt);
+            }
+        }
         println!("agstew daemon stopped.");
+        if groups > 0 {
+            if discard {
+                println!("Its {groups} WorkGroup(s) were archived under ~/.agstew/state/archive/ (--discard): nothing will be offered.");
+            } else {
+                println!(
+                    "Its {groups} WorkGroup(s) can be restored at the next start (the TUI asks; `agstew resume`). `{} --discard` keeps nothing.",
+                    if restart { "agstew restart" } else { "agstew stop" }
+                );
+            }
+        }
     } else {
         let _ = std::fs::remove_file(socket_path);
         println!("agstew daemon is not running.");

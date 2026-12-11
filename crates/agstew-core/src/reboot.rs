@@ -3,19 +3,23 @@
 //! A live daemon keeps `~/.agstew/state/current/`: `snapshot.json` (WorkGroups, tasks, layout,
 //! mailboxes, notifications and what each pane was running) and `scrollback/<task>.bin` (the
 //! raw output each session put on screen). Both are written a moment after something changes
-//! (closing a task or a WorkGroup immediately), and a final time with `clean_shutdown` on
-//! `agstew stop`.
+//! (closing a task or a WorkGroup immediately), and a final time when the daemon goes down,
+//! with how it ended (`ended_by`: `agstew stop`, `agstew restart`, a signal).
 //!
-//! A daemon that starts fresh (not through `agstew reload`) moves an unclean `current/` to
-//! `pending/`: that is what `agstew resume` and the TUI's restore dialog offer. Restoring (all
-//! or part of it) or declining moves `pending/` to `archive/<time>-<why>/`; nothing is deleted
-//! except by the user. Every directory is `0700`, every file `0600`.
+//! A daemon that starts fresh (not through `agstew reload`) never writes over what its
+//! predecessor left in `current/`: it moves it to `pending/` (however the old daemon ended:
+//! that is what `agstew resume` and the TUI's restore dialog offer), or to
+//! `archive/<time>-<why>/` when it cannot be offered (unreadable, incomplete). `agstew stop
+//! --discard` archives `current/` itself (`<time>-discarded`). Restoring (all or part of it) or
+//! declining moves `pending/` to the archive too; nothing is deleted except by the user (a
+//! snapshot without any WorkGroup holds nothing to restore and is removed). Every directory is
+//! `0700`, every file `0600`.
 
 use crate::agents::AgentRegistry;
 use crate::pty::ForegroundProcess;
 use agstew_proto::{
-    CardGridLayout, GroupId, MailboxMessage, Notification, RestoreMode, SessionColumn, TaskId,
-    TaskInfo,
+    CardGridLayout, GroupId, MailboxMessage, Notification, RestoreMode, SessionColumn,
+    SessionEnd, TaskId, TaskInfo,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,8 +38,13 @@ pub struct RebootSnapshot {
     pub agstew_version: String,
     pub saved_at_ms: u64,
     pub daemon_pid: u32,
-    /// Written by `agstew stop`: the user closed everything, nothing is offered for restore.
+    /// Ended deliberately (`agstew stop` / `restart`). Still offered for restore (see
+    /// `ended_by`); kept for older builds, which read `clean_shutdown` alone.
     pub clean_shutdown: bool,
+    /// How the daemon ended: set by its final save only (`None` while it runs, so a crash
+    /// leaves `None`). Older snapshots lack it.
+    #[serde(default)]
+    pub ended_by: Option<SessionEnd>,
     pub next_group_num: u64,
     pub next_seq: u64,
     pub next_notification_id: u64,
@@ -151,11 +160,16 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn timestamp_label() -> String {
-    // UTC `YYYYmmdd-HHMMSS` without a date crate.
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    timestamp_label_at(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
+}
+
+/// UTC `YYYYmmdd-HHMMSS` without a date crate.
+fn timestamp_label_at(secs: u64) -> String {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (y, m, d) = civil_from_days(days as i64);
@@ -202,7 +216,48 @@ enum SnapshotHeader {
     Missing,
     Unreadable(String),
     NewerSchema(u32),
-    Usable { clean: bool, groups: usize },
+    Usable { end: SessionEnd, groups: usize },
+}
+
+/// How the daemon that wrote a snapshot ended. Snapshots from before `ended_by` existed: a
+/// clean one was an `agstew stop` (or `restart`, indistinguishable), anything else unexpected.
+pub fn snapshot_end(ended_by: Option<SessionEnd>, clean_shutdown: bool) -> SessionEnd {
+    ended_by.unwrap_or(if clean_shutdown { SessionEnd::Stop } else { SessionEnd::Unexpected })
+}
+
+/// `YYYY-mm-dd HH:MM` in the local time zone.
+pub fn local_time_label(at_ms: u64) -> String {
+    let secs = (at_ms / 1000) as libc::time_t;
+    // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if !ok {
+        return format!("{} (UTC)", timestamp_label_at(at_ms / 1000));
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+/// One sentence saying how and when the saved session ended (shown by the restore dialog and
+/// `agstew resume --list`).
+pub fn origin_text(end: SessionEnd, saved_at_ms: u64) -> String {
+    let at = local_time_label(saved_at_ms);
+    match end {
+        SessionEnd::Stop => format!("You stopped it with `agstew stop` at {at} (not a crash)."),
+        SessionEnd::Restart => format!("You restarted the daemon with `agstew restart` at {at} (not a crash)."),
+        SessionEnd::Signal => format!(
+            "The daemon was ended by a signal at {at} (the computer shutting down, a logout or `kill`)."
+        ),
+        SessionEnd::Unexpected => format!(
+            "The daemon ended unexpectedly (a crash, a power cut or `kill -9`); last saved at {at}."
+        ),
+    }
 }
 
 fn read_header(dir: &Path) -> SnapshotHeader {
@@ -223,8 +278,10 @@ fn read_header(dir: &Path) -> SnapshotHeader {
     if schema == 0 {
         return SnapshotHeader::Unreadable("no schema version".into());
     }
+    let ended_by = v.get("ended_by").and_then(|e| serde_json::from_value(e.clone()).ok());
+    let clean = v.get("clean_shutdown").and_then(|c| c.as_bool()).unwrap_or(false);
     SnapshotHeader::Usable {
-        clean: v.get("clean_shutdown").and_then(|c| c.as_bool()).unwrap_or(false),
+        end: snapshot_end(ended_by, clean),
         groups: v.get("groups").and_then(|g| g.as_array()).map_or(0, Vec::len),
     }
 }
@@ -232,31 +289,42 @@ fn read_header(dir: &Path) -> SnapshotHeader {
 /// What a fresh daemon found from its predecessor (for the daemon log).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rotation {
-    /// Nothing left behind (or a clean `agstew stop`).
+    /// Nothing left behind.
     Nothing,
-    /// The previous daemon's state is now pending restore.
-    Pending { groups: usize },
+    /// A snapshot without any WorkGroup (nothing to restore): removed.
+    Empty,
+    /// The previous daemon's state is now pending restore. `superseded`: an older pending
+    /// snapshot (never restored nor declined) that was moved to the archive to make room.
+    Pending { groups: usize, ended_by: SessionEnd, superseded: Option<PathBuf> },
     /// The previous daemon wrote a newer snapshot format: kept in place, untouched.
     KeptNewer(u32),
     /// An unreadable snapshot was archived.
     ArchivedCorrupt(PathBuf, String),
+    /// `current/` without a `snapshot.json` (only screen history): archived.
+    ArchivedIncomplete(PathBuf),
 }
 
 /// Run once by a daemon that starts fresh (never after a live-restart hand-off): turn what the
-/// previous daemon left in `current/` into `pending/`.
+/// previous daemon left in `current/` into `pending/` (or the archive), so that nothing this
+/// daemon saves overwrites it. However the previous daemon ended (`agstew stop`, `restart`, a
+/// signal, a crash), its WorkGroups are offered for restore.
 pub fn rotate_on_start(runtime_dir: &Path) -> Result<Rotation> {
     let cur = current_dir(runtime_dir);
     if !cur.exists() {
         return Ok(Rotation::Nothing);
     }
     match read_header(&cur) {
-        SnapshotHeader::Missing | SnapshotHeader::Usable { clean: true, .. } => {
-            std::fs::remove_dir_all(&cur).ok();
-            Ok(Rotation::Nothing)
+        SnapshotHeader::Missing => {
+            let empty = std::fs::read_dir(&cur).map(|mut d| d.next().is_none()).unwrap_or(true);
+            if empty {
+                std::fs::remove_dir_all(&cur).ok();
+                return Ok(Rotation::Nothing);
+            }
+            Ok(Rotation::ArchivedIncomplete(archive(runtime_dir, &cur, "incomplete")?))
         }
         SnapshotHeader::Usable { groups: 0, .. } => {
             std::fs::remove_dir_all(&cur).ok();
-            Ok(Rotation::Nothing)
+            Ok(Rotation::Empty)
         }
         SnapshotHeader::NewerSchema(v) => {
             // Leave it for the newer agstew; this daemon writes nothing over it.
@@ -271,15 +339,23 @@ pub fn rotate_on_start(runtime_dir: &Path) -> Result<Rotation> {
             let to = archive(runtime_dir, &cur, "unreadable")?;
             Ok(Rotation::ArchivedCorrupt(to, err))
         }
-        SnapshotHeader::Usable { groups, .. } => {
+        SnapshotHeader::Usable { groups, end } => {
             let pend = pending_dir(runtime_dir);
-            if pend.exists() {
-                archive(runtime_dir, &pend, "superseded")?;
-            }
+            let superseded = if pend.exists() { Some(archive(runtime_dir, &pend, "superseded")?) } else { None };
             std::fs::rename(&cur, &pend)?;
-            Ok(Rotation::Pending { groups })
+            Ok(Rotation::Pending { groups, ended_by: end, superseded })
         }
     }
+}
+
+/// `agstew stop --discard`: archive the final `current/` as `<time>-discarded` (nothing is
+/// offered next time). No-op without one.
+pub fn discard_current(runtime_dir: &Path) -> Result<Option<PathBuf>> {
+    let cur = current_dir(runtime_dir);
+    if !cur.exists() {
+        return Ok(None);
+    }
+    archive(runtime_dir, &cur, "discarded").map(Some)
 }
 
 /// The pending snapshot: `Ok(None)` when there is none; an error when it cannot be used (a
@@ -354,19 +430,23 @@ impl SnapshotWriter {
         }
     }
 
-    /// Save one last time and stop (the daemon is going down).
-    pub fn close(&mut self, engine: &crate::StewardEngine, clean_shutdown: bool) -> Result<()> {
-        let res = self.save(engine, clean_shutdown);
+    /// Save one last time, recording how the daemon ended, and stop (it is going down).
+    pub fn close(&mut self, engine: &crate::StewardEngine, ended_by: SessionEnd) -> Result<()> {
+        let res = self.write(engine, Some(ended_by));
         self.closed = true;
         res
     }
 
-    /// Save the engine's state now (only what changed). `clean_shutdown` on `agstew stop`.
-    pub fn save(&mut self, engine: &crate::StewardEngine, clean_shutdown: bool) -> Result<()> {
+    /// Save the engine's state now (only what changed).
+    pub fn save(&mut self, engine: &crate::StewardEngine) -> Result<()> {
+        self.write(engine, None)
+    }
+
+    fn write(&mut self, engine: &crate::StewardEngine, ended_by: Option<SessionEnd>) -> Result<()> {
         if self.closed {
             return Ok(());
         }
-        let (mut snap, sources) = engine.export_reboot(clean_shutdown);
+        let (mut snap, sources) = engine.export_reboot(ended_by);
         let now = snap.saved_at_ms;
         for t in snap.tasks.iter_mut() {
             let by_signal = t.info.exit_code.is_some_and(|c| c >= 128);
@@ -651,9 +731,14 @@ pub fn plan_task(t: &TaskSnapshot, registry: &AgentRegistry, extra_programs: &[S
 }
 
 /// Text given to an agent that starts afresh in place of its lost session.
-pub fn fresh_agent_prompt(t: &TaskSnapshot, reason: &str, last_lines: &[String]) -> String {
+pub fn fresh_agent_prompt(t: &TaskSnapshot, reason: &str, end: SessionEnd, last_lines: &[String]) -> String {
+    let when = match end {
+        SessionEnd::Stop => "the user stopped agstew (`agstew stop`)",
+        SessionEnd::Restart => "the user restarted agstew (`agstew restart`)",
+        SessionEnd::Signal | SessionEnd::Unexpected => "the computer restarted",
+    };
     let mut p = format!(
-        "(agstew) This task was restored after the computer restarted, but its previous agent session could not be resumed ({reason}). \
+        "(agstew) This task was restored after {when}, but its previous agent session could not be resumed ({reason}). \
          Task {} \"{}\". Last summary: {}",
         t.info.id,
         t.info.title,
@@ -825,12 +910,34 @@ mod tests {
         let write = |json: &str| write_private(&cur.join("snapshot.json"), json.as_bytes()).unwrap();
 
         assert_eq!(rotate_on_start(&rt).unwrap(), Rotation::Nothing);
+        // A deliberate stop is offered too (an older build's `clean_shutdown` alone: a stop).
         write(r#"{"schema":1,"clean_shutdown":true,"groups":[{}]}"#);
-        assert_eq!(rotate_on_start(&rt).unwrap(), Rotation::Nothing);
+        assert_eq!(
+            rotate_on_start(&rt).unwrap(),
+            Rotation::Pending { groups: 1, ended_by: SessionEnd::Stop, superseded: None }
+        );
         assert!(!cur.exists());
+        // A second start never writes over the first: the older pending one is archived.
+        write(r#"{"schema":1,"clean_shutdown":true,"ended_by":"restart","groups":[{}]}"#);
+        let Rotation::Pending { ended_by: SessionEnd::Restart, superseded: Some(old), .. } = rotate_on_start(&rt).unwrap() else {
+            panic!("restart snapshot not pending");
+        };
+        assert!(old.join("snapshot.json").exists() && old.to_string_lossy().ends_with("superseded"));
         write(r#"{"schema":1,"clean_shutdown":false,"groups":[{},{}]}"#);
-        assert_eq!(rotate_on_start(&rt).unwrap(), Rotation::Pending { groups: 2 });
+        assert!(matches!(
+            rotate_on_start(&rt).unwrap(),
+            Rotation::Pending { groups: 2, ended_by: SessionEnd::Unexpected, superseded: Some(_) }
+        ));
         assert!(pending_dir(&rt).join("snapshot.json").exists());
+        // Nothing to restore in it: removed. History without a snapshot: archived.
+        write(r#"{"schema":1,"clean_shutdown":true,"groups":[]}"#);
+        assert_eq!(rotate_on_start(&rt).unwrap(), Rotation::Empty);
+        write_private(&scrollback_file(&cur, "g1.t1"), b"x").unwrap();
+        assert!(matches!(rotate_on_start(&rt).unwrap(), Rotation::ArchivedIncomplete(_)));
+        write(r#"{"schema":1,"groups":[{}]}"#);
+        let to = discard_current(&rt).unwrap().unwrap();
+        assert!(to.to_string_lossy().ends_with("discarded") && !cur.exists());
+        assert_eq!(rotate_on_start(&rt).unwrap(), Rotation::Nothing);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -850,8 +957,20 @@ mod tests {
         let err = load_pending(&rt).unwrap_err().to_string();
         assert!(err.contains("newer agstew"), "{err}");
         assert!(archive_pending(&rt, "declined").unwrap().is_some());
-        assert_eq!(std::fs::read_dir(archive_dir(&rt)).unwrap().count(), 3);
+        // superseded ×2 (+ the one the newer-schema rotation made room from), incomplete,
+        // discarded, unreadable, declined.
+        assert_eq!(std::fs::read_dir(archive_dir(&rt)).unwrap().count(), 7);
         let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn origin_says_how_it_ended() {
+        assert!(origin_text(SessionEnd::Stop, 0).contains("`agstew stop`"));
+        assert!(origin_text(SessionEnd::Restart, 0).contains("`agstew restart`"));
+        assert!(origin_text(SessionEnd::Unexpected, 0).contains("unexpectedly"));
+        assert_eq!(snapshot_end(None, true), SessionEnd::Stop);
+        assert_eq!(snapshot_end(None, false), SessionEnd::Unexpected);
+        assert_eq!(local_time_label(1_700_000_000_000).len(), 16);
     }
 
     #[test]
