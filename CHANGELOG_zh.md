@@ -2,13 +2,18 @@
 
 [English](./CHANGELOG.md) | 中文
 
-## 未发布
+## 0.1.5
+
+_2026-12-11_
 
 - **Main 默认派子任务**：steward 指南（所有 Agent）现在要求 Main 开工前先评估：任务包含两块以上互不依赖的工作，或预计自己要连续工作超过几分钟时，默认先派子任务并行，自己只做拆分、汇总和判断，并在派出后立即告诉你派了什么；只有几步就能完成、或后一步严格依赖前一步结果时才自己做。
 - **通知可以关闭**：Settings → *Notifications*、通知中心内按 `o`（按键提示和 `🔔 On` / `🔕 Off` 开关会显示当前状态），或 `agstew notify off` / `on` / `status`。一个开关对所有工作组生效。关闭期间不产生任何通知（done 汇报、失败退出、未答复的 `blocked` 问题），`agstew notify raise` 会失败并提示 "not raised: the user turned notifications off"（Main 的指南要求它此时改在对话里询问），TUI 不显示标记，只保留一个弱化的 `🔕`，单击仍可打开通知中心。已有的未处理通知保留、隐藏，重新打开后再次显示；关闭期间发生的事不会补发。关闭时 `agstew notify list` 第一行为 `notifications: off`。
 - **设置在重启 Daemon 后保留**：Daemon 设置（主题、静默阈值、Pin 默认值、通知开关）保存在 `~/.agstew/settings.json`，因此重启 Daemon 和升级后都保留，不再只在 `agstew reload` 时保留。
+- **发布脚本出错即失败**：`scripts/release-macos.sh` 和 `scripts/ci-local.sh` 任何一步失败都以非 0 退出（此前 `stage` 中止后在 macOS 自带的 bash 3.2 下仍 exit 0），GitHub API 调用断连时会重试，`stage` 拒绝不是纯版本号的 dist release 标题。`scripts/test-scripts.sh`（shellcheck、bash 3.2、模拟的 `gh`）在 CI 和 `ci-local.sh` 中检查它们。
 
-## 0.1.4 - 2026-12-10
+## 0.1.4
+
+_2026-12-10_
 
 - **通知中心**取代了未读更新红点。通知是 Daemon 中明确记录的条目，只为需要你处理的事情产生：子任务的 `done` 汇报送达 Main，或任务在汇报 done 之前以非 0 退出码退出时，产生 *info*；向 Main 提出的 `blocked` 问题 10 分钟仍未答复，或 Main 用 `agstew notify raise --kind decision` 请你决定时，产生 *decision*。终端输出、空闲 / 运行切换、进度汇报、正常退出、重绘和 `agstew reload` 都不再产生标记。
   - 工作组标签页上 `●` 表示有未处理的 info，`!N` 表示有 N 条未处理的 decision（单纯处于 blocked 的任务不再显示 `!N`），卡片上显示同样的标记，`⎋` 左侧的 `🔔 N` 统计所有工作组。切换到某个组不再清除任何标记。
