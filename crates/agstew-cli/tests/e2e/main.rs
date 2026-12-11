@@ -11,6 +11,8 @@
 //! - `nested`: subtask → sub-subtask chains, sibling-to-sibling wakeup, routing isolation.
 //! - `layout`: card order / session columns / splits / weights / worktree via CLI.
 //! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
+//! - `terminal`: the interactive TUI on a real pty restores every terminal mode on detach and
+//!   on SIGHUP / SIGTERM / SIGINT / SIGQUIT / SIGTSTP.
 //! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
 //! - `prefs`: `agstew prefs` files (global + per project) and their injection into every guide.
 //!
@@ -29,6 +31,7 @@ mod nested;
 mod notify;
 mod prefs;
 mod screenshot;
+mod terminal;
 mod tui;
 mod wakeup;
 
@@ -50,6 +53,7 @@ fn main() {
     tests.extend(nested::tests());
     tests.extend(layout::tests());
     tests.extend(tui::tests());
+    tests.extend(terminal::tests());
     tests.extend(screenshot::tests());
     support::runner::run(tests);
 }

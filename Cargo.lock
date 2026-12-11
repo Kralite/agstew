@@ -13,6 +13,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "libc",
  "serde_json",
  "tokio",
 ]
@@ -58,6 +59,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "ratatui",
+ "signal-hook",
  "tokio",
 ]
 

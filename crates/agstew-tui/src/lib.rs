@@ -4,6 +4,7 @@ pub mod drive;
 pub mod keymap;
 pub mod render;
 pub mod snapshot;
+pub mod term;
 pub mod text_input;
 
 pub use app::run_tui;

@@ -22,6 +22,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 crossterm.workspace = true
+libc.workspace = true
 
 # Unified end-to-end suite. `harness = false` because the same test binary doubles as the
 # scripted fake `claude` / `agy` / `codex` / `opencode` agent processes (see tests/e2e/support/fake_agent.rs).

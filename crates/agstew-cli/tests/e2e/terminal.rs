@@ -1,0 +1,255 @@
+//! The interactive TUI (`agstew tui`) run on a real pseudo-terminal: every exit path must turn
+//! off each terminal mode it turned on (mouse reporting `?1000/1002/1003/1015/1006`, the
+//! alternate screen `?1049`, the kitty keyboard flags, the hidden cursor), or the user's shell is
+//! left printing `35;22;2M…` whenever the mouse moves. Covers `Ctrl-b q` detach, `SIGHUP`
+//! (ssh / terminal gone), `SIGTERM`, `SIGINT`, `SIGQUIT` (each re-raised, so the exit status
+//! still names the signal), and `SIGTSTP` / `SIGCONT` (restored while stopped, re-entered after).
+
+use crate::support::{env::poll, runner::Test, E2e};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub fn tests() -> Vec<Test> {
+    crate::e2e_tests![
+        "terminal";
+        detach_restores_every_terminal_mode,
+        sighup_restores_the_terminal_and_exits_by_the_signal,
+        sigterm_restores_the_terminal_and_exits_by_the_signal,
+        sigint_and_sigquit_restore_the_terminal,
+        sigtstp_restores_then_sigcont_reenters,
+    ]
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// Every mode the TUI turns on, as the bytes that turn it off again.
+const RESTORE: &[(&str, &str)] = &[
+    ("mouse ?1000", "\x1b[?1000l"),
+    ("mouse ?1002", "\x1b[?1002l"),
+    ("mouse ?1003 (any motion)", "\x1b[?1003l"),
+    ("mouse ?1015", "\x1b[?1015l"),
+    ("mouse ?1006 (SGR)", "\x1b[?1006l"),
+    ("alternate screen", "\x1b[?1049l"),
+    ("cursor shown", "\x1b[?25h"),
+    ("keyboard flags popped", "\x1b[<1u"),
+];
+
+/// `agstew tui` as the session leader of a fresh pty, its output collected.
+struct PtyTui {
+    child: Child,
+    master: File,
+    out: Arc<Mutex<Vec<u8>>>,
+}
+
+impl PtyTui {
+    fn start(e: &E2e) -> Self {
+        // A daemon started outside the pty, so it is nobody's child there.
+        e.ok(&["start", "--no-tui"]);
+        let (mut master, mut slave) = (0, 0);
+        let ws = libc::winsize { ws_row: 40, ws_col: 140, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: plain openpty with out-pointers to locals.
+        let rc = unsafe {
+            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &ws as *const _ as *mut _)
+        };
+        assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: both fds were just returned by openpty and are owned here.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut cmd = e.cmd();
+        cmd.arg("tui")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SIGQUIT is re-raised with its default action: no core files from the suite.
+                let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                libc::setrlimit(libc::RLIMIT_CORE, &no_core);
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn agstew tui on a pty");
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (sink, mut reader) = (out.clone(), master.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            // EIO once the last slave fd is closed ends the loop.
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let t = PtyTui { child, master, out };
+        t.wait_for("TUI on the alternate screen with mouse reporting", |o| {
+            contains(o, "\x1b[?1049h") && contains(o, "\x1b[?1003h") && contains(o, "\x1b[>1u")
+        });
+        t.wait_for("first frame drawn", |o| contains(o, "agstew"));
+        t
+    }
+
+    fn output(&self) -> Vec<u8> {
+        self.out.lock().unwrap().clone()
+    }
+
+    fn len(&self) -> usize {
+        self.out.lock().unwrap().len()
+    }
+
+    fn wait_for(&self, what: &str, mut cond: impl FnMut(&[u8]) -> bool) {
+        let ok = poll(WAIT, || cond(&self.output()));
+        assert!(ok, "timed out waiting for {what}; output tail: {:?}", tail(&self.output()));
+    }
+
+    fn signal(&self, sig: i32) {
+        // SAFETY: signalling our own child.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, sig) }, 0);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let mut status = None;
+        let ok = poll(WAIT, || {
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        assert!(ok, "agstew tui did not exit; output tail: {:?}", tail(&self.output()));
+        status.unwrap()
+    }
+
+    /// Wait until the process is stopped (job-control stop, as a shell would see it).
+    fn wait_stopped(&self) {
+        let pid = self.child.id() as i32;
+        let ok = poll(WAIT, || {
+            let mut st = 0;
+            // SAFETY: waitpid on our own child; WUNTRACED only reports the stop, it does not reap.
+            let r = unsafe { libc::waitpid(pid, &mut st, libc::WNOHANG | libc::WUNTRACED) };
+            r == pid && libc::WIFSTOPPED(st)
+        });
+        assert!(ok, "agstew tui did not stop; output tail: {:?}", tail(&self.output()));
+    }
+}
+
+impl Drop for PtyTui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    find(hay, needle).is_some()
+}
+
+fn find(hay: &[u8], needle: &str) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle.as_bytes())
+}
+
+fn rfind(hay: &[u8], needle: &str) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle.as_bytes())
+}
+
+fn tail(out: &[u8]) -> String {
+    String::from_utf8_lossy(&out[out.len().saturating_sub(600)..]).into_owned()
+}
+
+/// Everything written from `mark` on turns off every mode, and nothing turns mouse reporting or
+/// the alternate screen on again afterwards.
+fn assert_restored(out: &[u8], mark: usize, how: &str) {
+    let after = &out[mark..];
+    for (what, seq) in RESTORE {
+        assert!(contains(after, seq), "{how}: {what} not restored ({seq:?}); tail: {:?}", tail(out));
+    }
+    let off = mark + find(after, "\x1b[?1003l").unwrap();
+    for on in ["\x1b[?1003h", "\x1b[?1000h", "\x1b[?1049h"] {
+        if let Some(last_on) = rfind(out, on) {
+            assert!(last_on < off, "{how}: {on:?} written again after the restore");
+        }
+    }
+}
+
+fn detach_restores_every_terminal_mode() {
+    let e = E2e::new("term-detach");
+    let mut t = PtyTui::start(&e);
+    let mark = t.len();
+    t.write(b"\x02"); // Ctrl-b
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    let st = t.wait_exit();
+    assert_eq!(st.code(), Some(0), "detach exits 0: {st:?}");
+    assert_restored(&t.output(), mark, "Ctrl-b q");
+    // The daemon is untouched.
+    e.ok(&["status"]);
+}
+
+fn exits_by_signal(name: &str, sig: i32) {
+    let e = E2e::new(&format!("term-{name}"));
+    let mut t = PtyTui::start(&e);
+    let mark = t.len();
+    t.signal(sig);
+    let st = t.wait_exit();
+    assert_eq!(st.signal(), Some(sig), "{name}: the signal is re-raised after the restore: {st:?}");
+    assert_restored(&t.output(), mark, name);
+    e.ok(&["status"]);
+    let log = std::fs::read_to_string(e.runtime_dir().join("logs/tui.log")).unwrap_or_default();
+    assert!(
+        log.contains(&format!("terminal restored, exiting on signal {sig}")),
+        "{name}: tui.log records the signal exit: {log}"
+    );
+}
+
+fn sighup_restores_the_terminal_and_exits_by_the_signal() {
+    exits_by_signal("SIGHUP", libc::SIGHUP);
+}
+
+fn sigterm_restores_the_terminal_and_exits_by_the_signal() {
+    exits_by_signal("SIGTERM", libc::SIGTERM);
+}
+
+fn sigint_and_sigquit_restore_the_terminal() {
+    exits_by_signal("SIGINT", libc::SIGINT);
+    exits_by_signal("SIGQUIT", libc::SIGQUIT);
+}
+
+fn sigtstp_restores_then_sigcont_reenters() {
+    let e = E2e::new("term-tstp");
+    let mut t = PtyTui::start(&e);
+    let mark = t.len();
+    t.signal(libc::SIGTSTP);
+    t.wait_stopped();
+    // Everything is off while the process is stopped (the shell owns the terminal again).
+    t.wait_for("restore before stopping", |o| contains(&o[mark..], "\x1b[?1049l"));
+    assert_restored(&t.output(), mark, "SIGTSTP");
+
+    let resumed = t.len();
+    t.signal(libc::SIGCONT);
+    t.wait_for("modes on again after SIGCONT", |o| {
+        let a = &o[resumed..];
+        contains(a, "\x1b[?1049h") && contains(a, "\x1b[?1003h") && contains(a, "\x1b[>1u")
+    });
+    t.wait_for("redrawn after SIGCONT", |o| contains(&o[resumed..], "agstew"));
+
+    // Still interactive: detach restores again.
+    let mark = t.len();
+    t.write(b"\x02");
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    let st = t.wait_exit();
+    assert_eq!(st.code(), Some(0), "detach after resume exits 0: {st:?}");
+    assert_restored(&t.output(), mark, "Ctrl-b q after SIGCONT");
+}

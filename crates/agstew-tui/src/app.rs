@@ -17,12 +17,9 @@ use agstew_server::{append_log, install_panic_hook, LogFileKind, UdsClient};
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
     },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
     backend::{Backend, CrosstermBackend},
@@ -33,31 +30,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::term;
+
 pub mod headless;
 
 const IDLE_PRESETS_MS: &[u64] = &[800, 1800, 3000, 5000];
-
-fn emergency_restore_terminal() {
-    let mut stdout = io::stdout();
-    let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-    let _ = disable_raw_mode();
-    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
-}
-
-struct TerminalCleanupGuard {
-    kbd_enhanced: bool,
-}
-
-impl Drop for TerminalCleanupGuard {
-    fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        if self.kbd_enhanced {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        }
-        let _ = disable_raw_mode();
-        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
-    }
-}
 
 pub struct TuiApp {
     socket_path: PathBuf,
@@ -2992,11 +2969,7 @@ impl TuiApp {
 }
 
 pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
-    install_panic_hook(
-        "tui",
-        socket_path.to_path_buf(),
-        Some(emergency_restore_terminal),
-    );
+    install_panic_hook("tui", socket_path.to_path_buf(), Some(term::restore));
     append_log(
         socket_path,
         LogFileKind::Tui,
@@ -3007,24 +2980,38 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
     let client = UdsClient::connect(socket_path).await?;
     let mut app = TuiApp::new(socket_path.to_path_buf(), client, initial_dir).await?;
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let kbd_enhanced = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .is_ok();
-    let _cleanup = TerminalCleanupGuard { kbd_enhanced };
+    // The guard exists before any mode is turned on, so even a failure half-way through `enter`
+    // is undone; it also routes SIGHUP / SIGTERM / SIGINT / SIGQUIT / SIGTSTP to this loop.
+    let cleanup = term::RestoreGuard::arm();
+    term::enter()?;
 
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
 
     let tick_rate = Duration::from_millis(40);
     let mut last_refresh = Instant::now() - tick_rate;
+    let mut exit_signal = None;
 
     while !app.should_quit {
+        match term::take_pending_signal() {
+            Some(sig) if sig == term::SIGTSTP => {
+                append_log(socket_path, LogFileKind::Tui, "INFO", "suspended (SIGTSTP)");
+                term::suspend();
+                term::enter()?;
+                terminal.clear()?;
+                last_refresh = Instant::now() - tick_rate;
+            }
+            Some(sig) => {
+                exit_signal = Some(sig);
+                break;
+            }
+            None => {}
+        }
+        if term::take_needs_reenter() {
+            term::enter()?;
+            terminal.clear()?;
+        }
+
         if last_refresh.elapsed() >= tick_rate {
             app.refresh_logging_errors().await;
             last_refresh = Instant::now();
@@ -3037,6 +3024,18 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
         }
     }
 
+    // Restore before re-raising: the terminal is left as the shell had it.
+    drop(terminal);
+    drop(cleanup);
+    if let Some(sig) = exit_signal {
+        append_log(
+            socket_path,
+            LogFileKind::Tui,
+            "INFO",
+            &format!("terminal restored, exiting on signal {sig}"),
+        );
+        term::raise_default(sig);
+    }
     append_log(socket_path, LogFileKind::Tui, "INFO", "detached TUI cleanly");
     Ok(())
 }

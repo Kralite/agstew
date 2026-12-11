@@ -115,3 +115,30 @@ The TUI enables mouse capture, so selections are drawn by `agstew` itself and th
   ```
 - **Ghostty**: `keybind = performable:cmd+c=copy_to_clipboard`; **kitty** passes it through by default.
 - Hold `Shift` (WezTerm / kitty) or `Option` (iTerm2) while dragging to bypass mouse capture and use the terminal's native selection.
+
+### Terminal modes and restoring them
+
+While it runs, the TUI turns on raw mode, the alternate screen, mouse reporting (`?1000` / `?1002` / `?1003` any-motion / `?1015` / `?1006` SGR), the kitty keyboard flags (`CSI > 1 u`) and hides the cursor. It does not enable bracketed paste or focus events. Every catchable exit turns all of them off again:
+
+| How the TUI ends | What happens |
+|---|---|
+| `Ctrl-b q` / `⎋` detach, an error (a failed draw, stdout gone) | restored on the way out |
+| panic | restored by the panic hook before the crash report |
+| `SIGHUP` (terminal closed, ssh session hung up), `SIGTERM`, `SIGINT`, `SIGQUIT` | restored, then the signal is re-raised, so the exit status still names it; if the TUI is stuck waiting on the daemon, a watchdog restores after 1.5 s |
+| `SIGTSTP` (`kill -TSTP`; `Ctrl-Z` is an ordinary key in raw mode) | restored, the process stops; on `SIGCONT` (`fg`) every mode is turned on again and the screen redrawn |
+| daemon stopped, restarted or upgraded | the TUI does not exit; it reconnects |
+
+Two cases cannot be fixed by `agstew`: `SIGKILL` (`kill -9`) gives the process no chance to run, and when an ssh connection drops while the TUI runs on the remote host, the restore bytes never reach your local terminal, which keeps reporting mouse motion (moving the mouse prints `35;22;2M35;23;3M…` at the prompt). Fix the terminal by hand:
+
+```bash
+printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l\e[?1049l\e[?25h'   # mouse, alt screen, cursor
+reset                                                                    # or a full terminal reset
+```
+
+`agstew` has no command for this on purpose: the terminal that needs it is often the local one, where `agstew` may not be installed, and `reset` works everywhere. To make your shell clean up after any program automatically, zsh users can add a prompt hook to `~/.zshrc` (it only runs when the prompt is drawn, so programs that use the mouse are unaffected):
+
+```zsh
+autoload -Uz add-zsh-hook
+_mouse_reporting_off() { printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l' }
+add-zsh-hook precmd _mouse_reporting_off
+```

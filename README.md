@@ -161,6 +161,7 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - `agstew start` / `stop` / `restart` manage the daemon; `stop` and `restart` close every session.
 - `agstew update [--check]` downloads the latest release, verifies its checksum and hot-reloads the daemon; `agstew reload` hot-reloads onto an already installed binary. Both keep every session.
 - `agstew logs --daemon` / `--tui` / `--crash` read the diagnostic logs under `~/.agstew/logs/`.
+- The TUI restores the terminal however it ends (detach, errors, `SIGHUP` / `SIGTERM` / `SIGINT` / `SIGQUIT`, `SIGTSTP`). Only `kill -9` or a dropped ssh connection can leave a terminal reporting mouse motion (`35;22;2M…` at the prompt); run `reset` there ([details](./docs/tui-and-layout.md#terminal-modes-and-restoring-them)).
 - `agstew screenshot` renders what the TUI shows, without a terminal, as text, ANSI or SVG (`-f`, `-o`, `-g`, `--size`). Without actions it is strictly read-only (no input, layout, focus or resize changes, and nothing it shows is marked handled). With input actions (`key:C-b c`, `type:…`, `click:@text`, `rclick:…`, `drag:…`, `wait:<text>`, or a `--script` file) it drives the TUI for real, so dialogs and menus can be captured; point it at an isolated daemon (`--socket`) for anything you do not want to happen. It never starts a daemon.
 
 ### Agents and configuration

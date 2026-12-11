@@ -161,6 +161,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `agstew start` / `stop` / `restart` 管理 Daemon；`stop` 与 `restart` 会关闭全部会话。
 - `agstew update [--check]` 下载最新发布版、校验校验和并热重载 Daemon；`agstew reload` 热重载到已安装的二进制。两者都保留全部会话。
 - `agstew logs --daemon` / `--tui` / `--crash` 读取 `~/.agstew/logs/` 下的诊断日志。
+- TUI 无论怎样结束（退出、出错、`SIGHUP` / `SIGTERM` / `SIGINT` / `SIGQUIT`、`SIGTSTP`）都会恢复终端。只有 `kill -9` 或 ssh 连接断开会让终端继续上报鼠标移动（提示符下出现 `35;22;2M…`），此时在该终端执行 `reset`（[详情](./docs/tui-and-layout_zh.md#终端模式与恢复)）。
 - `agstew screenshot` 无需终端即可把 TUI 当前显示的内容输出为文本、ANSI 或 SVG（`-f`、`-o`、`-g`、`--size`）。不带动作时严格只读（不发送输入，不改变布局、焦点或 PTY 尺寸，显示的通知也不会被标为已处理）。带输入动作（`key:C-b c`、`type:…`、`click:@文本`、`rclick:…`、`drag:…`、`wait:<文本>`，或 `--script` 文件）时会真实驱动 TUI，可用来截取弹窗和菜单；不希望真正生效的操作应指向隔离的 Daemon（`--socket`）。它不会启动 Daemon。
 
 ### Agent 与配置
