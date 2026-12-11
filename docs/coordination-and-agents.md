@@ -133,6 +133,18 @@ Run `agstew agents` to list all registered adapters along with local binary dete
 | `codex` | `codex` | `agstew wait --any` / `agstew inbox` | Pane Shim appends `-c developer_instructions="<guide>"` |
 | `opencode` | `opencode` | `agstew wait --any` / `agstew inbox` | Pane Shim generates `~/.agstew/context/<task>-opencode.md` on the fly and non-destructively merges it into `"instructions"` in `OPENCODE_CONFIG_CONTENT` |
 
+**Restore after a reboot** (`agstew resume`, see [architecture](./architecture.md#restore-after-a-reboot-reboot-snapshot)): each adapter says how its session is learned and resumed (`AgentAdapter::session_id_env`, `resume_args`, `build_resume_launch`; the `resume` column of `agstew agents`).
+
+| Agent | Session id learned from | Resumed with | Notes |
+|---|---|---|---|
+| `claude` | `--session-id <uuid>` chosen at launch; `SessionStart` hook stdin (`session_id`, also after `/clear`, `/compact`); `CLAUDE_CODE_SESSION_ID` in tool calls | `claude --append-system-prompt <guide> --settings <hook> --resume <id>` | the hook re-adds the guide when `source` is `resume` |
+| `codex` | `CODEX_THREAD_ID` in tool calls | `codex -c developer_instructions=<guide> resume <id>` | the variable is not documented by Codex; seen in codex-cli 0.169 |
+| `agy` | `ANTIGRAVITY_CONVERSATION_ID` in tool calls | `agy … --conversation <id>` | the variable is not documented; seen in the current `agy` |
+| `opencode` | — (no documented way for a running TUI to tell its session) | started afresh with the task's title, summary and last output | `opencode --session <id>` exists, but the id is unknown |
+| custom | the variable named by `session_id_env` | the agent's direct launch + `resume_args` (`{session_id}` replaced) | without both: started afresh |
+
+The id is known only once the agent ran a command (any `agstew` call reports it); an agent that never did starts afresh after a reboot. The daemon removes these variables from every pane's environment.
+
 ---
 
 ## 4. Two Ways to Add a New Agent
@@ -151,13 +163,15 @@ Create a config file at `~/.agstew/agents/<id>.json`; the Daemon and CLI load it
   "prompt_flag": "--prompt",
   "submit_key": "enter",
   "extra_args": [],
-  "passthrough_subcommands": ["auth", "config", "mcp"]
+  "passthrough_subcommands": ["auth", "config", "mcp"],
+  "session_id_env": "MYAGENT_SESSION_ID",
+  "resume_args": ["--resume", "{session_id}"]
 }
 ```
 
-Only `id` and `binary` are required; `display_name` is the name task cards show for the agent (defaults to `id`); `submit_key` (e.g. `cmd+enter`, default `enter`) is the key `agstew send` uses to submit. Afterward, `agstew agents` shows `myagent [custom]`, and you can use `agstew spawn --agent myagent ...` or simply type `myagent` in a pane.
+Only `id` and `binary` are required; `session_id_env` (the variable through which the agent tells the commands it runs its session id) and `resume_args` (what resumes that session; `{session_id}` is replaced) let `agstew resume` bring its sessions back after a reboot — without them a restored task starts the agent afresh with the task's context; `display_name` is the name task cards show for the agent (defaults to `id`); `submit_key` (e.g. `cmd+enter`, default `enter`) is the key `agstew send` uses to submit. Afterward, `agstew agents` shows `myagent [custom]`, and you can use `agstew spawn --agent myagent ...` or simply type `myagent` in a pane.
 
 ### Option 2: Compile-Time Rust `AgentAdapter` Plugin
-1. Add `<vendor>.rs` under `crates/agstew-core/src/agents/` and implement the `AgentAdapter` trait (defining `id`, `display_name`, `binary_name`, `wakeup_strategy`, `injection_strategy`, `render_guide`, `build_direct_launch`, `prepare_shim_exec`, and optionally `card_label` (the short name on task cards, defaulting to `display_name`), `aliases`, `passthrough_subcommands`, `resolve_submit_key`, `install_host_hooks` and `render_hook_output`).
+1. Add `<vendor>.rs` under `crates/agstew-core/src/agents/` and implement the `AgentAdapter` trait (defining `id`, `display_name`, `binary_name`, `wakeup_strategy`, `injection_strategy`, `render_guide`, `build_direct_launch`, `prepare_shim_exec`, and optionally `card_label` (the short name on task cards, defaulting to `display_name`), `session_id_env` / `resume_args` / `build_resume_launch` (restore after a reboot), `aliases`, `passthrough_subcommands`, `resolve_submit_key`, `install_host_hooks` and `render_hook_output`).
 2. Register `Arc::new(<vendor>::VendorAdapter)` in `AgentRegistry::builtin_only()`.
 3. No changes are needed in the protocol layer (`agstew-proto`), TUI (`agstew-tui`), CLI (`agstew-cli`), or the Shim dispatch layer.

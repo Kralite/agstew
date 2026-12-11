@@ -133,6 +133,18 @@ id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以�
 | `codex` | `codex` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 自动追加 `-c developer_instructions="<guide>"` |
 | `opencode` | `opencode` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 动态生成 `~/.agstew/context/<task>-opencode.md` 并无损合并至 `OPENCODE_CONFIG_CONTENT` 的 `"instructions"` |
 
+**重启后恢复**（`agstew resume`，见[架构文档](./architecture_zh.md#重启后恢复reboot-snapshot)）：每个适配器说明如何得知并恢复会话（`AgentAdapter::session_id_env`、`resume_args`、`build_resume_launch`；`agstew agents` 的 `resume` 列）。
+
+| Agent | 会话 ID 来源 | 恢复方式 | 说明 |
+|---|---|---|---|
+| `claude` | 启动时指定 `--session-id <uuid>`；`SessionStart` 钩子的 stdin（`session_id`，`/clear`、`/compact` 后也会触发）；工具调用中的 `CLAUDE_CODE_SESSION_ID` | `claude --append-system-prompt <guide> --settings <hook> --resume <id>` | `source` 为 `resume` 时钩子重新补充指南 |
+| `codex` | 工具调用中的 `CODEX_THREAD_ID` | `codex -c developer_instructions=<guide> resume <id>` | 该变量 Codex 未写入文档；在 codex-cli 0.169 中可见 |
+| `agy` | 工具调用中的 `ANTIGRAVITY_CONVERSATION_ID` | `agy … --conversation <id>` | 该变量未写入文档；在当前 `agy` 中可见 |
+| `opencode` | 无（运行中的 TUI 没有公开的方式告知会话 ID） | 带任务标题、摘要和最后输出重新启动 | `opencode --session <id>` 存在，但拿不到 ID |
+| 自定义 | `session_id_env` 指定的变量 | 直接启动命令 + `resume_args`（替换 `{session_id}`） | 两者缺一则重新启动 |
+
+只有 Agent 执行过命令（任意一次 `agstew` 调用都会上报）后才知道 ID；从未执行过命令的 Agent 重启后会重新启动。Daemon 会从每个窗格的环境中去掉这些变量。
+
 ---
 
 ## 4. 扩展接入新 Agent 的两种方式
@@ -151,11 +163,13 @@ id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以�
   "prompt_flag": "--prompt",
   "submit_key": "enter",
   "extra_args": [],
-  "passthrough_subcommands": ["auth", "config", "mcp"]
+  "passthrough_subcommands": ["auth", "config", "mcp"],
+  "session_id_env": "MYAGENT_SESSION_ID",
+  "resume_args": ["--resume", "{session_id}"]
 }
 ```
 
-其中只有 `id` 与 `binary` 必填；`display_name` 是任务卡片上显示的 Agent 名称（缺省为 `id`）；`submit_key`（如 `cmd+enter`，默认 `enter`）是 `agstew send` 提交消息时使用的发送键。创建后执行 `agstew agents` 即可看到 `myagent [custom]`，并可直接使用 `agstew spawn --agent myagent ...` 或在窗格内直接敲 `myagent`。
+其中只有 `id` 与 `binary` 必填；`session_id_env`（Agent 把会话 ID 告诉其执行的命令所用的环境变量）和 `resume_args`（恢复该会话的参数，`{session_id}` 会被替换）让 `agstew resume` 在重启后恢复它的会话，缺少时恢复的任务会带着任务上下文重新启动 Agent；`display_name` 是任务卡片上显示的 Agent 名称（缺省为 `id`）；`submit_key`（如 `cmd+enter`，默认 `enter`）是 `agstew send` 提交消息时使用的发送键。创建后执行 `agstew agents` 即可看到 `myagent [custom]`，并可直接使用 `agstew spawn --agent myagent ...` 或在窗格内直接敲 `myagent`。
 
 ### 方式二：Rust 编译期 `AgentAdapter` 插件扩展
 1. 在 `crates/agstew-core/src/agents/` 下新增 `<vendor>.rs` 并实现 `AgentAdapter` Trait（定义 `id`、`display_name`、`binary_name`、`wakeup_strategy`、`injection_strategy`、`render_guide`、`build_direct_launch`、`prepare_shim_exec`，以及可选的 `card_label`（任务卡片上的简短名称，缺省为 `display_name`）、`aliases`、`passthrough_subcommands`、`resolve_submit_key`、`install_host_hooks` 与 `render_hook_output`）。

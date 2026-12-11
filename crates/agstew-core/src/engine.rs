@@ -1409,6 +1409,12 @@ impl StewardEngine {
                 (Some(id), label)
             }
         });
+        // Every `agstew` call from inside an agent passes its session id on: nothing to tell
+        // the clients unless something changed.
+        let mut changed = params.title.is_some()
+            || params.status.is_some()
+            || params.summary.is_some()
+            || new_agent.is_some();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let threshold = guard.settings.idle_threshold_ms;
         let rec = guard
@@ -1441,6 +1447,7 @@ impl StewardEngine {
             if rec.info.agent_session.as_ref() != Some(&sess) {
                 rec.info.agent_session = Some(sess);
                 self.persist.notify_one();
+                changed = true;
             }
         }
         let gid = rec.info.group_id.clone();
@@ -1450,7 +1457,9 @@ impl StewardEngine {
             .map(|g| is_task_pinned(&g.session_columns, &params.task_id))
             .unwrap_or(false);
         let snap = Self::snapshot_task_record(&guard.tasks[&params.task_id], pinned, threshold);
-        self.notify.notify_waiters();
+        if changed {
+            self.notify.notify_waiters();
+        }
         Ok(snap)
     }
 

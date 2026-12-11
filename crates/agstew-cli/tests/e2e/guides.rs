@@ -147,7 +147,9 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
         .expect("--settings with the resume hook");
     let v: Value = serde_json::from_str(settings).unwrap();
     let hook = &v["hooks"]["SessionStart"][0];
-    assert_eq!(hook["matcher"], "resume");
+    // Every session start reports Claude's session id (to resume it after a reboot); only a
+    // resume needs the guide again.
+    assert_eq!(hook["matcher"], "startup|resume|clear|compact");
     let cmd = hook["hooks"][0]["command"].as_str().unwrap();
     assert!(cmd.ends_with("hook session-start --agent claude"), "{cmd}");
 
@@ -163,6 +165,32 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
     let ctx = j["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(ctx.contains("[agstew worker · claude]") && ctx.contains(&w.id), "{ctx}");
     assert_eq!(e.ok(&["hook", "session-start", "--agent", "claude"]).trim(), "{}");
+
+    // Claude's stdin: a new conversation (`startup`, `clear`, ...) records its id and adds
+    // nothing; `resume` records it and adds the guide.
+    let hook_with = |input: &str| -> Value {
+        use std::io::Write;
+        let mut c = e.cmd();
+        c.env("AGSTEW_GROUP_ID", &g)
+            .env("AGSTEW_TASK_ID", &w.id)
+            .env("AGSTEW_PARENT_ID", &s)
+            .env("AGSTEW_ROLE", "worker")
+            .env("AGSTEW_SOCKET", &e.sock)
+            .args(["hook", "session-start", "--agent", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let j = hook_with(r#"{"session_id":"11111111-aaaa","source":"startup","hook_event_name":"SessionStart"}"#);
+    assert_eq!(j, serde_json::json!({}));
+    let t = e.wait_task(&w.id, "session id recorded", |t| t.agent_session.is_some());
+    assert_eq!(t.agent_session.unwrap().id, "11111111-aaaa");
+    let j = hook_with(r#"{"session_id":"22222222-bbbb","source":"resume"}"#);
+    assert!(j["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains(&w.id));
+    e.wait_task(&w.id, "resumed id recorded", |t| t.agent_session.as_ref().is_some_and(|s| s.id == "22222222-bbbb"));
 }
 
 pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {

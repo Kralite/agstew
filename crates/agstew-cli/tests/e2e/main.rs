@@ -12,6 +12,7 @@
 //! - `layout`: card order / session columns / splits / weights / worktree via CLI.
 //! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
 //! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
+//! - `reboot`: restore after a reboot (SIGKILL of the daemon and every session), `agstew resume`.
 //! - `prefs`: `agstew prefs` files (global + per project) and their injection into every guide.
 //!
 //! See `docs/testing.md` for the design.
@@ -28,6 +29,7 @@ mod mailbox;
 mod nested;
 mod notify;
 mod prefs;
+mod reboot;
 mod screenshot;
 mod tui;
 mod wakeup;
@@ -51,5 +53,6 @@ fn main() {
     tests.extend(layout::tests());
     tests.extend(tui::tests());
     tests.extend(screenshot::tests());
+    tests.extend(reboot::tests());
     support::runner::run(tests);
 }

@@ -70,12 +70,12 @@ impl StewardEngine {
                 let pinned = is_task_pinned(&g.session_columns, tid);
                 let info = Self::snapshot_task_record(rec, pinned, threshold);
                 let alive = rec.info.exit_code.is_none();
-                // The task's own command is the agent (not one started from its shell).
+                // The task's own command is the agent (not one started from its shell). Its
+                // `agent_pid` may be set too: a direct launch also passes through the shim.
                 let launched_agent = rec
                     .info
                     .agent_id
                     .as_deref()
-                    .filter(|_| rec.agent_pid.is_none())
                     .and_then(|a| registry.resolve(a))
                     .filter(|a| {
                         rec.info.command.first().and_then(|c| Path::new(c).file_name()).is_some_and(|n| {
@@ -83,9 +83,7 @@ impl StewardEngine {
                         })
                     })
                     .map(|a| a.id().to_string());
-                let shell_agent = rec
-                    .agent_pid
-                    .is_some()
+                let shell_agent = (rec.agent_pid.is_some() && launched_agent.is_none())
                     .then(|| rec.active_agent_id())
                     .flatten()
                     .filter(|_| alive);

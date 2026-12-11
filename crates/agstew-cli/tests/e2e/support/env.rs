@@ -118,7 +118,8 @@ impl Builder {
         std::fs::write(
             agents_dir.join(format!("{CUSTOM_AGENT}.json")),
             r#"{"id":"mybot","display_name":"Custom Bot CLI","binary":"mybot","aliases":["mb"],
-                "system_prompt_flag":"--sys-ctx","prompt_flag":"--prompt","passthrough_subcommands":["auth"]}"#,
+                "system_prompt_flag":"--sys-ctx","prompt_flag":"--prompt","passthrough_subcommands":["auth"],
+                "session_id_env":"MYBOT_SESSION","resume_args":["--resume-session","{session_id}"]}"#,
         )
         .unwrap();
 

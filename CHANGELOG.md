@@ -2,6 +2,15 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## Unreleased
+
+- **Restore after a reboot**: the daemon keeps a snapshot of its state in `~/.agstew/state/current/` (written at most every 2 s and right after closing a task or group; files `0600`, directories `0700`): WorkGroups, tasks, cards, pages / columns / splits / sizes, pins, unread mail, notifications, each agent's own session id, each shell's foreground program and directory, and up to 2 MiB of raw screen history per session (64 MiB in all). When the daemon died without `agstew stop` — the computer restarted, it crashed or was killed — the next `agstew` asks before creating a group: every WorkGroup and task with a checkbox and what restoring does (`Space`, `a`, `Enter` restores, `d` declines, `Esc` later). `agstew resume [--list] [--json] [--yes] [-g <group>] [--task <id>]` and `agstew resume --discard` do the same from the command line; `agstew start --no-tui` only prints a hint. Declined, replaced or restored snapshots are moved to `~/.agstew/state/archive/`, never deleted.
+  - Restored tasks keep their ids, titles, parents, cards, layout and pins, show `↻ RESTORED` until they are used, and id counters continue after the old ids. A worktree that still exists is re-attached; a missing one is noted and the task starts in its group's directory.
+  - Agents resume their own sessions with the guide injected as usual: Claude Code `--resume <id>` (new tasks now start with `--session-id`, and the SessionStart hook also records the id after `/clear` and `/compact`), Codex `codex resume <id>`, `agy --conversation <id>`. OpenCode, and any agent whose id was never seen, starts afresh with the task's title, summary and last output. Custom agents can declare `session_id_env` and `resume_args` in their JSON. `agstew agents` shows how each one resumes.
+  - Shells replay their screen history (display only, then a separator), start in their last directory and reopen `vim`, `nvim`, `less`, `man`, `htop`, `top`, `btop`, `tail -f`, `ssh <host>`, a bare REPL, or a program listed in `restore_programs` in `~/.agstew/settings.json`; any other command (a build, `rm`, a deploy) is put at the zsh prompt or into bash's history and printed — never run. An agent started inside a shell is resumed there.
+  - What the old processes took with them is said on the card and in the notification center: unanswered `blocked` questions and running `wait` / `watch` calls.
+  - `agstew stop` / `restart` are deliberate (nothing is offered afterwards); `reload` / `update` keep the live sessions as before. `SIGTERM` / `SIGHUP` save the snapshot before the daemon exits. Screen history can hold secrets: Settings → *Save Screen History* (or `"save_screen_history": false`) turns it off and deletes what was saved.
+
 ## 0.1.5
 
 _2026-12-11_

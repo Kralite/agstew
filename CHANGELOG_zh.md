@@ -2,6 +2,15 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## Unreleased
+
+- **重启后恢复**：Daemon 把状态快照保存在 `~/.agstew/state/current/`（最多每 2 秒写一次，关闭任务或工作组后立即写；文件 `0600`、目录 `0700`），包括工作组、任务、卡片、页 / 列 / 拆分 / 尺寸、Pin、未读信箱、通知、各 Agent 自己的会话 ID、各 Shell 的前台程序和目录，以及每个会话最多 2 MiB（合计 64 MiB）的原始屏幕历史。Daemon 不是经 `agstew stop` 退出时（电脑重启、崩溃或被杀），下一次 `agstew` 在创建工作组之前先询问：每个工作组和任务带复选框并写明恢复时做什么（`Space`、`a`，`Enter` 恢复，`d` 不恢复，`Esc` 稍后）。命令行用 `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` 和 `agstew resume --discard`；`agstew start --no-tui` 只给出提示。不恢复、被替换或已恢复的快照移到 `~/.agstew/state/archive/`，不会删除。
+  - 恢复的任务保持原 ID、标题、父任务、卡片、布局和 Pin，被使用前显示 `↻ RESTORED`，ID 计数器接着旧 ID 继续。仍存在的 Worktree 重新挂上；已不存在的会注明，任务改在工作组目录中启动。
+  - Agent 恢复到各自原来的会话，并照常注入指南：Claude Code `--resume <id>`（新任务现在以 `--session-id` 启动，SessionStart 钩子在 `/clear`、`/compact` 之后也会记录 ID），Codex `codex resume <id>`，`agy --conversation <id>`。OpenCode 以及从未拿到会话 ID 的 Agent 带着任务标题、摘要和最后输出重新启动。自定义 Agent 可在 JSON 中声明 `session_id_env` 和 `resume_args`。`agstew agents` 显示每个 Agent 的恢复方式。
+  - Shell 回放屏幕历史（仅显示，之后一条分隔线），在原目录启动，并重新打开 `vim`、`nvim`、`less`、`man`、`htop`、`top`、`btop`、`tail -f`、`ssh <主机>`、不带参数的 REPL，或 `~/.agstew/settings.json` 中 `restore_programs` 列出的程序；其他命令（构建、`rm`、部署）放到 zsh 提示符上或写入 bash 历史并打印——绝不执行。在 Shell 中启动的 Agent 在该 Shell 中恢复。
+  - 随旧进程丢失的内容会在卡片和通知中心说明：未答复的 `blocked` 问题、正在运行的 `wait` / `watch`。
+  - `agstew stop` / `restart` 是主动关闭（之后不询问）；`reload` / `update` 照旧保留运行中的会话。`SIGTERM` / `SIGHUP` 会在 Daemon 退出前保存快照。屏幕历史可能包含敏感信息：设置 → *Save Screen History*（或 `"save_screen_history": false`）可关闭并删除已保存的内容。
+
 ## 0.1.5
 
 _2026-12-11_

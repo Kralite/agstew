@@ -25,6 +25,7 @@ It is a persistent multiplexer like `tmux` (sessions live in a background daemon
 - **Flexible layout** — sessions are arranged in columns that can be split vertically, resized by dragging borders and spread over several pages; cards and panes are rearranged by drag and drop, from the page layout popup, or with `agstew layout`.
 - **Git worktrees** — a task can get its own `agstew/<name>` branch and worktree directory (a checkbox in the TUI, or `--worktree` on the CLI), so parallel agents do not edit the same checkout. Clean worktrees are removed when the task closes.
 - **Hot upgrade** — `agstew update` downloads a new release and switches the running daemon onto it in the same process (`agstew reload` does the same for a binary you installed yourself); every terminal, agent and layout keeps running across the upgrade.
+- **Restore after a reboot** — the daemon keeps a snapshot of its WorkGroups, tasks, layout and screens. After a restart of the computer (or a crash), `agstew` asks whether to restore them: ids, cards and layout come back, Claude Code, Codex and `agy` resume their own sessions, and shells replay their screen history and reopen `vim` / `less` / `htop`-like programs (anything else is only typed at the prompt, never run).
 - **Your preferences, on your machine** — `agstew prefs append "..."` records how you want agents to work (globally or per project, kept under `~/.agstew/`, never in the repository); every task agstew starts gets them in its guide, and Main records new ones when you say "from now on…".
 - **One-step install** — a single shell command installs a prebuilt binary; shims, context injection and the `agy` hook are set up on first launch, with no configuration files to write.
 
@@ -161,22 +162,26 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - `agstew start` / `stop` / `restart` manage the daemon; `stop` and `restart` close every session.
 - `agstew update [--check]` downloads the latest release, verifies its checksum and hot-reloads the daemon; `agstew reload` hot-reloads onto an already installed binary. Both keep every session.
 - `agstew logs --daemon` / `--tui` / `--crash` read the diagnostic logs under `~/.agstew/logs/`.
+- **Restore after a reboot**: the daemon saves its state to `~/.agstew/state/current/` a moment after each change (WorkGroups, tasks, cards, pages, columns, splits and sizes, pins, unread mail, notifications, each agent's session id, each shell's foreground program and directory, and up to 2 MiB of screen history per session, 64 MiB in all). When the daemon died without `agstew stop` (a reboot, a crash, a kill), the next `agstew` asks first: check or uncheck groups and tasks (`Space`, `a`), `Enter` restores, `d` declines (the snapshot is archived, never deleted), `Esc` decides later. `agstew resume [--list] [--json] [--yes] [-g <group>] [--task <id>]` / `agstew resume --discard` do the same from the command line; `agstew start --no-tui` only prints a hint.
+  - Restored tasks keep their ids, titles, parents, cards and places in the layout and show `↻ RESTORED` until used. An agent task resumes its own session (`claude --resume`, `codex resume`, `agy --conversation`, a custom agent's `resume_args`), guide injected as usual; an agent that cannot (OpenCode, or no session id was seen) starts afresh with the task's title, summary and last output. A shell replays its screen (display only), starts in its last directory and reopens a viewer/monitor (`vim`, `nvim`, `less`, `man`, `htop`, `top`, `btop`, `tail -f`, `ssh host`, a bare REPL, plus `restore_programs` in `~/.agstew/settings.json`); any other command is put at the prompt (zsh) or into the history and printed (bash), never run.
+  - Lost with the old processes, and said so on the card and in the notification center: `blocked` questions waiting for an answer and running `wait` / `watch` calls. A worktree that no longer exists is noted and the task starts in its group's directory.
+  - `agstew stop` / `restart` close everything on purpose, so nothing is offered after them; `agstew reload` / `update` keep the live sessions. Files are `0600` in `0700` directories; screen history may contain secrets: turn it off in Settings (*Save Screen History*) or with `"save_screen_history": false`, and remove old snapshots under `~/.agstew/state/archive/`.
 - `agstew screenshot` renders what the TUI shows, without a terminal, as text, ANSI or SVG (`-f`, `-o`, `-g`, `--size`). Without actions it is strictly read-only (no input, layout, focus or resize changes, and nothing it shows is marked handled). With input actions (`key:C-b c`, `type:…`, `click:@text`, `rclick:…`, `drag:…`, `wait:<text>`, or a `--script` file) it drives the TUI for real, so dialogs and menus can be captured; point it at an isolated daemon (`--socket`) for anything you do not want to happen. It never starts a daemon.
 
 ### Agents and configuration
 
-| Agent | Wake-up mechanism | Context injection |
-|---|---|---|
-| `claude` | `Monitor` streaming `agstew watch` | `--append-system-prompt` via pane shim |
-| `agy` | Background Task on `agstew wait --any` | `SessionStart` hook |
-| `codex` | `agstew wait --any` / `inbox` | `-c developer_instructions=…` via pane shim |
-| `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` instructions |
-| custom | — | `~/.agstew/agents/<id>.json` |
+| Agent | Wake-up mechanism | Context injection | Restore after a reboot |
+|---|---|---|---|
+| `claude` | `Monitor` streaming `agstew watch` | `--append-system-prompt` via pane shim | `--resume <session id>` |
+| `agy` | Background Task on `agstew wait --any` | `SessionStart` hook | `--conversation <id>` |
+| `codex` | `agstew wait --any` / `inbox` | `-c developer_instructions=…` via pane shim | `codex resume <id>` |
+| `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` instructions | started afresh with the task's context |
+| custom | — | `~/.agstew/agents/<id>.json` | `resume_args` + `session_id_env`, else afresh |
 
 - `agstew agents` lists the registered adapters and whether each binary was found; `agstew context` prints the guide injected into the current pane.
 - **Preferences** (`agstew prefs show | path | edit | set | append | clear | list`): free-form Markdown in `~/.agstew/preferences.md` (global) and `~/.agstew/projects/<name>-<hash>/preferences.md` (per project: the Git repository root, a worktree counting as its main repository, else the directory). They are added to the guide of every task agstew launches, Main and subtasks, as the user's preferences on this machine: they take precedence over a repository's default practices but grant no permissions. Up to 8 KiB per file; tasks already running can read them with `agstew prefs show`. Do not store secrets there. Details: [docs/coordination-and-agents.md](./docs/coordination-and-agents.md#2-single-binary-dynamic-context-injection-no-external-skills).
 - The coordination guide is injected only inside agstew panes (PATH shim / `SessionStart` hook); the same agents started in other terminals are unaffected.
-- **Settings** (`S`): color theme (six themes), idle threshold, mouse-wheel policy for TUI apps in panes, auto-copy on select, and whether new tasks are pinned by default. Theme, idle threshold and pin default are stored in the daemon and shared by all TUIs.
+- **Settings** (`S`): color theme (six themes), idle threshold, mouse-wheel policy for TUI apps in panes, auto-copy on select, whether new tasks are pinned by default, notifications, and whether screen history is saved for a restore after a reboot. Everything but the wheel and copy policies is stored in the daemon and shared by all TUIs.
 - **Files and environment**: `~/.agstew/preferences.md` and `~/.agstew/projects/*/preferences.md` (your preferences), `~/.agstew/agents/<id>.json` (custom agents), `~/.agstew/submit_keys.json` or `AGSTEW_SUBMIT_KEY_<AGENT>` (submit keys), `.worktreeinclude` (worktree files), `AGSTEW_NO_AUTO_SETUP=1` (skip the automatic `agy` hook), `AGSTEW_NO_REPORT_REMINDER=1` (no reminder on `send`), `GH_TOKEN` / `GITHUB_TOKEN` (GitHub quota for `agstew update`).
 
 ### CLI reference
@@ -188,6 +193,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew` / `agstew tui` | Open or re-attach the TUI |
 | `agstew start` / `stop` / `restart` | Start / stop / stop + start the daemon (stop and restart close every session) |
 | `agstew reload` | Hot-reload onto the installed binary, keeping every session |
+| `agstew resume [--list] [--json] [--yes] [-g <group>] [--task <id>]` / `--discard` | After a reboot: list, restore (all or some) or archive the session the old daemon left |
 | `agstew update [--check]` | Self-upgrade to the latest release and hot-reload the daemon |
 | `agstew group list` / `new --name <n> [--agent <id>]` / `rename` / `close` | Manage WorkGroup tabs; a new group follows its Main terminal's directory |
 | `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <name>] [--pin\|--no-pin] [-- <cmd>]` | Spawn a subtask (unpinned when spawned from inside a task) |

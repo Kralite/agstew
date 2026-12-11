@@ -23,12 +23,32 @@
 
 窗格里的 Shell 和 Agent 完全无感。`agstew watch` 流与阻塞中的 `agstew wait` 会自动重连（正常结束的 watch 会发送显式的 `WatchEnded` 帧，从而能识别出连接是被中断的），TUI 会在下一次请求时自动重连。早于此功能的旧守护进程无法交接，需要先执行一次 `agstew restart`。`start` / `stop` / `restart` 是常规的生命周期三件套：`stop`（以及 `restart` = stop + start）会关闭全部会话。
 
+### 重启后恢复（reboot snapshot）
+
+热重载保留进程；重启（或崩溃、`kill -9`）则会丢失进程。为此 Daemon 在磁盘上保存快照，之后的 Daemon 可据此重建。它不取代热重载的交接：reload 交接的是活着的 PTY，不会询问恢复。
+
+```
+~/.agstew/state/                (0700)
+  current/                      运行中的 Daemon 写入
+    snapshot.json               (0600) schema、版本、pid、clean_shutdown、ID 计数器、工作组、任务
+    scrollback/<task>.bin       (0600) 原始 PTY 输出（保留 ANSI），每个任务最多 2 MiB，合计 64 MiB
+  pending/                      上一个 Daemon 留下的（新 Daemon 全新启动时移到这里）
+  archive/<UTC 时间>-<原因>/     restored / restored-partly / declined / superseded / unreadable
+```
+
+- **写入**：后台循环最多每 2 秒保存一次，关闭工作组或任务后立即保存；`snapshot.json` 只在内容变化时重写，scrollback 文件只在该任务有新输出时重写（原子替换，`0600`）。`agstew stop` / `restart` 写入 `clean_shutdown: true`（主动关闭，下次不询问）；`SIGTERM` / `SIGHUP`（注销或关机）在退出前以 `clean_shutdown: false` 保存。最近 10 秒内被信号杀死的任务按之前的状态保存，因此关机时先被杀掉的进程仍能恢复。
+- **每个任务记录的内容**：`TaskInfo`（ID、标题、角色、父任务、Agent、cwd、Worktree、Pin、Agent 自己的会话 ID）、未读信箱消息、未答复的 `blocked` 问题、任务命令是哪个 Agent（或 Shim 记录的在 Shell 中启动的 Agent）、尺寸、pid，以及终端的前台进程（对 PTY master 调用 `tcgetpgrp`，再从 macOS 的 `KERN_PROCARGS2` / `proc_pidinfo` 或 Linux 的 `/proc` 读取 argv 和 cwd）。
+- **Agent 会话 ID**：Claude Code 以 `--session-id <uuid>` 启动，并通过 `SessionStart` 钩子（`--settings`，`/clear`、`/compact` 之后也会触发）上报 ID；Codex（`CODEX_THREAD_ID`）、`agy`（`ANTIGRAVITY_CONVERSATION_ID`）和 Claude（`CLAUDE_CODE_SESSION_ID`）会把 ID 导出给它们执行的命令，因此 Agent 发起的任何 `agstew` 调用都会顺带上报（`UpdateTask.agent_session`）；自定义 Agent 用 `session_id_env` 指定变量名。Daemon 会从窗格环境中去掉这些变量，嵌套的 Agent 不会继承父 Agent 的 ID。
+- **启动**：全新启动（不是热重载交接的 `--resume`）的 Daemon 把非正常退出留下的 `current/` 移到 `pending/`（正常退出或为空的删除，无法读取的归档，更新 schema 的留给对应版本）。`ListRestorable` 描述 `pending/` 及每个任务的恢复方式；`RestoreSnapshot { group_ids, task_ids }` 重建所选工作组（任务所在组的 Main 总会一起恢复；未恢复的父任务的子任务改挂到最近的被恢复祖先），保持原 ID、卡片网格、页/列/拆分/权重和 Pin，把 ID 计数器提高到不低于快照中的值，并归档 `pending/`。ID 已被占用的工作组会跳过。`DiscardRestorable` 直接归档。
+- **重建任务**（`plan_task`）：Agent 任务恢复其会话（`AgentAdapter::build_resume_launch`，照常注入指南）；没有可恢复的 ID 时，带着标题、摘要、丢失的问题和最后 20 行输出重新启动。Shell 先回放 scrollback（在 Shell 启动前送入新的 `vt100` 解析器和历史，再加一条分隔线），在原目录启动；在其中发现的 Agent 在 Shell 中恢复；白名单内的查看类程序通过 zsh 代理 `.zshrc`（`AGSTEW_RESTORE_RUN`，一次性 `precmd`）或 bash `--rcfile` 重新运行；其他命令放到 zsh 提示符上（`print -z`）或写入 bash 历史，其他 Shell 则打印出来。恢复的任务带有 `TaskInfo.restored`（方式和说明，显示在卡片上），直到它汇报或收到输入。
+
 ### 后台生命周期与日志命令
 ```bash
 agstew start            # 按需启动守护进程并打开 TUI（--no-tui 仅启动）
 agstew stop             # 停止守护进程（关闭全部会话）并移除 Socket 文件
 agstew restart          # stop + start：关闭全部会话后重新启动并打开 TUI（--no-tui 仅重启）
 agstew reload           # 热重载到当前二进制，保留全部会话，并打开 TUI（--no-tui 仅重载）
+agstew resume           # 重启后：恢复上一个 Daemon 留下的会话（--list、--yes、-g、--task、--discard）
 agstew logs --daemon    # 查看后台守护进程日志 (~/.agstew/logs/daemon.log)
 agstew logs --tui       # 查看 TUI 客户端日志 (~/.agstew/logs/tui.log)
 agstew logs --crash     # 查看崩溃堆栈回溯日志 (~/.agstew/logs/crash.log)

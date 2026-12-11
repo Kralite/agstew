@@ -432,6 +432,11 @@ const REOPEN_ANY_ARGS: &[&str] = &[
     "vim", "nvim", "vi", "view", "nano", "emacs", "less", "more", "most", "man", "htop", "top",
     "btop", "atop", "glances",
 ];
+/// Options that make a viewer or editor run commands or scripts.
+const REOPEN_DENY_ARGS: &[&str] = &[
+    "-c", "--cmd", "-S", "-s", "-u", "-x", "--eval", "-l", "--load", "-f", "--funcall", "--batch",
+    "--script", "--script-file", "-P", "--pager", "-H", "--html", "-E", "--exec",
+];
 /// Reopened only with no arguments: REPLs (with arguments they would run a script).
 const REOPEN_BARE: &[&str] = &[
     "python", "python3", "ipython", "node", "irb", "ghci", "lua", "bun", "deno", "R", "julia",
@@ -453,7 +458,13 @@ pub fn safe_to_reopen(argv: &[String], extra: &[String]) -> bool {
         return true;
     }
     if REOPEN_ANY_ARGS.contains(&name) {
-        return true;
+        // Viewers and editors, unless told to run something (`vim -c '!…'`, `less +!…`,
+        // `man -P <cmd>`, `emacs --eval …`): those are only put at the prompt.
+        return !argv[1..].iter().any(|a| {
+            a.starts_with('+')
+                || REOPEN_DENY_ARGS.contains(&a.as_str())
+                || REOPEN_DENY_ARGS.iter().any(|d| d.starts_with("--") && a.starts_with(&format!("{d}=")))
+        });
     }
     let versioned_python = name
         .strip_prefix("python")
@@ -709,6 +720,11 @@ mod tests {
             &["python3", "deploy.py"],
             &["watch", "kubectl", "apply", "-f", "x"],
             &["make", "release"],
+            &["vim", "-c", "!rm -rf x", "f"],
+            &["nvim", "+!make deploy"],
+            &["less", "+!sh"],
+            &["man", "-P", "sh -c x", "ls"],
+            &["emacs", "--eval=(shell-command \"x\")"],
             &[],
         ] {
             assert!(!safe_to_reopen(&v(no), &none), "{no:?}");

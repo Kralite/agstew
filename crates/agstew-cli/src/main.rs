@@ -139,7 +139,7 @@ enum Commands {
     },
 
     /// Start the background daemon (if not running), then open the TUI
-    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon.")]
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon (and says so when a session from before a restart can be restored: `agstew resume`; it never restores by itself). The TUI asks first.\n\nstop / restart are deliberate: nothing is offered for restore after them.")]
     Start {
         /// Only start the daemon; don't open the TUI afterwards
         #[arg(long)]
@@ -610,9 +610,11 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
 
 #[derive(Subcommand, Debug)]
 enum HookEvent {
-    /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`)
+    /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`).
+    /// With `--agent claude` it reads Claude's hook input on stdin: it records `session_id` for the
+    /// pane's task (resumed after a reboot) and adds the guide only when `source` is `resume`
     SessionStart {
-        /// Agent whose hook format to emit (`agy` default, `claude` for resumed Claude sessions)
+        /// Agent whose hook format to emit (`agy` default, `claude` for Claude Code sessions)
         #[arg(long, default_value = "agy")]
         agent: String,
     },

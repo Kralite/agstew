@@ -445,3 +445,78 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn ctx() -> TaskSessionEnv {
+        TaskSessionEnv {
+            group_id: "g1".into(),
+            task_id: "g1.t2".into(),
+            parent_id: Some("g1.t1".into()),
+            role: TaskRole::Worker,
+            socket_path: Some(PathBuf::from("/tmp/agstew-test.sock")),
+            cwd: None,
+        }
+    }
+
+    fn resume(agent: &str) -> Option<Vec<String>> {
+        let reg = AgentRegistry::default();
+        let a = reg.resolve(agent).unwrap();
+        a.build_resume_launch(&ctx(), "SID-123").unwrap().map(|p| {
+            assert_eq!(p.session_id.as_deref(), Some("SID-123"));
+            p.command
+        })
+    }
+
+    #[test]
+    fn claude_resumes_by_id_with_the_guide_and_without_a_new_session_id() {
+        let cmd = resume("claude").unwrap();
+        assert_eq!(cmd[0], "claude");
+        assert!(cmd.windows(2).any(|w| w == ["--resume", "SID-123"]), "{cmd:?}");
+        assert!(cmd.iter().any(|a| a == "--append-system-prompt"), "{cmd:?}");
+        assert!(cmd.iter().any(|a| a == "--settings"), "SessionStart hook: {cmd:?}");
+        assert!(!cmd.iter().any(|a| a == "--session-id"), "{cmd:?}");
+        // A new task gets a fresh id it can be resumed with.
+        let reg = AgentRegistry::default();
+        let p = reg.resolve("claude").unwrap().build_direct_launch(&ctx(), Some("hi")).unwrap();
+        let id = p.session_id.clone().unwrap();
+        assert!(p.command.windows(2).any(|w| w[0] == "--session-id" && w[1] == id), "{:?}", p.command);
+        assert_eq!(id.len(), 36);
+    }
+
+    #[test]
+    fn codex_resumes_with_its_subcommand_after_the_options() {
+        let cmd = resume("codex").unwrap();
+        assert_eq!(cmd[0], "codex");
+        let n = cmd.len();
+        assert_eq!(&cmd[n - 2..], ["resume", "SID-123"], "{cmd:?}");
+        // Guide options stay before the subcommand.
+        assert!(cmd[..n - 2].iter().any(|a| a == "-c"), "{cmd:?}");
+    }
+
+    #[test]
+    fn agy_resumes_its_conversation() {
+        let cmd = resume("agy").unwrap();
+        assert_eq!(cmd[0], "agy");
+        assert!(cmd.ends_with(&["--conversation".to_string(), "SID-123".to_string()]), "{cmd:?}");
+    }
+
+    #[test]
+    fn opencode_cannot_resume_by_id() {
+        assert!(resume("opencode").is_none());
+        let reg = AgentRegistry::default();
+        assert!(reg.resolve("opencode").unwrap().resume_strategy().starts_with("not supported"));
+    }
+
+    #[test]
+    fn session_env_vars_are_the_ones_stripped_from_panes() {
+        let reg = AgentRegistry::default();
+        for a in reg.adapters() {
+            if let Some(var) = a.session_id_env() {
+                assert!(AGENT_SESSION_ENV_VARS.contains(&var), "{var} must not leak into child panes");
+            }
+        }
+    }
+}
