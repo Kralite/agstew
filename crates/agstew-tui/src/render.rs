@@ -1005,7 +1005,7 @@ pub const TAB_UNSEEN_DOT: &str = " ●";
 /// `" agstew "` when the longer label would leave too little room for the group tabs and `[+]`
 /// (`tabs_w`, gaps included) within `avail` columns.
 pub fn brand_label(avail: u16, tabs_w: u16) -> String {
-    let long = format!(" agstew v{} ", env!("CARGO_PKG_VERSION"));
+    let long = format!(" agstew v{} ", agstew_proto::build_version());
     if display_width(&long) as u16 + 1 + tabs_w <= avail {
         long
     } else {
@@ -4639,7 +4639,7 @@ mod tests {
 
     #[test]
     fn brand_shows_the_version_only_when_the_group_tabs_still_fit() {
-        let version = format!(" agstew v{} ", env!("CARGO_PKG_VERSION"));
+        let version = format!(" agstew v{} ", agstew_proto::build_version());
         let mut g2 = sample_group();
         g2.id = "g2".into();
         g2.name = "second-group".into();

@@ -50,6 +50,14 @@ cargo test --workspace
 3. Every new push: repeat 1-2 (the label skips GitHub's macOS run; the status shows which commit the Mac checked). In the PR description write "macOS checked locally (`scripts/ci-local.sh`) on <sha>".
 4. Merge (merge commit) only with an up-to-date branch: the push to main then skips GitHub's macOS run too (its gate sees the merged head's `macos (local)` status and the same tree, and posts the status on the merge commit). Otherwise main's macOS run happens as usual. To return a PR to GitHub's macOS runners, remove the label and re-run `CI (macOS)`.
 
+### Build versions
+
+`crates/agstew-cli/build.rs` sets the version every build reports (`agstew --version`, the TUI's top bar, saved snapshots; `agstew_proto::build_version()`), never `Cargo.toml`:
+- exactly on a release tag `vX.Y.Z`, without git, outside a checkout (source tarball) or in a shallow clone without tags: the `Cargo.toml` version, plain `X.Y.Z` (so every release build, `release-build.yml` and `release-macos.sh stage` alike, reports the tag's version, which `release-macos.sh verify` checks);
+- any other commit: `<next>-dev.<commits since the tag>+g<short sha>[.dirty]` from `git describe --tags --match 'v[0-9]*' --exclude '*-*'`, e.g. `v0.1.5-12-g32d6278` → `0.1.6-dev.12+g32d6278`; `<next>` is the tag's patch + 1 (or the `Cargo.toml` version when higher), `.dirty` when tracked files differ from the commit;
+- `AGSTEW_BUILD_VERSION=<v>` in the build environment overrides both.
+`agstew update` compares versions as SemVer (`0.1.5 < 0.1.6-dev.N < 0.1.6`; `+…` ignored) and says when it runs on a development build.
+
 ### Releases
 
 Bump PR first: `Cargo.toml` version, `Cargo.lock`, a `## <version>` section in `CHANGELOG.md` and `CHANGELOG_zh.md` (the release notes are the English section; the heading is exactly `## X.Y.Z`, with no date, because dist uses the heading's text as the release title and `release-macos.sh stage` refuses any other title), merged with CI green. Then an annotated tag on the merge commit: `git tag -a vX.Y.Z -m "agstew vX.Y.Z" <sha> && git push origin vX.Y.Z`. Pushing the tag starts nothing: choose one path, once, when starting it.

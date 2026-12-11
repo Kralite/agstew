@@ -35,6 +35,8 @@ mod tui;
 mod wakeup;
 
 fn main() {
+    // The in-process TUI reports the same version as the `agstew` binary under test.
+    agstew_proto::set_build_version(env!("AGSTEW_BUILD_VERSION"));
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(support::fake_agent::FLAG) {
         let agent = args.get(2).cloned().unwrap_or_else(|| "unknown".into());

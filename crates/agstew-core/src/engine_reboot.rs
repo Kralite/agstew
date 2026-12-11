@@ -114,7 +114,7 @@ impl StewardEngine {
         }
         let snap = RebootSnapshot {
             schema: SNAPSHOT_SCHEMA,
-            agstew_version: env!("CARGO_PKG_VERSION").to_string(),
+            agstew_version: agstew_proto::build_version().to_string(),
             saved_at_ms: now_ms(),
             daemon_pid: std::process::id(),
             clean_shutdown: ended_by.is_some_and(SessionEnd::is_deliberate),

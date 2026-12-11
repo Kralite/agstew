@@ -129,9 +129,11 @@ pub fn renders_tabs_badges_cards_and_live_agent_sessions() {
         see(&mut t, "▲ BLOCK · Antigravity").await;
         assert!(!t.contains("1:alpha !") && !t.contains("1:alpha ●"), "{}", t.text());
         assert!(t.contains("[+]") && t.contains("⎋"), "{}", t.text());
-        // Brand carries this build's version (the TUI binary's own).
+        // Brand carries this build's version (the TUI binary's own, as `agstew --version`).
+        let version = e.ok(&["--version"]).trim().trim_start_matches("agstew ").to_string();
+        assert_eq!(version, env!("AGSTEW_BUILD_VERSION"));
         assert!(
-            t.lines()[0].starts_with(&format!(" agstew v{} ", env!("CARGO_PKG_VERSION"))),
+            t.lines()[0].starts_with(&format!(" agstew v{version} ")),
             "{}",
             t.text()
         );

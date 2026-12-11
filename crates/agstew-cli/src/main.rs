@@ -62,7 +62,7 @@ Session Environment (auto-injected into every agstew PTY):
 #[derive(Parser, Debug)]
 #[command(
     name = "agstew",
-    version,
+    version = BUILD_VERSION,
     about = "agstew (Agent Steward) — Multi-WorkGroup CLI Agent Orchestrator & Native PTY Workspace",
     after_help = ROOT_AFTER_HELP
 )]
@@ -318,7 +318,11 @@ Environment:\n  GH_TOKEN / GITHUB_TOKEN   GitHub token for the API request (GH_T
 AGSTEW_UPDATE_API         latest-release JSON URL (an override disables the release-page fallback \
 unless AGSTEW_UPDATE_LATEST_URL is set)\n  \
 AGSTEW_UPDATE_LATEST_URL  release page redirecting to `…/releases/tag/<tag>` (fallback)\n  \
-AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
+AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`\n  \
+AGSTEW_UPDATE_CURRENT     (testing) compare as if this were the running version\n\n\
+Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, see \
+`agstew --version`) is older than the release `0.1.6` and newer than `0.1.5`; build metadata \
+(`+g<sha>`) is ignored. On a development build the messages say so."
     )]
     Update {
         /// Only check whether a newer release exists; change nothing
@@ -938,7 +942,11 @@ enum LayoutAction {
     },
 }
 
+/// The version this build reports (see `build.rs`).
+const BUILD_VERSION: &str = env!("AGSTEW_BUILD_VERSION");
+
 fn main() -> Result<()> {
+    agstew_proto::set_build_version(BUILD_VERSION);
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("shim") {
         return exec_agent_shim(&raw_args[2..]);
@@ -2589,18 +2597,58 @@ fn curl(url: &str, out: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&res.stdout).to_string())
 }
 
-/// `a > b` for dotted numeric versions (`0.1.10 > 0.1.9`); pre-release suffixes are ignored.
+/// SemVer precedence of `a` and `b` (a leading `v` allowed): `0.1.10 > 0.1.9`, a pre-release
+/// is older than its release (`0.1.6-dev.12 < 0.1.6`, `0.1.5 < 0.1.6-dev.1`), pre-release
+/// identifiers compare numerically or by text (`dev.9 < dev.10`), build metadata (`+g<sha>`)
+/// is ignored.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split(v: &str) -> (Vec<u64>, Option<Vec<&str>>) {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split('+').next().unwrap_or("");
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p.split('.').collect())),
+            None => (v, None),
+        };
+        let mut nums: Vec<u64> = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        nums.resize(nums.len().max(3), 0);
+        (nums, pre)
+    }
+    let (ca, pa) = split(a);
+    let (cb, pb) = split(b);
+    match ca.cmp(&cb) {
+        Ordering::Equal => {}
+        o => return o,
+    }
+    match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            for (i, j) in x.iter().zip(y.iter()) {
+                let o = match (i.parse::<u64>(), j.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => i.cmp(j),
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+    }
+}
+
+/// `a` is a newer version than `b` (see [`compare_versions`]).
 fn version_newer(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.trim_start_matches('v')
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
-            .split('.')
-            .map(|p| p.parse().unwrap_or(0))
-            .collect()
-    };
-    parse(a) > parse(b)
+    compare_versions(a, b) == std::cmp::Ordering::Greater
+}
+
+/// A local development build (`build.rs`: `<next>-dev.<n>+g<sha>`), not a release.
+fn is_dev_build(version: &str) -> bool {
+    version.split('+').next().is_some_and(|v| v.contains("-dev."))
 }
 
 /// Release asset target triple for this build.
@@ -2648,14 +2696,27 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// `agstew update`: upgrade this binary to the latest release, then hot-reload the daemon.
 async fn run_self_update(socket_path: &Path, check: bool, no_reload: bool) -> Result<()> {
-    let current = env!("CARGO_PKG_VERSION");
+    let current_owned = env_non_empty("AGSTEW_UPDATE_CURRENT").unwrap_or_else(|| BUILD_VERSION.to_string());
+    let current = current_owned.as_str();
+    let dev = is_dev_build(current);
     let tag = latest_release_tag()?;
     let latest = tag.trim_start_matches('v').to_string();
     if !version_newer(&latest, current) {
-        println!("agstew {current} is up to date (latest release: {tag})");
+        if dev {
+            println!(
+                "agstew {current} is a local development build, not a release; the latest release ({tag}) is not newer, \
+                 so there is nothing to update (`agstew update` installs the next release once it is out)"
+            );
+        } else {
+            println!("agstew {current} is up to date (latest release: {tag})");
+        }
         return Ok(());
     }
-    println!("agstew {current} → {latest} available");
+    if dev {
+        println!("agstew {current} (local development build) → {latest} available (the release replaces this build)");
+    } else {
+        println!("agstew {current} → {latest} available");
+    }
     if check {
         return Ok(());
     }
@@ -3379,6 +3440,26 @@ async fn ensure_daemon(socket_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod update_lookup_tests {
     use super::*;
+
+    #[test]
+    fn versions_compare_as_semver() {
+        use std::cmp::Ordering::*;
+        let dev = "0.1.6-dev.12+g32d6278";
+        assert!(version_newer("0.1.6", dev), "the release replaces its dev build");
+        assert!(version_newer("v0.1.6", "0.1.6-dev.12+g32d6278.dirty"));
+        assert!(!version_newer("0.1.5", dev), "the previous release is no upgrade");
+        assert!(version_newer("0.1.7", dev));
+        assert!(!version_newer("0.1.6-dev.3+gabc", dev));
+        assert!(version_newer("0.1.6-dev.13+g0000000", dev));
+        assert!(version_newer("0.1.10", "0.1.9"));
+        assert!(!version_newer("0.1.5", "0.1.5"));
+        assert_eq!(compare_versions("0.1.6+gaaa", "0.1.6+gbbb"), Equal, "build metadata ignored");
+        assert_eq!(compare_versions("1.0.0-alpha", "1.0.0-alpha.1"), Less);
+        assert_eq!(compare_versions("1.0.0-alpha.beta", "1.0.0-beta"), Less);
+        assert_eq!(compare_versions("1.0.0-beta.2", "1.0.0-beta.11"), Less);
+        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Less);
+        assert!(is_dev_build(dev) && !is_dev_build("0.1.6") && !is_dev_build("0.1.6-rehearsal.1"));
+    }
 
     #[test]
     fn token_is_only_sent_to_the_github_api_origin() {

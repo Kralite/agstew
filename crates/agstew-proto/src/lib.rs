@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 pub type GroupId = String;
 pub type TaskId = String;
 
+static BUILD_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Record the version this build reports (the `agstew` binary sets it first thing: see
+/// `crates/agstew-cli/build.rs`, e.g. `0.1.6-dev.12+g32d6278` between releases).
+pub fn set_build_version(version: &str) {
+    let _ = BUILD_VERSION.set(version.to_string());
+}
+
+/// The version this build reports (`agstew --version`, the TUI's top bar, saved snapshots):
+/// what [`set_build_version`] recorded, else the crate version.
+pub fn build_version() -> &'static str {
+    BUILD_VERSION.get().map(String::as_str).unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 pub const ENV_SOCKET: &str = "AGSTEW_SOCKET";
 pub const ENV_GROUP_ID: &str = "AGSTEW_GROUP_ID";
 pub const ENV_TASK_ID: &str = "AGSTEW_TASK_ID";
