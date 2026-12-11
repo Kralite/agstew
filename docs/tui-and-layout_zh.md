@@ -116,3 +116,30 @@ TUI 开启了鼠标捕获，选区由 `agstew` 自绘，宿主终端自身并没
   ```
 - **Ghostty**：`keybind = performable:cmd+c=copy_to_clipboard`；**kitty** 默认即可透传。
 - 按住 `Shift`（WezTerm / kitty）或 `Option`（iTerm2）拖拽可绕过鼠标捕获，使用终端原生选区。
+
+### 终端模式与恢复
+
+TUI 运行期间会开启 raw mode、alternate screen、鼠标上报（`?1000` / `?1002` / `?1003` 任意移动 / `?1015` / `?1006` SGR）、kitty 键盘增强（`CSI > 1 u`），并隐藏光标；不开启 bracketed paste 和 focus 事件。所有可捕获的退出方式都会把它们全部关闭：
+
+| TUI 如何结束 | 行为 |
+|---|---|
+| `Ctrl-b q` / `⎋` 退出、出错（绘制失败、stdout 不可写） | 退出时恢复 |
+| panic | panic hook 在写崩溃报告前恢复 |
+| `SIGHUP`（终端关闭、ssh 会话挂断）、`SIGTERM`、`SIGINT`、`SIGQUIT` | 先恢复，再按默认动作重新触发该信号，退出状态仍是该信号；若 TUI 正卡在等待 Daemon，1.5 秒后由看门狗线程恢复 |
+| `SIGTSTP`（`kill -TSTP`；raw mode 下 `Ctrl-Z` 只是普通按键） | 恢复后进程暂停；收到 `SIGCONT`（`fg`）后重新开启各模式并重绘 |
+| Daemon 停止、重启或升级 | TUI 不退出，自动重连 |
+
+有两种情况 `agstew` 无法处理：`SIGKILL`（`kill -9`）不给进程任何执行机会；TUI 在远端主机运行时 ssh 连接断开，恢复序列到不了本地终端，本地终端会继续上报鼠标移动（在提示符下移动鼠标会打印 `35;22;2M35;23;3M…`）。此时手动恢复：
+
+```bash
+printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l\e[?1049l\e[?25h'   # 鼠标、alternate screen、光标
+reset                                                                    # 或完整重置终端
+```
+
+`agstew` 有意不提供专门的恢复命令：需要恢复的往往是本地终端，那里不一定装了 `agstew`，而 `reset` 到处可用。若希望 shell 在任何程序之后自动清理，zsh 用户可以在 `~/.zshrc` 加一个提示符钩子（只在绘制提示符时执行，不影响正在使用鼠标的程序）：
+
+```zsh
+autoload -Uz add-zsh-hook
+_mouse_reporting_off() { printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l' }
+add-zsh-hook precmd _mouse_reporting_off
+```

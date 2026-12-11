@@ -162,6 +162,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `agstew start` / `stop` / `restart` 管理 Daemon；`stop` 与 `restart` 会关闭全部会话。
 - `agstew update [--check]` 下载最新发布版、校验校验和并热重载 Daemon；`agstew reload` 热重载到已安装的二进制。两者都保留全部会话。
 - `agstew logs --daemon` / `--tui` / `--crash` 读取 `~/.agstew/logs/` 下的诊断日志。
+- TUI 无论怎样结束（退出、出错、`SIGHUP` / `SIGTERM` / `SIGINT` / `SIGQUIT`、`SIGTSTP`）都会恢复终端。只有 `kill -9` 或 ssh 连接断开会让终端继续上报鼠标移动（提示符下出现 `35;22;2M…`），此时在该终端执行 `reset`（[详情](./docs/tui-and-layout_zh.md#终端模式与恢复)）。
 - **重启后恢复**：Daemon 在每次变化后片刻把状态写入 `~/.agstew/state/current/`（工作组、任务、卡片、页、列、拆分与尺寸、Pin、未读信箱、通知、各 Agent 的会话 ID、各 Shell 的前台程序与目录，以及每个会话最多 2 MiB、合计最多 64 MiB 的屏幕历史）。Daemon 结束后（重启、崩溃、被杀，或 `agstew stop` / `restart`），下一次 `agstew` 会先询问，并说明何时、如何结束：用 `Space`、`a` 勾选或取消工作组和任务，`Enter` 恢复，`d` 不恢复（快照归档，不删除），`Esc` 稍后再说。命令行用 `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` / `agstew resume --discard`；`agstew start --no-tui` 只给出提示。
   - 恢复的任务保持原 ID、标题、父任务、卡片和布局位置，在被使用前显示 `↻ RESTORED`。Agent 任务恢复到它自己的会话（`claude --resume`、`codex resume`、`agy --conversation`、自定义 Agent 的 `resume_args`），照常注入指南；无法恢复的 Agent（OpenCode，或没有拿到会话 ID）带着任务标题、摘要和最后输出重新启动。Shell 回放屏幕历史（仅显示），在原目录启动，并重新打开查看/监视类程序（`vim`、`nvim`、`less`、`man`、`htop`、`top`、`btop`、`tail -f`、`ssh 主机`、不带参数的 REPL，以及 `~/.agstew/settings.json` 中 `restore_programs` 列出的程序）；其他命令放到提示符上（zsh）或写入历史并打印（bash），绝不执行。
   - 随旧进程一起丢失、并在卡片和通知中心说明的：等待答复的 `blocked` 问题、正在运行的 `wait` / `watch`。已不存在的 Worktree 会被注明，任务改在工作组目录中启动。

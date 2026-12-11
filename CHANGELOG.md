@@ -2,6 +2,10 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## Unreleased
+
+- **The terminal is restored however the TUI ends**: `SIGHUP` (terminal closed, ssh session hung up), `SIGTERM`, `SIGINT` and `SIGQUIT` used to kill the TUI with mouse reporting still on, so moving the mouse at the shell prompt printed `35;22;2M35;23;3M…`. The TUI now turns off every mode it turned on (mouse reporting, alternate screen, keyboard flags, hidden cursor, raw mode) and then exits by the signal; a watchdog does it if the TUI is stuck waiting on the daemon. `SIGTSTP` restores the terminal before stopping and turns everything on again on `SIGCONT`. `SIGKILL` and a dropped ssh connection cannot be handled; [docs/tui-and-layout.md](./docs/tui-and-layout.md#terminal-modes-and-restoring-them) gives the manual fix (`reset`).
+
 ## 0.1.6
 
 _2026-12-11_

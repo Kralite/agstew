@@ -2,6 +2,10 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## Unreleased
+
+- **TUI 无论怎样结束都会恢复终端**：此前 `SIGHUP`（终端关闭、ssh 会话挂断）、`SIGTERM`、`SIGINT`、`SIGQUIT` 会在鼠标上报仍开启时直接杀掉 TUI，之后在 shell 提示符下移动鼠标会打印 `35;22;2M35;23;3M…`。现在 TUI 会先关闭它开启的所有模式（鼠标上报、alternate screen、键盘增强、隐藏的光标、raw mode），再按该信号退出；若 TUI 正卡在等待 Daemon，由看门狗线程完成。`SIGTSTP` 会在暂停前恢复终端，`SIGCONT` 后重新开启。`SIGKILL` 和 ssh 连接断开无法处理，手动恢复方法（`reset`）见 [docs/tui-and-layout_zh.md](./docs/tui-and-layout_zh.md#终端模式与恢复)。
+
 ## 0.1.6
 
 _2026-12-11_

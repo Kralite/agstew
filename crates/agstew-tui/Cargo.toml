@@ -10,4 +10,5 @@ agstew-server.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+signal-hook.workspace = true
 tokio.workspace = true
