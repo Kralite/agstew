@@ -8,7 +8,7 @@ use crate::layout::{
 };
 use crate::logging::{append_log, LogFileKind};
 use crate::presets::resolve_launch_plan;
-use crate::pty::{PtyHandoff, PtySession};
+use crate::pty::{PtyHandoff, PtySession, SpawnExtras};
 use serde::{Deserialize, Serialize};
 use crate::shims::{build_pty_path, ensure_shim_dir, ensure_zdotdir_proxy};
 use crate::worktree::{cleanup_worktree, ensure_worktree, worktree_work_summary};
@@ -17,7 +17,7 @@ use agstew_proto::{
     MailboxMessage, Notification, NotificationHandler, NotificationKind, NotificationSource,
     NotificationStatus, ReplyTaskParams, ReportTaskParams, ScreenSnapshot, SessionColumn,
     SessionMoveTarget, SpawnTaskParams, TaskId, TaskInfo, TaskRole, TaskStatus, UpdateTaskParams,
-    WaitEventsParams, WorkGroupInfo, ENV_GROUP_ID, ENV_PARENT_ID, ENV_ROLE, ENV_SOCKET,
+    WaitEventsParams, WorkGroupInfo, AgentSession, ENV_GROUP_ID, ENV_PARENT_ID, ENV_ROLE, ENV_SOCKET,
     ENV_TASK_ID,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -93,6 +93,9 @@ struct TaskRecord {
     running_is_redraw: bool,
     /// An unanswered `blocked` report to Main (escalated to a `decision` notification).
     pending_blocked: Option<PendingBlocked>,
+    /// When the process exited (for the reboot snapshot: a signal shortly before the daemon
+    /// itself goes down is the computer shutting down, not the user closing it).
+    exited_at_ms: u64,
 }
 
 /// A `blocked` question a worker reported to its group's Main, awaiting an answer.
@@ -197,6 +200,8 @@ const HANDOFF_VERSION: u32 = 1;
 #[derive(Default)]
 struct EngineInner {
     next_group_num: u64,
+    /// `(before, reserved)`: `next_group_num` before and after [`StewardEngine::reserve_pending_ids`].
+    group_num_reserved: Option<(u64, u64)>,
     next_seq: u64,
     settings: DaemonSettings,
     group_order: Vec<GroupId>,
@@ -228,7 +233,13 @@ pub struct SettingsChange {
     pub pin_new_tasks: Option<bool>,
     pub blocked_escalation_ms: Option<u64>,
     pub notifications_enabled: Option<bool>,
+    pub save_screen_history: Option<bool>,
+    pub delegation_reminder: Option<bool>,
 }
+
+#[path = "engine_reboot.rs"]
+mod reboot_impl;
+pub use reboot_impl::HistorySources;
 
 pub struct StewardEngine {
     socket_path: PathBuf,
@@ -238,6 +249,8 @@ pub struct StewardEngine {
     inner: Mutex<EngineInner>,
     event_tx: broadcast::Sender<MailboxMessage>,
     notify: Notify,
+    /// Asks the reboot-snapshot writer to save now (a task / WorkGroup was closed).
+    persist: Notify,
 }
 
 fn now_ms() -> u64 {
@@ -256,6 +269,7 @@ impl StewardEngine {
             inner: Mutex::new(EngineInner::default()),
             event_tx,
             notify: Notify::new(),
+            persist: Notify::new(),
         })
     }
 
@@ -530,6 +544,18 @@ impl StewardEngine {
         if let Some(ms) = change.idle_threshold_ms {
             guard.settings.idle_threshold_ms = ms.clamp(300, 30_000);
         }
+        if let Some(on) = change.save_screen_history {
+            guard.settings.save_screen_history = on;
+            for rec in guard.tasks.values() {
+                if let Some(p) = rec.pty.as_ref() {
+                    p.set_keep_history(on);
+                }
+            }
+            self.persist.notify_one();
+        }
+        if let Some(on) = change.delegation_reminder {
+            guard.settings.delegation_reminder = on;
+        }
         if let Some(on) = change.notifications_enabled {
             if !on {
                 // Questions asked so far never escalate later: turning notifications back on
@@ -549,7 +575,7 @@ impl StewardEngine {
     /// Keep the settings in `path` (`~/.agstew/settings.json`) from now on. A fresh daemon
     /// (`restored == false`) takes every setting from the file; after `agstew reload` the
     /// handed-over settings stand, except `notifications_enabled`, which only this file keeps
-    /// across a reload through a build that does not know it. A missing or unreadable file
+    /// across a reload through a build that does not know it (and `delegation_reminder`, likewise). A missing or unreadable file
     /// changes nothing (and is written at the next change).
     pub fn use_settings_file(&self, path: PathBuf, restored: bool) {
         let from_file = std::fs::read(&path)
@@ -564,6 +590,9 @@ impl StewardEngine {
             }
             if let Some(on) = value.get("notifications_enabled").and_then(|v| v.as_bool()) {
                 guard.settings.notifications_enabled = on;
+            }
+            if let Some(on) = value.get("delegation_reminder").and_then(|v| v.as_bool()) {
+                guard.settings.delegation_reminder = on;
             }
         }
         *self.settings_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
@@ -1046,6 +1075,7 @@ impl StewardEngine {
             None,
             &session_ctx,
         )?;
+        let launch_session = launch_plan.session_id.clone();
         let cmd = launch_plan.command;
 
         let mut envs = self.base_pty_envs(&group_id, &steward_id, None, TaskRole::Steward, guide);
@@ -1066,6 +1096,7 @@ impl StewardEngine {
             cols,
             DEFAULT_LOG_CAPACITY,
             true,
+            &self.spawn_extras(None),
             move |code| {
                 if let Some(eng) = engine_weak.upgrade() {
                     eng.on_task_process_exit(&exit_tid, code);
@@ -1075,6 +1106,9 @@ impl StewardEngine {
 
         let steward_agent_id =
             Self::infer_agent_id(&registry, params.steward_agent.as_deref(), &cmd);
+        let steward_session = launch_session
+            .zip(steward_agent_id.clone())
+            .map(|(id, agent)| AgentSession { agent, id });
         let steward_info = TaskInfo {
             id: steward_id.clone(),
             group_id: group_id.clone(),
@@ -1095,6 +1129,8 @@ impl StewardEngine {
             waiting_on_mailbox: false,
             exit_code: None,
             created_at_ms: created_at,
+            agent_session: steward_session,
+            restored: None,
         };
 
         let mut session_columns = Vec::new();
@@ -1131,6 +1167,7 @@ impl StewardEngine {
                 resized_at_ms: 0,
                 running_is_redraw: false,
                 pending_blocked: None,
+                exited_at_ms: 0,
             },
         );
         guard.group_order.push(group_id.clone());
@@ -1184,6 +1221,7 @@ impl StewardEngine {
             "INFO",
             &format!("closed workgroup id={group_id}"),
         );
+        self.persist.notify_one();
         self.notify.notify_waiters();
         Ok(())
     }
@@ -1256,6 +1294,7 @@ impl StewardEngine {
             params.prompt.as_deref(),
             &session_ctx,
         )?;
+        let launch_session = launch_plan.session_id.clone();
         let cmd = launch_plan.command;
 
         let mut envs =
@@ -1277,6 +1316,7 @@ impl StewardEngine {
             cols,
             DEFAULT_LOG_CAPACITY,
             false,
+            &self.spawn_extras(None),
             move |code| {
                 if let Some(eng) = engine_weak.upgrade() {
                     eng.on_task_process_exit(&exit_tid, code);
@@ -1290,6 +1330,9 @@ impl StewardEngine {
 
         let worker_agent_id = Self::infer_agent_id(&registry, params.agent.as_deref(), &cmd);
         let will_pin = params.pin || params.placement.is_some();
+        let worker_session = launch_session
+            .zip(worker_agent_id.clone())
+            .map(|(id, agent)| AgentSession { agent, id });
         let mut task_info = TaskInfo {
             id: task_id.clone(),
             group_id: group_id.clone(),
@@ -1310,6 +1353,8 @@ impl StewardEngine {
             waiting_on_mailbox: false,
             exit_code: None,
             created_at_ms: created_at,
+            agent_session: worker_session,
+            restored: None,
         };
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1341,6 +1386,7 @@ impl StewardEngine {
                 resized_at_ms: 0,
                 running_is_redraw: false,
                 pending_blocked: None,
+                exited_at_ms: 0,
             },
         );
         append_log(
@@ -1372,6 +1418,12 @@ impl StewardEngine {
                 (Some(id), label)
             }
         });
+        // Every `agstew` call from inside an agent passes its session id on: nothing to tell
+        // the clients unless something changed.
+        let mut changed = params.title.is_some()
+            || params.status.is_some()
+            || params.summary.is_some()
+            || new_agent.is_some();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let threshold = guard.settings.idle_threshold_ms;
         let rec = guard
@@ -1400,6 +1452,13 @@ impl StewardEngine {
             rec.info.agent_label = agent_label;
             rec.agent_pid = params.agent_pid;
         }
+        if let Some(sess) = params.agent_session.filter(|s| !s.id.trim().is_empty()) {
+            if rec.info.agent_session.as_ref() != Some(&sess) {
+                rec.info.agent_session = Some(sess);
+                self.persist.notify_one();
+                changed = true;
+            }
+        }
         let gid = rec.info.group_id.clone();
         let pinned = guard
             .groups
@@ -1407,7 +1466,9 @@ impl StewardEngine {
             .map(|g| is_task_pinned(&g.session_columns, &params.task_id))
             .unwrap_or(false);
         let snap = Self::snapshot_task_record(&guard.tasks[&params.task_id], pinned, threshold);
-        self.notify.notify_waiters();
+        if changed {
+            self.notify.notify_waiters();
+        }
         Ok(snap)
     }
 
@@ -1543,6 +1604,7 @@ impl StewardEngine {
                     .ok_or_else(|| anyhow!("sender task not found: {}", params.from_task_id))?;
                 // Any new report supersedes an earlier unanswered `blocked` question.
                 let superseded = from_rec.pending_blocked.take();
+                from_rec.info.restored = None;
                 if let Some(st) = params.status {
                     from_rec.info.status = st;
                     if st == TaskStatus::Running {
@@ -1721,6 +1783,7 @@ impl StewardEngine {
             };
             task_rec.info.exit_code = Some(exit_code);
             task_rec.info.alive = false;
+            task_rec.exited_at_ms = now_ms();
             let final_status = if task_rec.info.status == TaskStatus::Done || exit_code == 0 {
                 TaskStatus::Done
             } else {
@@ -2039,6 +2102,7 @@ impl StewardEngine {
                 }
                 // Input typed into a task that asked a `blocked` question answers it.
                 answered = rec.pending_blocked.take();
+                rec.info.restored = None;
             }
             let pty = rec
                 .pty
@@ -2079,6 +2143,7 @@ impl StewardEngine {
                 .ok_or_else(|| anyhow!("task not found: {task_id}"))?;
             if rec.info.exit_code.is_none() && (data.contains(&b'\r') || data.contains(&b'\n')) {
                 rec.explicit_quiet_status_at_ms = 0;
+                rec.info.restored = None;
                 if matches!(rec.info.status, TaskStatus::Done | TaskStatus::Blocked) {
                     rec.info.status = TaskStatus::Running;
                 }
@@ -2379,6 +2444,7 @@ impl StewardEngine {
             "INFO",
             &format!("killed task id={task_id} remove_worktree={remove_worktree}"),
         );
+        self.persist.notify_one();
         self.notify.notify_waiters();
         Ok(())
     }
@@ -2440,6 +2506,8 @@ impl StewardEngine {
             bail!("unsupported hand-off version {}", h.version);
         }
         let registry = self.registry();
+        let keep_history = h.settings.save_screen_history;
+        let cur_dir = crate::reboot::current_dir(&self.runtime_dir());
         let mut tasks = HashMap::new();
         for mut t in h.tasks {
             // A hand-off from an older daemon carries no card label: derive it from the agent id.
@@ -2451,7 +2519,11 @@ impl StewardEngine {
                 Some(ph) => {
                     let engine_weak = Arc::downgrade(self);
                     let exit_tid = tid.clone();
-                    match PtySession::resume(tid.clone(), ph, DEFAULT_LOG_CAPACITY, move |code| {
+                    // The screen history saved for the reboot snapshot carries on in memory.
+                    let seed = keep_history.then(|| {
+                        std::fs::read(crate::reboot::scrollback_file(&cur_dir, &tid)).unwrap_or_default()
+                    });
+                    match PtySession::resume(tid.clone(), ph, DEFAULT_LOG_CAPACITY, seed, move |code| {
                         if let Some(eng) = engine_weak.upgrade() {
                             eng.on_task_process_exit(&exit_tid, code);
                         }
@@ -2488,6 +2560,7 @@ impl StewardEngine {
                     resized_at_ms: if has_pty { now_ms() } else { 0 },
                     running_is_redraw: false,
                     pending_blocked: t.pending_blocked,
+                    exited_at_ms: 0,
                 },
             );
         }
@@ -2585,21 +2658,27 @@ mod notification_tests {
         let e = StewardEngine::new(sock.clone());
         e.use_settings_file(file.clone(), false);
         assert!(e.notifications_enabled());
-        e.update_settings(SettingsChange { notifications_enabled: Some(false), theme: Some("ocean".into()), ..Default::default() })
-            .unwrap();
+        assert!(e.get_settings().delegation_reminder, "the delegation reminder is on by default");
+        e.update_settings(SettingsChange {
+            notifications_enabled: Some(false),
+            delegation_reminder: Some(false),
+            theme: Some("ocean".into()),
+            ..Default::default()
+        })
+        .unwrap();
         let saved: DaemonSettings = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert!(!saved.notifications_enabled && saved.theme == "ocean");
+        assert!(!saved.notifications_enabled && !saved.delegation_reminder && saved.theme == "ocean");
         // A fresh daemon takes every setting from the file.
         let fresh = StewardEngine::new(sock.clone());
         fresh.use_settings_file(file.clone(), false);
         assert_eq!(fresh.get_settings(), saved);
-        // After a reload the handed-over settings stand, but the switch comes from the file
+        // After a reload the handed-over settings stand, but the switches come from the file
         // (a hand-off from a build that does not know it says nothing about it).
         let reloaded = StewardEngine::new(sock.clone());
         reloaded.inner.lock().unwrap().settings.theme = "violet".into();
         reloaded.use_settings_file(file.clone(), true);
         let st = reloaded.get_settings();
-        assert_eq!((st.theme.as_str(), st.notifications_enabled), ("violet", false));
+        assert_eq!((st.theme.as_str(), st.notifications_enabled, st.delegation_reminder), ("violet", false, false));
         // Off: nothing raised, `raise` refused; questions asked before never escalate.
         assert!(fresh
             .raise_notification(Some("g1"), None, NotificationKind::Decision, "x", "")

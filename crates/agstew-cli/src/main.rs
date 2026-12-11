@@ -30,9 +30,11 @@ Quick Start:
   agstew install                          Install to ~/.local/bin/agstew & register silent agy hook
   agstew agents                           List built-in (claude/agy/codex/opencode) & custom adapters
   agstew start                            Start the daemon (if needed) and open the TUI
-  agstew stop                             Stop the daemon, closing all sessions
+  agstew stop                             Stop the daemon, closing all sessions (restorable next start)
+  agstew stop --discard                   ... and keep nothing to restore (archived, not offered)
   agstew restart                          stop + start (closes all sessions), reopen TUI
   agstew reload                           Hot-reload the daemon onto this binary, KEEPING sessions (after updating)
+  agstew resume                           Restore the WorkGroups and tasks of the previous daemon (reboot, crash, stop)
 
 Steward / Worker Coordination & Diagnostics:
   agstew spawn -t \"Auth API\" --agent agy --prompt \"Implement JWT\" --worktree feat-auth
@@ -60,7 +62,7 @@ Session Environment (auto-injected into every agstew PTY):
 #[derive(Parser, Debug)]
 #[command(
     name = "agstew",
-    version,
+    version = BUILD_VERSION,
     about = "agstew (Agent Steward) — Multi-WorkGroup CLI Agent Orchestrator & Native PTY Workspace",
     after_help = ROOT_AFTER_HELP
 )]
@@ -138,7 +140,7 @@ enum Commands {
     },
 
     /// Start the background daemon (if not running), then open the TUI
-    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon.")]
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio:\n  start    start the daemon (no-op if running) and open the TUI\n  stop     stop the daemon, closing every session\n  restart  stop + start (closes every session) and open the TUI\nTo upgrade without losing sessions use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, the command just reports the daemon (and says so when the previous daemon's session can be restored: `agstew resume`; it never restores by itself). The TUI asks first.\n\nWhat the previous daemon had is offered however it ended (a reboot, a crash, `agstew stop` / `restart`), labelled with how and when; `agstew stop --discard` / `restart --discard` keep nothing to offer.")]
     Start {
         /// Only start the daemon; don't open the TUI afterwards
         #[arg(long)]
@@ -146,15 +148,22 @@ enum Commands {
     },
 
     /// Stop the background daemon, CLOSING every session (groups, panes, mailboxes)
-    #[command(after_help = "Everything managed by agstew is terminated. To upgrade without losing sessions, use `agstew reload` instead.")]
-    Stop,
+    #[command(after_help = STOP_AFTER_HELP)]
+    Stop {
+        /// Keep nothing to restore: archive the final snapshot (~/.agstew/state/archive/<time>-discarded)
+        #[arg(long)]
+        discard: bool,
+    },
 
     /// Restart the daemon: stop it (CLOSING all sessions), start a fresh one, open the TUI
-    #[command(after_help = "start / stop / restart are the daemon lifecycle trio; restart = stop + start, so every session is closed.\nTo upgrade agstew WITHOUT losing sessions, use `agstew reload`.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.")]
+    #[command(after_help = "start / stop / restart are the daemon lifecycle trio; restart = stop + start, so every session is closed.\nTo upgrade agstew WITHOUT losing sessions, use `agstew reload`.\n\nLike after `agstew stop`, the closed WorkGroups are offered for restore, never restored by themselves: the TUI asks first (the dialog says they were closed by `agstew restart` at <time>); in scripts `agstew resume --yes` restores them. With --discard nothing is kept to offer (archived as <time>-discarded).\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.\n\nExamples:\n  agstew restart                 # fresh daemon; the TUI offers the closed WorkGroups back\n  agstew restart --no-tui && agstew resume --yes\n  agstew restart --discard       # fresh daemon, nothing offered")]
     Restart {
         /// Only restart the daemon; don't open the TUI afterwards
         #[arg(long)]
         no_tui: bool,
+        /// Keep nothing to restore (archive the final snapshot as <time>-discarded)
+        #[arg(long)]
+        discard: bool,
     },
 
     /// Hot-reload the daemon onto this agstew binary, KEEPING all sessions, then open the TUI
@@ -163,6 +172,29 @@ enum Commands {
         /// Only reload the daemon; don't open the TUI afterwards
         #[arg(long)]
         no_tui: bool,
+    },
+
+    /// Restore the WorkGroups and tasks the previous daemon had (after a reboot, a crash, `agstew stop`)
+    #[command(after_help = RESUME_AFTER_HELP)]
+    Resume {
+        /// Only list what can be restored (WorkGroups, their tasks, and what each one would do)
+        #[arg(long)]
+        list: bool,
+        /// Output machine-readable JSON (with --list; `null` when there is nothing to restore)
+        #[arg(long)]
+        json: bool,
+        /// Restore without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Restore only this WorkGroup (repeatable; e.g. -g g2)
+        #[arg(long = "group", short = 'g')]
+        groups: Vec<String>,
+        /// Restore only this task, with its WorkGroup's Main (repeatable; e.g. --task g1.t3 or t3)
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Archive the saved session under ~/.agstew/state/archive/ without restoring it
+        #[arg(long, conflicts_with_all = ["list", "yes", "groups", "tasks"])]
+        discard: bool,
     },
 
     /// Manage the background persistence daemon (internal/advanced: start, stop, restart, status)
@@ -286,7 +318,11 @@ Environment:\n  GH_TOKEN / GITHUB_TOKEN   GitHub token for the API request (GH_T
 AGSTEW_UPDATE_API         latest-release JSON URL (an override disables the release-page fallback \
 unless AGSTEW_UPDATE_LATEST_URL is set)\n  \
 AGSTEW_UPDATE_LATEST_URL  release page redirecting to `…/releases/tag/<tag>` (fallback)\n  \
-AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
+AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`\n  \
+AGSTEW_UPDATE_CURRENT     (testing) compare as if this were the running version\n\n\
+Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, see \
+`agstew --version`) is older than the release `0.1.6` and newer than `0.1.5`; build metadata \
+(`+g<sha>`) is ignored. On a development build the messages say so."
     )]
     Update {
         /// Only check whether a newer release exists; change nothing
@@ -562,7 +598,7 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
     },
 
     /// List registered Agent Adapters (built-in `claude`, `agy`, `codex`, `opencode` + `~/.agstew/agents/*.json`)
-    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id).")]
+    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands, session_id_env, resume_args} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id). session_id_env names the environment variable through which the agent tells the commands it runs its session id, and resume_args (e.g. [\"--resume\", \"{session_id}\"]) the arguments that resume that session after a reboot (`agstew resume`); without them a restored task starts the agent afresh with the task's context. The resume column says how each agent is resumed.")]
     Agents {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -586,10 +622,21 @@ AGSTEW_UPDATE_DOWNLOAD    asset base URL, `<base>/<tag>/<asset>`"
 
 #[derive(Subcommand, Debug)]
 enum HookEvent {
-    /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`)
+    /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`).
+    /// With `--agent claude` it reads Claude's hook input on stdin: it records `session_id` for the
+    /// pane's task (resumed after a reboot) and adds the guide only when `source` is `resume`
     SessionStart {
-        /// Agent whose hook format to emit (`agy` default, `claude` for resumed Claude sessions)
+        /// Agent whose hook format to emit (`agy` default, `claude` for Claude Code sessions)
         #[arg(long, default_value = "agy")]
+        agent: String,
+    },
+    /// Per-prompt hook (Claude Code `UserPromptSubmit`, the opencode reminder plugin; Main only): prints the
+    /// one-line delegation reminder (Claude: as `additionalContext` JSON; opencode: plain) when run in Main's pane and the
+    /// `delegation_reminder` setting is on (TUI Settings, `~/.agstew/settings.json`); prints
+    /// nothing for a worker, outside agstew, or when the setting is off
+    UserPromptSubmit {
+        /// Agent whose hook format to emit (`claude` or `opencode`)
+        #[arg(long, default_value = "claude")]
         agent: String,
     },
 }
@@ -599,9 +646,17 @@ enum DaemonAction {
     /// Ensure background daemon is running
     Start,
     /// Gracefully stop background daemon, terminate managed PTYs, and remove socket
-    Stop,
+    Stop {
+        /// Keep nothing to restore (archive the final snapshot)
+        #[arg(long)]
+        discard: bool,
+    },
     /// Stop any running daemon and start a clean background daemon instance
-    Restart,
+    Restart {
+        /// Keep nothing to restore (archive the final snapshot)
+        #[arg(long)]
+        discard: bool,
+    },
     /// Check daemon socket connection, active WorkGroup count, and task count
     Status,
     /// Internal foreground server loop (spawned automatically)
@@ -653,6 +708,68 @@ enum GroupAction {
         group_id: String,
     },
 }
+
+const RESUME_AFTER_HELP: &str = "\
+The daemon keeps a snapshot of its state in ~/.agstew/state/current/ (updated a moment after \
+every change): WorkGroups, tasks (ids, titles, parents, agents, directories, worktrees), cards, \
+session pages / columns / splits / sizes, pinned panes, unread mailboxes, notifications, each \
+agent's own session id, the program in the foreground of each shell, and each session's screen \
+history (raw output, at most 2 MiB per session and 64 MiB in all).
+
+However the daemon ended (the computer restarted, it crashed or was killed, or `agstew stop` / \
+`restart`), the next daemon offers that state: `agstew` (the TUI) asks first, `agstew resume` \
+restores it from the command line. The dialog and `--list` say how and when it ended (\"You \
+stopped it with `agstew stop` at <time>\" vs. an unexpected end). WorkGroups and tasks you closed \
+yourself are never offered. `agstew stop --discard` / `restart --discard` keep nothing to offer; \
+`agstew reload` keeps the live sessions and needs no restore. A new daemon never writes over the \
+previous snapshot: an older one still pending is moved to the archive (`<time>-superseded`), and \
+new WorkGroups are numbered after the saved ones, so `agstew resume` still works after the TUI's \
+`Esc` (later).
+
+A restored task keeps its id, title, card, place in the layout, pin and parent:
+  agent task (claude, codex, agy)   resumes the agent's own session (`claude --resume <id>`,
+                                    `codex resume <id>`, `agy --conversation <id>`), guide injected
+  agent task without a known id     starts the agent afresh with the task's title, summary and
+  (and opencode, custom w/o resume) last output as context
+  shell                             replays the screen history (display only), starts the shell
+                                    in its last directory, then:
+    - an agent was running in it    resumes that agent's session
+    - vim, less, man, htop, top, tail -f, `ssh host`, a bare REPL (python3, node, ...) or a
+      program listed in settings.json `restore_programs`: started again
+    - anything else (a build, `rm`, a deploy, ...): typed at the prompt, NOT run (zsh), or put
+      in the history and printed (bash, other shells)
+  task whose process had exited     a shell with its screen history
+Lost with the old processes (said on the card and in a notification): questions a task had
+reported `blocked` and was waiting on, running `agstew wait` / `watch` calls. A worktree that
+no longer exists is noted and the task starts in its WorkGroup's directory.
+
+Whatever is not restored (declined, discarded, superseded, unreadable) is moved to
+~/.agstew/state/archive/<time>-<why>/, never deleted. Screen history can hold secrets: files are 0600 in 0700 directories; turn saving off in
+the TUI's Settings (`Save screen history`) or with \"save_screen_history\": false in
+~/.agstew/settings.json, and delete old ones with `agstew resume --discard` / rm -r
+~/.agstew/state/archive.
+
+Examples:
+  agstew resume --list                 # what can be restored
+  agstew resume --list --json
+  agstew resume --yes                  # restore everything
+  agstew resume -g g2 --yes            # only WorkGroup g2
+  agstew resume --task g1.t3 --yes     # g1 with its Main and t3 only
+  agstew resume --discard              # do not restore; archive it";
+
+const STOP_AFTER_HELP: &str = "\
+Everything managed by agstew is terminated. To upgrade without losing sessions, use `agstew reload` instead.
+
+The daemon saves its state one last time: the next `agstew` offers the WorkGroups back (the \
+dialog says you stopped it with `agstew stop` at <time>), and `agstew resume` restores them. \
+Nothing is restored by itself. WorkGroups and tasks you closed yourself are not offered.
+
+--discard: keep nothing to offer. The final snapshot is moved to \
+~/.agstew/state/archive/<time>-discarded/ (kept, never deleted) and the next start does not ask.
+
+Examples:
+  agstew stop                # restorable next time (`agstew resume`, the TUI asks)
+  agstew stop --discard      # nothing to restore next time";
 
 const NOTIFY_AFTER_HELP: &str = "\
 Notifications are what the TUI's notification center (🔔, key `m`) shows the user. The daemon \
@@ -825,7 +942,11 @@ enum LayoutAction {
     },
 }
 
+/// The version this build reports (see `build.rs`).
+const BUILD_VERSION: &str = env!("AGSTEW_BUILD_VERSION");
+
 fn main() -> Result<()> {
+    agstew_proto::set_build_version(BUILD_VERSION);
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.get(1).map(String::as_str) == Some("shim") {
         return exec_agent_shim(&raw_args[2..]);
@@ -852,8 +973,134 @@ fn main() -> Result<()> {
 
 fn run_session_start_hook(agent: &str) -> Result<()> {
     let registry = AgentRegistry::default();
-    println!("{}", session_start_hook_json(&registry, agent));
+    // Claude passes `{"session_id", "source", ...}` on stdin: record the session (to resume it
+    // after a reboot); only a resumed conversation needs the guide again (a new one has it from
+    // `--append-system-prompt`).
+    let mut source = None;
+    if agent == "claude" {
+        use std::io::{IsTerminal, Read};
+        let mut input = String::new();
+        if !std::io::stdin().is_terminal() {
+            let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&input) {
+            if let Some(id) = v.get("session_id").and_then(|x| x.as_str()) {
+                report_agent_session("claude", id);
+            }
+            source = v.get("source").and_then(|x| x.as_str()).map(str::to_string);
+        }
+    }
+    if source.as_deref().is_some_and(|s| s != "resume") {
+        println!("{{}}");
+    } else {
+        println!("{}", session_start_hook_json(&registry, agent));
+    }
     Ok(())
+}
+
+/// `agstew hook user-prompt-submit`: the agent's per-prompt reminder for Main (nothing for a
+/// worker, outside agstew, or with the `delegation_reminder` setting off). Never fails: a hook
+/// error must not block the user's prompt.
+fn run_user_prompt_submit_hook(agent: &str, socket_path: &Path) {
+    {
+        // Drain the agent's hook input (the prompt); its content is not needed.
+        use std::io::{IsTerminal, Read};
+        if !std::io::stdin().is_terminal() {
+            let _ = std::io::copy(&mut std::io::stdin().take(1 << 22), &mut std::io::sink());
+        }
+    }
+    let registry = AgentRegistry::default();
+    let Some(out) = agstew_core::shims::user_prompt_submit_hook_output(&registry, agent) else {
+        return;
+    };
+    if delegation_reminder_enabled(socket_path) {
+        println!("{out}");
+    }
+}
+
+/// The `delegation_reminder` setting: asked of the running daemon (200 ms at most, never starts
+/// one), else read from `~/.agstew/settings.json`; on when neither says otherwise.
+fn delegation_reminder_enabled(socket_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::BufRead;
+        let sock = env_non_empty(agstew_proto::ENV_SOCKET)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| socket_path.to_path_buf());
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            if let Ok(mut payload) = serde_json::to_vec(&RpcRequest::GetSettings) {
+                payload.push(b'\n');
+                if stream.write_all(&payload).is_ok() {
+                    let mut line = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut line);
+                    if let Ok(RpcResponse::Settings { settings }) = serde_json::from_str::<RpcResponse>(&line) {
+                        return settings.delegation_reminder;
+                    }
+                }
+            }
+        }
+    }
+    let file = agstew_core::agents::submit::default_home_dir().join(".agstew").join("settings.json");
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("delegation_reminder").and_then(|x| x.as_bool()))
+        .unwrap_or(true)
+}
+
+/// Tell the daemon the agent's own session id for this pane's task (fire and forget, never
+/// starts a daemon): what a restore after a reboot resumes.
+fn report_agent_session(agent: &str, session_id: &str) {
+    #[cfg(unix)]
+    {
+        let (Some(sock), Some(tid)) = (env_non_empty(agstew_proto::ENV_SOCKET), env_non_empty(ENV_TASK_ID)) else {
+            return;
+        };
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+        let req = RpcRequest::UpdateTask(UpdateTaskParams {
+            task_id: tid,
+            title: None,
+            status: None,
+            summary: None,
+            agent_id: None,
+            agent_pid: None,
+            agent_session: Some(agstew_proto::AgentSession {
+                agent: agent.to_string(),
+                id: session_id.trim().to_string(),
+            }),
+        });
+        if let Ok(mut payload) = serde_json::to_vec(&req) {
+            payload.push(b'\n');
+            let _ = stream.write_all(&payload);
+            let _ = stream.flush();
+            let mut ack = [0u8; 256];
+            let _ = std::io::Read::read(&mut stream, &mut ack);
+        }
+    }
+}
+
+/// Inside an agent's tool call (`agstew report`, `card`, `status`, ...), the agent's session
+/// id is in its environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, ...): pass it on.
+fn report_agent_session_from_env(socket_path: &Path) {
+    if env_non_empty(ENV_TASK_ID).is_none() {
+        return;
+    }
+    let registry = AgentRegistry::with_runtime_dir(socket_path.parent().unwrap_or_else(|| Path::new("/tmp")));
+    for a in registry.adapters() {
+        if let Some(id) = a.session_id_env().and_then(env_non_empty) {
+            report_agent_session(a.id(), &id);
+            return;
+        }
+    }
 }
 
 fn exec_agent_shim(args: &[String]) -> Result<()> {
@@ -895,6 +1142,7 @@ fn exec_agent_shim(args: &[String]) -> Result<()> {
                             // `exec` below keeps this PID, so it is the agent's own PID: the
                             // registration expires automatically when the agent exits.
                             agent_pid: Some(std::process::id()),
+                            agent_session: None,
                         });
                         if let Ok(mut payload) = serde_json::to_vec(&req) {
                             payload.push(b'\n');
@@ -932,6 +1180,7 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse_from(card_compat_args(std::env::args().collect()));
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     install_panic_hook("cli", socket_path.clone(), None);
+    report_agent_session_from_env(&socket_path);
 
     match cli.command {
         None => {
@@ -951,11 +1200,11 @@ async fn async_main() -> Result<()> {
                 .to_string();
             agstew_tui::run_tui(&socket_path, cwd).await?;
         }
-        Some(Commands::Stop) => {
-            stop_daemon(&socket_path).await;
+        Some(Commands::Stop { discard }) => {
+            stop_daemon(&socket_path, false, discard).await;
         }
-        Some(Commands::Restart { no_tui }) => {
-            stop_daemon(&socket_path).await;
+        Some(Commands::Restart { no_tui, discard }) => {
+            stop_daemon(&socket_path, true, discard).await;
             ensure_daemon(&socket_path).await?;
             use std::io::IsTerminal;
             if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -963,6 +1212,7 @@ async fn async_main() -> Result<()> {
                     "agstew daemon restarted at {} (all sessions closed)",
                     socket_path.display()
                 );
+                print_restorable_hint(&socket_path).await;
             } else {
                 let cwd = std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
@@ -996,6 +1246,8 @@ async fn async_main() -> Result<()> {
             use std::io::IsTerminal;
             if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 println!("agstew daemon running at {}", socket_path.display());
+                // Never restored here: only said, so scripts are not surprised.
+                print_restorable_hint(&socket_path).await;
             } else {
                 let cwd = std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
@@ -1003,6 +1255,18 @@ async fn async_main() -> Result<()> {
                     .to_string();
                 agstew_tui::run_tui(&socket_path, cwd).await?;
             }
+        }
+        Some(Commands::Resume {
+            list,
+            json,
+            yes,
+            groups,
+            tasks,
+            discard,
+        }) => {
+            ensure_daemon(&socket_path).await?;
+            let mut client = UdsClient::connect(&socket_path).await?;
+            run_resume(&mut client, list, json, yes, groups, tasks, discard).await?;
         }
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Run { resume } => {
@@ -1012,11 +1276,11 @@ async fn async_main() -> Result<()> {
                 ensure_daemon(&socket_path).await?;
                 println!("agstew daemon running at {}", socket_path.display());
             }
-            DaemonAction::Stop => {
-                stop_daemon(&socket_path).await;
+            DaemonAction::Stop { discard } => {
+                stop_daemon(&socket_path, false, discard).await;
             }
-            DaemonAction::Restart => {
-                stop_daemon(&socket_path).await;
+            DaemonAction::Restart { discard } => {
+                stop_daemon(&socket_path, true, discard).await;
                 ensure_daemon(&socket_path).await?;
                 println!("agstew daemon restarted at {}", socket_path.display());
             }
@@ -1223,6 +1487,7 @@ async fn async_main() -> Result<()> {
                     summary,
                     agent_id: None,
                     agent_pid: None,
+                    agent_session: None,
                 }))
                 .await?
             {
@@ -1748,14 +2013,15 @@ async fn async_main() -> Result<()> {
                         .unwrap_or_else(|_| "not-found".to_string());
                     let source = if info.builtin { "builtin" } else { "custom" };
                     println!(
-                        "{}\t[{}]\tbin={} ({})\tsubmit_key=\"{}\"\twakeup=\"{}\"\tinjection=\"{}\"",
+                        "{}\t[{}]\tbin={} ({})\tsubmit_key=\"{}\"\twakeup=\"{}\"\tinjection=\"{}\"\tresume=\"{}\"",
                         info.id,
                         source,
                         info.binary,
                         detected,
                         info.submit_key,
                         info.wakeup_strategy,
-                        info.injection_strategy
+                        info.injection_strategy,
+                        info.resume
                     );
                 }
             }
@@ -1770,6 +2036,9 @@ async fn async_main() -> Result<()> {
         Some(Commands::Hook { event }) => match event {
             HookEvent::SessionStart { agent } => {
                 run_session_start_hook(&agent)?;
+            }
+            HookEvent::UserPromptSubmit { agent } => {
+                run_user_prompt_submit_hook(&agent, &socket_path);
             }
         },
     }
@@ -2328,18 +2597,58 @@ fn curl(url: &str, out: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&res.stdout).to_string())
 }
 
-/// `a > b` for dotted numeric versions (`0.1.10 > 0.1.9`); pre-release suffixes are ignored.
+/// SemVer precedence of `a` and `b` (a leading `v` allowed): `0.1.10 > 0.1.9`, a pre-release
+/// is older than its release (`0.1.6-dev.12 < 0.1.6`, `0.1.5 < 0.1.6-dev.1`), pre-release
+/// identifiers compare numerically or by text (`dev.9 < dev.10`), build metadata (`+g<sha>`)
+/// is ignored.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split(v: &str) -> (Vec<u64>, Option<Vec<&str>>) {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split('+').next().unwrap_or("");
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p.split('.').collect())),
+            None => (v, None),
+        };
+        let mut nums: Vec<u64> = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        nums.resize(nums.len().max(3), 0);
+        (nums, pre)
+    }
+    let (ca, pa) = split(a);
+    let (cb, pb) = split(b);
+    match ca.cmp(&cb) {
+        Ordering::Equal => {}
+        o => return o,
+    }
+    match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            for (i, j) in x.iter().zip(y.iter()) {
+                let o = match (i.parse::<u64>(), j.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => i.cmp(j),
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+    }
+}
+
+/// `a` is a newer version than `b` (see [`compare_versions`]).
 fn version_newer(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.trim_start_matches('v')
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
-            .split('.')
-            .map(|p| p.parse().unwrap_or(0))
-            .collect()
-    };
-    parse(a) > parse(b)
+    compare_versions(a, b) == std::cmp::Ordering::Greater
+}
+
+/// A local development build (`build.rs`: `<next>-dev.<n>+g<sha>`), not a release.
+fn is_dev_build(version: &str) -> bool {
+    version.split('+').next().is_some_and(|v| v.contains("-dev."))
 }
 
 /// Release asset target triple for this build.
@@ -2387,14 +2696,27 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// `agstew update`: upgrade this binary to the latest release, then hot-reload the daemon.
 async fn run_self_update(socket_path: &Path, check: bool, no_reload: bool) -> Result<()> {
-    let current = env!("CARGO_PKG_VERSION");
+    let current_owned = env_non_empty("AGSTEW_UPDATE_CURRENT").unwrap_or_else(|| BUILD_VERSION.to_string());
+    let current = current_owned.as_str();
+    let dev = is_dev_build(current);
     let tag = latest_release_tag()?;
     let latest = tag.trim_start_matches('v').to_string();
     if !version_newer(&latest, current) {
-        println!("agstew {current} is up to date (latest release: {tag})");
+        if dev {
+            println!(
+                "agstew {current} is a local development build, not a release; the latest release ({tag}) is not newer, \
+                 so there is nothing to update (`agstew update` installs the next release once it is out)"
+            );
+        } else {
+            println!("agstew {current} is up to date (latest release: {tag})");
+        }
         return Ok(());
     }
-    println!("agstew {current} → {latest} available");
+    if dev {
+        println!("agstew {current} (local development build) → {latest} available (the release replaces this build)");
+    } else {
+        println!("agstew {current} → {latest} available");
+    }
     if check {
         return Ok(());
     }
@@ -2535,6 +2857,8 @@ async fn notify_switch(client: &mut UdsClient, set: Option<bool>, json: bool) ->
                 pin_new_tasks: None,
                 blocked_escalation_ms: None,
                 notifications_enabled: Some(on),
+                save_screen_history: None,
+                delegation_reminder: None,
             })
             .await?,
         None => client.request(&RpcRequest::GetSettings).await?,
@@ -2674,6 +2998,137 @@ fn format_notification_line(n: &Notification) -> String {
     line
 }
 
+/// `agstew resume` (see `RESUME_AFTER_HELP`).
+async fn run_resume(
+    client: &mut UdsClient,
+    list: bool,
+    json: bool,
+    yes: bool,
+    groups: Vec<String>,
+    tasks: Vec<String>,
+    discard: bool,
+) -> Result<()> {
+    let (snapshot, error) = match client.request(&RpcRequest::ListRestorable).await? {
+        RpcResponse::Restorable { snapshot, error } => (snapshot, error),
+        other => bail!("unexpected daemon reply: {other:?}"),
+    };
+    if let Some(err) = error {
+        bail!("{err}");
+    }
+    let Some(snap) = snapshot else {
+        if json {
+            println!("null");
+        } else {
+            println!("Nothing to restore: no session was left behind by a previous daemon.");
+        }
+        return Ok(());
+    };
+    if discard {
+        client.request(&RpcRequest::DiscardRestorable).await?;
+        println!("The saved session was archived under ~/.agstew/state/archive/ (not restored).");
+        return Ok(());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&snap)?);
+        if list {
+            return Ok(());
+        }
+    } else {
+        print_restorable(&snap);
+        if list {
+            return Ok(());
+        }
+    }
+    // Short task ids (`t3`) name a task of the snapshot when unique.
+    let all: Vec<&str> = snap.groups.iter().flat_map(|g| g.tasks.iter().map(|t| t.id.as_str())).collect();
+    let mut task_ids = Vec::new();
+    for t in tasks {
+        if all.contains(&t.as_str()) {
+            task_ids.push(t);
+            continue;
+        }
+        let hits: Vec<&&str> = all.iter().filter(|id| agstew_proto::short_task_id(id) == t).collect();
+        match hits.as_slice() {
+            [one] => task_ids.push(one.to_string()),
+            [] => bail!("task {t} is not in the saved session"),
+            _ => bail!("task id {t} is ambiguous; use the full id ({})", hits.iter().map(|s| **s).collect::<Vec<_>>().join(", ")),
+        }
+    }
+    if !yes {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!("not restored: pass --yes to restore without asking (or --discard)");
+        }
+        print!("Restore it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Not restored (it stays available: `agstew resume`, or `agstew resume --discard`).");
+            return Ok(());
+        }
+    }
+    let resp = client
+        .request(&RpcRequest::RestoreSnapshot {
+            group_ids: (!groups.is_empty()).then_some(groups),
+            task_ids: (!task_ids.is_empty()).then_some(task_ids),
+            rows: None,
+            cols: None,
+        })
+        .await?;
+    let RpcResponse::Restored { groups, notes } = resp else {
+        bail!("unexpected daemon reply: {resp:?}");
+    };
+    if groups.is_empty() {
+        println!("Nothing was restored.");
+    }
+    for g in &groups {
+        println!("restored {} \"{}\" ({} task(s))", g.id, g.name, g.tasks.len());
+    }
+    for n in notes {
+        println!("  note: {n}");
+    }
+    if groups.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn print_restorable(snap: &agstew_proto::RestorableSnapshot) {
+    println!(
+        "Session saved {} ago (agstew {}) can be restored:",
+        format_age(snap.saved_at_ms),
+        snap.agstew_version
+    );
+    if !snap.origin.is_empty() {
+        println!("{}", snap.origin);
+    }
+    for g in &snap.groups {
+        println!("{}  \"{}\"  {}", g.id, g.name, g.dir);
+        if let Some(c) = &g.conflict {
+            println!("    ! {c}");
+        }
+        for t in &g.tasks {
+            let agent = t.agent_label.as_deref().unwrap_or("shell");
+            let mut extra = String::new();
+            if t.worktree_missing {
+                extra.push_str("  (worktree gone)");
+            }
+            if t.history_bytes > 0 {
+                extra.push_str(&format!("  [{} KiB history]", t.history_bytes.div_ceil(1024)));
+            }
+            println!(
+                "  {:<5} {:<24} {:<12} {}{}",
+                agstew_proto::short_task_id(&t.id),
+                t.title.chars().take(24).collect::<String>(),
+                agent,
+                t.plan,
+                extra
+            );
+        }
+    }
+}
+
 fn format_age(at_ms: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2741,9 +3196,39 @@ async fn live_restart_daemon_onto(socket_path: &Path, exe: Option<&Path>) -> Res
     Ok(true)
 }
 
-async fn stop_daemon(socket_path: &Path) {
+/// Says (never restores) when the previous daemon's session can be restored.
+async fn print_restorable_hint(socket_path: &Path) {
     if let Ok(mut client) = UdsClient::connect(socket_path).await {
-        let _ = client.request(&RpcRequest::Shutdown).await;
+        if let Ok(RpcResponse::Restorable { snapshot: Some(s), .. }) =
+            client.request(&RpcRequest::ListRestorable).await
+        {
+            let tasks: usize = s.groups.iter().map(|g| g.tasks.len()).sum();
+            println!(
+                "the previous session can be restored ({} WorkGroup(s), {tasks} task(s)): `agstew resume`. {}",
+                s.groups.len(),
+                s.origin
+            );
+        }
+    }
+}
+
+/// `agstew stop` / `restart` (`restart`: how the snapshot is labelled). The final snapshot
+/// stays restorable unless `discard`.
+async fn stop_daemon(socket_path: &Path, restart: bool, discard: bool) {
+    if let Ok(mut client) = UdsClient::connect(socket_path).await {
+        let groups = match client.request(&RpcRequest::GetState { group_id: None }).await {
+            Ok(RpcResponse::State { groups, .. }) => groups.len(),
+            _ => 0,
+        };
+        // A daemon older than `StopDaemon` refuses it: stop it the old way (it then saves a
+        // clean snapshot, offered as an `agstew stop`), and archive that ourselves on --discard.
+        let mut legacy = false;
+        if !matches!(client.request(&RpcRequest::StopDaemon { restart, discard }).await, Ok(RpcResponse::Ok)) {
+            legacy = true;
+            if let Ok(mut c) = UdsClient::connect(socket_path).await {
+                let _ = c.request(&RpcRequest::Shutdown).await;
+            }
+        }
         for _ in 0..30 {
             if UdsClient::connect(socket_path).await.is_err() {
                 break;
@@ -2751,7 +3236,22 @@ async fn stop_daemon(socket_path: &Path) {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         let _ = std::fs::remove_file(socket_path);
+        if legacy && discard {
+            if let Some(rt) = socket_path.parent() {
+                let _ = agstew_core::reboot::discard_current(rt);
+            }
+        }
         println!("agstew daemon stopped.");
+        if groups > 0 {
+            if discard {
+                println!("Its {groups} WorkGroup(s) were archived under ~/.agstew/state/archive/ (--discard): nothing will be offered.");
+            } else {
+                println!(
+                    "Its {groups} WorkGroup(s) can be restored at the next start (the TUI asks; `agstew resume`). `{} --discard` keeps nothing.",
+                    if restart { "agstew restart" } else { "agstew stop" }
+                );
+            }
+        }
     } else {
         let _ = std::fs::remove_file(socket_path);
         println!("agstew daemon is not running.");
@@ -2940,6 +3440,26 @@ async fn ensure_daemon(socket_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod update_lookup_tests {
     use super::*;
+
+    #[test]
+    fn versions_compare_as_semver() {
+        use std::cmp::Ordering::*;
+        let dev = "0.1.6-dev.12+g32d6278";
+        assert!(version_newer("0.1.6", dev), "the release replaces its dev build");
+        assert!(version_newer("v0.1.6", "0.1.6-dev.12+g32d6278.dirty"));
+        assert!(!version_newer("0.1.5", dev), "the previous release is no upgrade");
+        assert!(version_newer("0.1.7", dev));
+        assert!(!version_newer("0.1.6-dev.3+gabc", dev));
+        assert!(version_newer("0.1.6-dev.13+g0000000", dev));
+        assert!(version_newer("0.1.10", "0.1.9"));
+        assert!(!version_newer("0.1.5", "0.1.5"));
+        assert_eq!(compare_versions("0.1.6+gaaa", "0.1.6+gbbb"), Equal, "build metadata ignored");
+        assert_eq!(compare_versions("1.0.0-alpha", "1.0.0-alpha.1"), Less);
+        assert_eq!(compare_versions("1.0.0-alpha.beta", "1.0.0-beta"), Less);
+        assert_eq!(compare_versions("1.0.0-beta.2", "1.0.0-beta.11"), Less);
+        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Less);
+        assert!(is_dev_build(dev) && !is_dev_build("0.1.6") && !is_dev_build("0.1.6-rehearsal.1"));
+    }
 
     #[test]
     fn token_is_only_sent_to_the_github_api_origin() {

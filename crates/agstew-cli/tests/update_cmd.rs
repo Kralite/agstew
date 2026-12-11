@@ -122,14 +122,19 @@ fn update_reports_up_to_date_and_check_changes_nothing() {
     let o = run(&bin, &d, &["update", "--no-reload"], &envs);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{out}{err}");
-    assert!(out.contains("is up to date (latest release: v0.0.1)"), "{out}");
+    if env!("AGSTEW_BUILD_VERSION").contains("-dev.") {
+        // This test binary is a local development build (`build.rs`): said so.
+        assert!(out.contains("is a local development build") && out.contains("(v0.0.1) is not newer"), "{out}");
+    } else {
+        assert!(out.contains("is up to date (latest release: v0.0.1)"), "{out}");
+    }
 
     let (api, dl) = fake_release(&tmp("check"), "v9.9.9", true);
     let o = run(&bin, &d, &["update", "--check"], &[("AGSTEW_UPDATE_API", api), ("AGSTEW_UPDATE_DOWNLOAD", dl)]);
     let out = text(&o).0;
     assert!(out.contains("→ 9.9.9 available"), "{out}");
     let v = run(&bin, &d, &["--version"], &[]);
-    assert!(text(&v).0.contains(env!("CARGO_PKG_VERSION")), "--check must not replace the binary");
+    assert!(text(&v).0.contains(env!("AGSTEW_BUILD_VERSION")), "--check must not replace the binary");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -144,7 +149,7 @@ fn update_installs_newer_release_and_keeps_install_on_failure() {
     assert!(!o.status.success(), "{out}{err}");
     assert!(err.contains("checksum mismatch") && err.contains("not changed"), "{err}");
     let v = text(&run(&bin, &d, &["--version"], &[])).0;
-    assert!(v.contains(env!("CARGO_PKG_VERSION")), "binary must be untouched: {v}");
+    assert!(v.contains(env!("AGSTEW_BUILD_VERSION")), "binary must be untouched: {v}");
     assert!(!bin.parent().unwrap().join(".agstew.update.tmp").exists());
     let _ = std::fs::remove_dir_all(&d);
 
@@ -155,11 +160,64 @@ fn update_installs_newer_release_and_keeps_install_on_failure() {
     let o = run(&bin, &d, &["update", "--no-reload"], &[("AGSTEW_UPDATE_API", api), ("AGSTEW_UPDATE_DOWNLOAD", dl)]);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{out}{err}");
-    assert!(out.contains(&format!("agstew {} → 9.9.9 available", env!("CARGO_PKG_VERSION"))), "{out}");
+    assert!(out.contains(&format!("agstew {} ", env!("AGSTEW_BUILD_VERSION"))) && out.contains("→ 9.9.9 available"), "{out}");
     assert!(out.contains("installed agstew") && out.contains("→ 9.9.9"), "{out}");
     let v = Command::new(&bin).arg("--version").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "agstew 9.9.9");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--version` reports the build version (`build.rs`): the `Cargo.toml` version on a release
+/// tag or without git, else `<next>-dev.<n>+g<sha>[.dirty]`.
+#[test]
+fn version_is_the_build_version() {
+    let d = tmp("version");
+    let v = text(&run(&PathBuf::from(env!("CARGO_BIN_EXE_agstew")), &d, &["--version"], &[])).0;
+    let v = v.trim().strip_prefix("agstew ").unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(v, env!("AGSTEW_BUILD_VERSION"));
+    if v != env!("CARGO_PKG_VERSION") {
+        let (pre, meta) = v.split_once('+').unwrap_or_else(|| panic!("dev version without +g<sha>: {v}"));
+        let (core, n) = pre.split_once("-dev.").unwrap_or_else(|| panic!("{v}"));
+        assert!(n.parse::<u64>().is_ok_and(|n| n > 0), "{v}");
+        assert_eq!(core.split('.').filter(|p| p.parse::<u64>().is_ok()).count(), 3, "{v}");
+        let sha = meta.strip_prefix('g').unwrap().trim_end_matches(".dirty");
+        assert!(sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()), "{v}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// On a local development build (`0.1.6-dev.N+g<sha>`): the release it leads to is an
+/// upgrade, the previous release is not, and the messages say it is a development build.
+#[test]
+fn update_on_a_dev_build_compares_as_semver() {
+    let d = tmp("dev");
+    let bin = copy_bin(&d);
+    let dev = "0.1.6-dev.12+g32d6278".to_string();
+
+    let (api, dl) = fake_release(&d, "v0.1.5", true);
+    let envs = [("AGSTEW_UPDATE_API", api), ("AGSTEW_UPDATE_DOWNLOAD", dl), ("AGSTEW_UPDATE_CURRENT", dev.clone())];
+    let (out, err) = text(&run(&bin, &d, &["update", "--check"], &envs));
+    assert!(out.contains("0.1.6-dev.12+g32d6278 is a local development build"), "{out}{err}");
+    assert!(out.contains("(v0.1.5) is not newer") && !out.contains("available"), "{out}");
+
+    let d2 = tmp("dev-next");
+    let (api, dl) = fake_release(&d2, "v0.1.6", true);
+    let envs = [("AGSTEW_UPDATE_API", api), ("AGSTEW_UPDATE_DOWNLOAD", dl), ("AGSTEW_UPDATE_CURRENT", dev.clone())];
+    let (out, err) = text(&run(&bin, &d, &["update", "--check"], &envs));
+    assert!(out.contains("agstew 0.1.6-dev.12+g32d6278 (local development build) → 0.1.6 available"), "{out}{err}");
+    // And it installs it.
+    let o = run(&bin, &d, &["update", "--no-reload"], &envs);
+    let (out, err) = text(&o);
+    assert!(o.status.success() && out.contains("installed agstew 0.1.6-dev.12+g32d6278 → 0.1.6"), "{out}{err}");
+    assert_eq!(text(&run(&bin, &d, &["--version"], &[])).0.trim(), "agstew 0.1.6");
+
+    // A release build is told plainly.
+    let (api, dl) = fake_release(&tmp("rel"), "v0.1.5", true);
+    let envs = [("AGSTEW_UPDATE_API", api), ("AGSTEW_UPDATE_DOWNLOAD", dl), ("AGSTEW_UPDATE_CURRENT", "0.1.5".to_string())];
+    let out = text(&run(&PathBuf::from(env!("CARGO_BIN_EXE_agstew")), &d, &["update", "--check"], &envs)).0;
+    assert!(out.contains("agstew 0.1.5 is up to date (latest release: v0.1.5)") && !out.contains("development"), "{out}");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
 }
 
 /// A tiny local HTTP/1.1 server (never GitHub): `routes` maps a path to a raw response head +

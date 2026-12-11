@@ -13,6 +13,9 @@ pub fn tests() -> Vec<Test> {
         send_appends_report_reminder_for_agent_workers_only,
         claude_resume_gets_the_guide_through_a_session_start_hook,
         steward_guides_carry_the_delegation_rule_workers_do_not,
+        claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not,
+        opencode_main_gets_the_reminder_through_a_launch_only_plugin,
+        worker_guides_keep_long_waits_in_the_background,
     ]
 }
 
@@ -147,7 +150,9 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
         .expect("--settings with the resume hook");
     let v: Value = serde_json::from_str(settings).unwrap();
     let hook = &v["hooks"]["SessionStart"][0];
-    assert_eq!(hook["matcher"], "resume");
+    // Every session start reports Claude's session id (to resume it after a reboot); only a
+    // resume needs the guide again.
+    assert_eq!(hook["matcher"], "startup|resume|clear|compact");
     let cmd = hook["hooks"][0]["command"].as_str().unwrap();
     assert!(cmd.ends_with("hook session-start --agent claude"), "{cmd}");
 
@@ -163,6 +168,32 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
     let ctx = j["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(ctx.contains("[agstew worker · claude]") && ctx.contains(&w.id), "{ctx}");
     assert_eq!(e.ok(&["hook", "session-start", "--agent", "claude"]).trim(), "{}");
+
+    // Claude's stdin: a new conversation (`startup`, `clear`, ...) records its id and adds
+    // nothing; `resume` records it and adds the guide.
+    let hook_with = |input: &str| -> Value {
+        use std::io::Write;
+        let mut c = e.cmd();
+        c.env("AGSTEW_GROUP_ID", &g)
+            .env("AGSTEW_TASK_ID", &w.id)
+            .env("AGSTEW_PARENT_ID", &s)
+            .env("AGSTEW_ROLE", "worker")
+            .env("AGSTEW_SOCKET", &e.sock)
+            .args(["hook", "session-start", "--agent", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let j = hook_with(r#"{"session_id":"11111111-aaaa","source":"startup","hook_event_name":"SessionStart"}"#);
+    assert_eq!(j, serde_json::json!({}));
+    let t = e.wait_task(&w.id, "session id recorded", |t| t.agent_session.is_some());
+    assert_eq!(t.agent_session.unwrap().id, "11111111-aaaa");
+    let j = hook_with(r#"{"session_id":"22222222-bbbb","source":"resume"}"#);
+    assert!(j["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains(&w.id));
+    e.wait_task(&w.id, "resumed id recorded", |t| t.agent_session.as_ref().is_some_and(|s| s.id == "22222222-bbbb"));
 }
 
 pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
@@ -171,22 +202,42 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
     for agent in BUILTIN_AGENTS.iter().copied().chain(["shell"]) {
         let steward = context(&e, agent, &g, &s, None);
         let rule_at = steward
-            .find("When to spawn vs. do it yourself")
+            .find("Delegation first: you are the coordinator.")
             .unwrap_or_else(|| panic!("{agent} steward guide lacks the delegation rule:\n{steward}"));
         for needle in [
-            "assess before you start. If the task holds two or more pieces of work that do not depend on each other, or you expect to keep working yourself for more than a few minutes in a row, spawn subtasks to run in parallel by default",
-            "keep to splitting the work, combining the results and making the judgment calls yourself",
-            "right after spawning, tell the user what you spawned",
-            "Do it yourself only when it takes just a few steps, or when each step strictly depends on the result of the one before",
+            "Before acting on a request, and again whenever the work turns out bigger than it looked, decide whether to spawn.",
+            "it will take more than about 3 tool calls",
+            "it repeats over a list of items (files, documents, links, PRs, hosts), however simple each one is",
+            "it has two or more independent parts",
+            "it changes the system (installs, uninstalls, upgrades)",
+            "This applies equally to non-code work: lookups, reading or extracting from documents, research, writing.",
+            "Keep your own scouting to 1–2 calls that size the job; once it shows a list or more work than that, stop and spawn with what you found (paths, ids), even if you have already started.",
+            "Do it yourself only for a single short answer, or a step that strictly needs the previous result in your own context.",
+            "Right after spawning, tell the user what you spawned.",
+            "Your own part is splitting the work, combining the results and making the judgment calls.",
+            "run it as a subtask with `-- <cmd>`",
+            "`--agent ...`",
+            "`--worktree <name>` whenever subtasks may edit the same files",
             "Split by independently checkable deliverables",
             "A subtask sees only its `--prompt`",
-            "`--worktree <name>` whenever subtasks may edit the same files",
+            "do not redo delegated work, but spot-check results that matter",
         ] {
             assert!(steward.contains(needle), "{agent}: missing {needle:?}");
         }
-        // Placed with (before) the spawn instruction, and no concurrency cap is imposed.
+        // The old, vaguer wording is gone.
+        assert!(!steward.contains("only when it takes just a few steps"), "{agent}: old rule left");
+        // First in the guide: on the first instruction line (right after the header / context
+        // line), before the spawn command and everything else.
+        let line = steward[..rule_at].matches('\n').count();
+        assert!(line <= 2, "{agent}: rule must come first (line {line}):\n{steward}");
         let spawn_at = steward.find("Spawn subtasks").expect("spawn instruction");
         assert!(rule_at < spawn_at, "{agent}: rule must precede the spawn instruction");
+        for later in ["agstew status", "Completion rule"] {
+            assert!(rule_at < steward.find(later).unwrap(), "{agent}: rule must precede {later:?}");
+        }
+        if agent == "claude" {
+            assert!(rule_at < steward.find("Monitor").unwrap(), "claude: rule before Monitor");
+        }
         assert!(!steward.to_lowercase().contains("at most"), "{agent}: no subtask limit");
         // How to put a decision in front of the user (stewards only).
         assert!(
@@ -200,7 +251,281 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
             "{agent} steward guide lacks the notification sentence:\n{steward}"
         );
         let worker = context(&e, agent, &g, "g1.t9", Some(&s));
-        assert!(!worker.contains("When to spawn vs. do it yourself"), "{agent} worker guide must not carry it");
+        assert!(!worker.contains("Delegation first"), "{agent} worker guide must not carry it");
+        assert!(!worker.contains("[agstew] Main:"), "{agent} worker guide must not carry the reminder");
         assert!(!worker.contains("agstew notify"), "{agent} worker guide must not carry it");
     }
+}
+
+const REMINDER: &str = "[agstew] Main: spawn if this takes more than ~3 tool calls, repeats over a list, has independent parts or changes the system — code or not; scout with 1–2 calls at most, then delegate.";
+
+/// Main's Claude gets a `UserPromptSubmit` hook (session `--settings`, no global config) that
+/// adds one reminder line to every prompt; a worker's Claude has no such hook, and the hook
+/// command itself prints nothing for a worker, outside agstew, or with the setting off.
+pub fn claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not() {
+    let e = E2e::new("turn-reminder");
+    let (g, s) = e.group_new("remind", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "worker", "--", "/bin/sh"]);
+    e.send(&s, "claude '@print MAIN_UP'");
+    e.wait_log(&s, "\nMAIN_UP");
+    e.send(&w.id, "claude '@print WORKER_UP'");
+    e.wait_log(&w.id, "\nWORKER_UP");
+    let settings_of = |task: &str| -> Value {
+        let inv = e.invocation_for("claude", task);
+        let args: Vec<String> =
+            inv["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+        let raw = args
+            .iter()
+            .position(|a| a == "--settings")
+            .and_then(|i| args.get(i + 1))
+            .unwrap_or_else(|| panic!("{task}: no --settings in {args:?}"));
+        serde_json::from_str(raw).unwrap()
+    };
+    let main = settings_of(&s);
+    let ups = &main["hooks"]["UserPromptSubmit"];
+    assert_eq!(ups.as_array().map(Vec::len), Some(1), "[launch/main] one UserPromptSubmit entry: {main}");
+    let cmd = ups[0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(cmd.ends_with("hook user-prompt-submit --agent claude"), "{cmd}");
+    assert!(main["hooks"]["SessionStart"].is_array(), "[launch/main] SessionStart kept: {main}");
+    let worker = settings_of(&w.id);
+    assert!(worker["hooks"].get("UserPromptSubmit").is_none(), "[launch/worker] no reminder hook: {worker}");
+    assert!(worker["hooks"]["SessionStart"].is_array(), "[launch/worker] SessionStart kept: {worker}");
+
+    // The hook command, fed Claude's stdin like Claude does.
+    let hook = |task: Option<(&str, Option<&str>)>, sock: &std::path::Path| -> String {
+        use std::io::Write;
+        let mut c = e.cmd();
+        if let Some((tid, parent)) = task {
+            c.env("AGSTEW_GROUP_ID", &g)
+                .env("AGSTEW_TASK_ID", tid)
+                .env("AGSTEW_ROLE", if parent.is_some() { "worker" } else { "steward" });
+            if let Some(p) = parent {
+                c.env("AGSTEW_PARENT_ID", p);
+            }
+        }
+        c.env("AGSTEW_SOCKET", sock)
+            .args(["hook", "user-prompt-submit", "--agent", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"session_id":"x","hook_event_name":"UserPromptSubmit","prompt":"uninstall foo"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "hook must never fail");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let sock = e.sock.clone();
+    let out = hook(Some((&s, None)), &sock);
+    assert_eq!(out.lines().count(), 1, "[hook/main] exactly one line: {out:?}");
+    let j: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(j["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    assert_eq!(j["hookSpecificOutput"]["additionalContext"], REMINDER, "[hook/main]");
+    // The same line every turn: it does not grow.
+    assert_eq!(hook(Some((&s, None)), &sock), out, "[hook/main] does not accumulate");
+    assert_eq!(hook(Some((&w.id, Some(&s))), &sock), "", "[hook/worker] nothing");
+    assert_eq!(hook(None, &sock), "", "[hook/outside] nothing");
+
+    // Off (TUI Settings / settings.json): nothing, and the choice is kept in settings.json.
+    let set = |on: bool| {
+        let resp = e.rpc(agstew_proto::RpcRequest::UpdateSettings {
+            idle_threshold_ms: None,
+            group_id: None,
+            preferred_card_rows: None,
+            theme: None,
+            pin_new_tasks: None,
+            blocked_escalation_ms: None,
+            notifications_enabled: None,
+            save_screen_history: None,
+            delegation_reminder: Some(on),
+        });
+        match resp {
+            agstew_proto::RpcResponse::Settings { settings } => assert_eq!(settings.delegation_reminder, on),
+            other => panic!("{other:?}"),
+        }
+    };
+    set(false);
+    assert_eq!(hook(Some((&s, None)), &sock), "", "[hook/off] nothing");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(e.home.join(".agstew/settings.json")).unwrap()).unwrap();
+    assert_eq!(file["delegation_reminder"], false, "[settings.json] off persisted: {file}");
+    // Without a reachable daemon the hook reads settings.json (off here), else defaults to on.
+    let gone = e.root.join("no-daemon.sock");
+    assert_eq!(hook(Some((&s, None)), &gone), "", "[hook/no-daemon] settings.json says off");
+    set(true);
+    assert_eq!(hook(Some((&s, None)), &sock), out, "[hook/on again]");
+    std::fs::remove_file(e.home.join(".agstew/settings.json")).unwrap();
+    assert_eq!(hook(Some((&s, None)), &gone), out, "[hook/no-daemon] default on");
+}
+
+/// OpenCode: Main's launch config (`OPENCODE_CONFIG_CONTENT`, never opencode's own config
+/// directories) adds an agstew plugin under `<runtime>/context/`; a worker's does not. Run under
+/// node with opencode's plugin hook contract, the plugin adds the reminder to the system prompt
+/// once per request in Main's pane, nothing in a worker's or with the setting off.
+pub fn opencode_main_gets_the_reminder_through_a_launch_only_plugin() {
+    let e = E2e::new("opencode-reminder");
+    let (g, s) = e.group_new("oc", None, &["/bin/sh"]);
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "worker", "--", "/bin/sh"]);
+    e.send(&s, "OPENCODE_CONFIG_CONTENT='{\"plugin\":[\"user-plugin\"]}' opencode '@print OC_MAIN'");
+    e.wait_log(&s, "\nOC_MAIN");
+    e.send(&w.id, "opencode '@print OC_WORKER'");
+    e.wait_log(&w.id, "\nOC_WORKER");
+    let cfg = |task: &str| -> Value {
+        let inv = e.invocation_for("opencode", task);
+        serde_json::from_str(inv["opencode_config"].as_str().expect("OPENCODE_CONFIG_CONTENT")).unwrap()
+    };
+    let plugin_path = e.runtime_dir().join("context/agstew-opencode-delegation-reminder.js");
+    let plugin_url = format!("file://{}", plugin_path.display());
+    let main = cfg(&s);
+    assert_eq!(
+        main["plugin"],
+        serde_json::json!(["user-plugin", plugin_url]),
+        "[launch/main] the user's plugins kept, ours added once: {main}"
+    );
+    assert!(main["instructions"].is_array(), "[launch/main] guide kept: {main}");
+    let worker = cfg(&w.id);
+    assert!(worker.get("plugin").is_none(), "[launch/worker] no reminder plugin: {worker}");
+    let src = std::fs::read_to_string(&plugin_path).unwrap();
+    assert!(src.contains("\"chat.message\"") && src.contains("\"experimental.chat.system.transform\""), "{src}");
+    assert!(src.contains("hook\", \"user-prompt-submit\", \"--agent\", \"opencode\""), "{src}");
+    // Nothing written to opencode's own (global or project) config directories: the global one
+    // holds only the suite's seeded `tui.json`, the others do not exist.
+    let global: Vec<String> = std::fs::read_dir(e.home.join(".config/opencode"))
+        .map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    assert!(global.iter().all(|f| f == "tui.json"), "~/.config/opencode touched: {global:?}");
+    for dir in [e.home.join(".opencode"), e.project.join(".opencode")] {
+        assert!(!dir.exists(), "{} must not be created", dir.display());
+    }
+
+    // The hook command the plugin runs: the plain line for Main, nothing for a worker.
+    let as_role = |c: &mut std::process::Command, task: &str, parent: Option<&str>| {
+        c.env("AGSTEW_GROUP_ID", &g)
+            .env("AGSTEW_TASK_ID", task)
+            .env("AGSTEW_ROLE", if parent.is_some() { "worker" } else { "steward" });
+        if let Some(p) = parent {
+            c.env("AGSTEW_PARENT_ID", p);
+        }
+    };
+    let hook = |task: &str, parent: Option<&str>| -> String {
+        let mut c = e.cmd();
+        as_role(&mut c, task, parent);
+        let out = c.args(["hook", "user-prompt-submit", "--agent", "opencode"]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert_eq!(hook(&s, None), format!("{REMINDER}\n"), "[hook/main]");
+    assert_eq!(hook(&w.id, Some(&s)), "", "[hook/worker]");
+
+    // The plugin itself, driven the way opencode calls its hooks (needs node on PATH).
+    let node = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p).map(|d| d.join("node")).find(|f| f.is_file())
+    });
+    let Some(node) = node else {
+        eprintln!("opencode_main_gets_the_reminder_through_a_launch_only_plugin: node not on PATH, plugin run skipped");
+        return;
+    };
+    let driver = e.script(
+        "drive-plugin.mjs",
+        r#"const mod = await import(process.argv[2]);
+const hooks = await Object.values(mod)[0]({});
+const turn = async (sid) => {
+  await hooks["chat.message"]({ sessionID: sid }, { message: {}, parts: [] });
+  const a = { system: ["base"] }, b = { system: ["base"] };
+  await hooks["experimental.chat.system.transform"]({ sessionID: sid }, a);
+  await hooks["experimental.chat.system.transform"]({ sessionID: sid }, a);
+  await hooks["experimental.chat.system.transform"]({ sessionID: sid }, b);
+  return [a.system, b.system];
+};
+console.log(JSON.stringify([await turn("s1"), await turn("s1")]));
+"#,
+    );
+    let drive = |task: &str, parent: Option<&str>| -> Value {
+        let mut c = std::process::Command::new(&node);
+        c.env_clear();
+        for (k, v) in e.cmd().get_envs() {
+            if let Some(v) = v {
+                c.env(k, v);
+            }
+        }
+        as_role(&mut c, task, parent);
+        let out = c.arg(&driver).arg(&plugin_url).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let once = serde_json::json!(["base", REMINDER]);
+    // One line per request, the same on every turn (never accumulates).
+    assert_eq!(drive(&s, None), serde_json::json!([[once, once], [once, once]]), "[plugin/main]");
+    let none = serde_json::json!(["base"]);
+    assert_eq!(drive(&w.id, Some(&s)), serde_json::json!([[none, none], [none, none]]), "[plugin/worker]");
+    let resp = e.rpc(agstew_proto::RpcRequest::UpdateSettings {
+        idle_threshold_ms: None,
+        group_id: None,
+        preferred_card_rows: None,
+        theme: None,
+        pin_new_tasks: None,
+        blocked_escalation_ms: None,
+        notifications_enabled: None,
+        save_screen_history: None,
+        delegation_reminder: Some(false),
+    });
+    assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
+    assert_eq!(drive(&s, None), serde_json::json!([[none, none], [none, none]]), "[plugin/off]");
+}
+
+/// Every worker guide carries the long-wait rule, worded with what its agent really has; the
+/// steward guide only says workers already have it. The agstew route (a subtask's `exited`
+/// event with its code, in the spawning worker's inbox) works as the guide says.
+pub fn worker_guides_keep_long_waits_in_the_background() {
+    let e = E2e::new("long-wait");
+    let (g, s) = e.group_new("lw", None, &["/bin/sh"]);
+    let common = [
+        "Long waits (CI runs, release pipelines, builds or test suites that take minutes) must not block you:",
+        "Cover both success and failure end states, and keep working or report in the meantime; if you report before the result, say what is still pending.",
+    ];
+    for agent in BUILTIN_AGENTS.iter().copied().chain(["shell"]) {
+        let worker = context(&e, agent, &g, "g1.t9", Some(&s));
+        for needle in common {
+            assert!(worker.contains(needle), "{agent} worker: missing {needle:?}:\n{worker}");
+        }
+        let (own, not): (&[&str], &[&str]) = match agent {
+            "claude" => (
+                &["Bash tool's `run_in_background: true`", "`Monitor`", "select:Monitor"],
+                &["Background Task", "agstew spawn --title"],
+            ),
+            "agy" => (
+                &["Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500`)", "Reactive Wakeup"],
+                &["run_in_background", "agstew spawn --title"],
+            ),
+            _ => (
+                &["agstew spawn --title \"<what>\" -- sh -c '<cmd>'", "`event=exited` (with the exit code)", "`agstew inbox`"],
+                &["run_in_background", "Background Task", "Monitor"],
+            ),
+        };
+        for needle in own {
+            assert!(worker.contains(needle), "{agent} worker: missing {needle:?}:\n{worker}");
+        }
+        for needle in not {
+            assert!(!worker.contains(needle), "{agent} worker must not mention {needle:?}:\n{worker}");
+        }
+        // Still after the report-first rule.
+        assert!(worker.find("IMPORTANT").unwrap() < worker.find("Long waits").unwrap(), "{agent}");
+        let steward = context(&e, agent, &g, &s, None);
+        assert!(!steward.contains("Long waits (CI runs"), "{agent} steward must not carry the worker rule");
+        assert!(
+            steward.contains("workers' own guides already tell them to keep long waits in the background, so you need not repeat that"),
+            "{agent} steward lacks the long-wait note:\n{steward}"
+        );
+    }
+
+    // The agstew route: a worker's own subtask exits non-zero; the worker's inbox says so.
+    let w = e.spawn(Some(as_task(&g, &s, None)), &["-t", "worker", "--", "/bin/sh"]);
+    let long = e.spawn(Some(as_task(&g, &w.id, Some(&s))), &["-t", "ci", "--", "sh", "-c", "sleep 0.3; exit 3"]);
+    assert_eq!(long.parent_id.as_deref(), Some(w.id.as_str()));
+    e.wait_until("exited event in the worker's inbox", || {
+        e.peek(&w.id).iter().any(|m| m.from_task_id == long.id && format!("{m:?}").contains("code 3"))
+    });
 }

@@ -62,8 +62,9 @@ impl AgentAdapter for CodexAdapter {
                     "[agstew worker · codex] group={} task={} parent={parent}\n\
                      1. {}\n\
                      2. Update your task card via `agstew card --status working --summary \"...\"`.\n\
-                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"` followed by `agstew wait`.",
-                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE
+                     3. If blocked needing a decision from {parent}, run `agstew report --status blocked \"<question>\"` followed by `agstew wait`.\n\
+                     4. {}",
+                    ctx.group_id, ctx.task_id, WORKER_DONE_RULE, super::worker_long_wait_rule(super::LONG_WAIT_HOW_AGSTEW)
                 )
             }
         }
@@ -83,6 +84,7 @@ impl AgentAdapter for CodexAdapter {
         Ok(LaunchPlan {
             command,
             extra_envs: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -107,6 +109,15 @@ impl AgentAdapter for CodexAdapter {
             args,
             extra_envs: Vec::new(),
         })
+    }
+
+    fn session_id_env(&self) -> Option<&str> {
+        Some("CODEX_THREAD_ID")
+    }
+
+    fn resume_args(&self, session_id: &str) -> Option<Vec<String>> {
+        // `codex [-c ...] resume <SESSION_ID>`: the global `-c developer_instructions` stays.
+        Some(vec!["resume".to_string(), session_id.to_string()])
     }
 
     fn resolve_submit_key(&self, home_dir: &Path) -> String {

@@ -24,6 +24,7 @@
 - **任务和会话的统一视图**——上半区为每个任务显示一张卡片（标题；工作目录；状态与 Agent；最近执行的命令或活动），下半区显示这些任务的实时终端。点击卡片即可预览或聚焦对应终端，任务状态与输出始终在同一处查看。
 - **灵活布局**——会话按列排布，列内可上下分屏，可拖动边框调整大小，并可分布在多个会话页上；卡片和窗格可以拖放重排，也可以通过会话页布局浮窗或 `agstew layout` 调整。
 - **Git Worktree**——可以为任务创建独立的 `agstew/<name>` 分支和 Worktree 目录（TUI 中勾选复选框，或命令行传 `--worktree`），使并行的 Agent 不会修改同一份检出。干净的 Worktree 在任务关闭时自动删除。
+- **重启后恢复**——Daemon 持续保存工作组、任务、布局和屏幕内容的快照。电脑重启（或 Daemon 崩溃）后，`agstew` 会先询问是否恢复：ID、卡片和布局原样回来，Claude Code、Codex 和 `agy` 恢复到各自原来的会话，Shell 回放之前已上屏的历史，并重新打开 `vim` / `less` / `htop` 这类程序（其他命令只填到提示符上，绝不自动执行）。
 - **热升级**——`agstew update` 下载新版本，并让运行中的 Daemon 在同一进程内切换到新二进制（对自行安装的二进制，`agstew reload` 完成同样的切换）；升级过程中所有终端、Agent 和布局都持续运行。
 - **偏好留在你的机器上**——`agstew prefs append "..."` 记下你希望 Agent 遵循的做法（全局或按项目，保存在 `~/.agstew/` 下，从不写进仓库）；agstew 启动的每个任务都会在指南中收到它们，你说“以后都这样”时 Main 会帮你记下来。
 - **一键安装直接使用**——一条 Shell 命令即可安装预编译二进制；Shim、上下文注入和 `agy` 钩子在首次启动时自动完成，不需要编写任何配置文件。
@@ -46,7 +47,7 @@ Daemon（Socket：~/.agstew/agstew.sock）
 
 在本文开头的截图中，每个标签页是一个工作组，每张卡片是一个任务，`Sessions` 区中的每个窗格是一个会话；[会话与布局](#会话与布局)一节的会话页布局浮窗展示了一个工作组的各个会话页。
 
-- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。它的状态只保存在内存中：Daemon 停止后所有会话随之结束，下次启动时不会恢复。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
+- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。Daemon 停止后所有会话随之结束；下次启动时会询问是否恢复这些工作组（`agstew resume`，TUI 会弹出询问），除非用 `agstew stop --discard` 停止。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
 - **工作组（WorkGroup）**——一个工作单元，在 TUI 中显示为一个标签页。工作组包含一个 Main 任务、任意多个子任务，拥有自己的卡片顺序和会话布局；工作组有自己的 ID（`g1`、`g2`……），其中的任务从 `t1` 开始编号。它没有固定目录，而是跟随 Main 终端的实时工作目录，新建的子任务和 Worktree 都从该目录开始。关闭 Main 任务即关闭整个工作组。
 - **任务（Task）**——工作组内的一个执行单元，显示为一张卡片。第一个任务 `t1` 是 **Main**（角色 `steward`）；其余任务都是子任务（角色 `worker`），各有一个接收其汇报的父任务。子任务可以继续派生子任务，因此任务构成一棵树；任务关闭时，它的子任务会挂到最近的仍存活的祖先任务下。任务 ID 按工作组划分（`g2.t3`，短格式 `t3`）。任务具有标题、状态（`running`、`idle`、`blocked`、`done`、`exited`）、摘要、Agent 标签、工作目录、可选的 Worktree 和一个信箱。
 - **会话（Session）**——任务的实时终端：一个运行 Shell、Agent 或命令的原生 PTY，带有屏幕内容、5000 行回滚缓冲，以及供 `agstew logs` 读取的纯文本日志环。每个任务恰好有一个会话，无论是否显示在屏幕上都持续运行。任务被 **Pin**（固定为一列或一个分屏窗格）或被**预览**（点击未 Pin 的卡片时打开的唯一临时窗格 `🔍 Preview`）时，其会话以窗格形式显示在下半区。
@@ -103,7 +104,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 
 查询最新版本时先请求 GitHub API，失败后再从 `https://github.com/Kralite/agstew/releases/latest` 的重定向中读取 tag。匿名 API 每个出口 IP 每小时只有 60 次额度（共享 NAT、公司网络很容易耗尽）；设置 `GH_TOKEN` 或 `GITHUB_TOKEN`（任意 GitHub token 即可）就会改用你自己的额度。token 只发送给 `api.github.com`，也不会出现在任何输出中。两种方式都失败时，报错会说明是被 GitHub 限流（以及额度何时重置）还是网络不可达，并给出处理办法（token、用 `HTTPS_PROXY` 走代理）。端点覆盖变量见 `agstew update --help`。
 
-`agstew start` / `stop` / `restart` 是常规的生命周期三件套；`stop` 与 `restart`（= stop + start）会关闭全部会话。早于热重载功能的旧 Daemon 需要先执行一次 `agstew restart`。
+`agstew start` / `stop` / `restart` 是常规的生命周期三件套；`stop` 与 `restart`（= stop + start）会关闭全部会话，下次启动时可以恢复（标明是你主动停止的；`--discard` 则不保留）。早于热重载功能的旧 Daemon 需要先执行一次 `agstew restart`。
 
 ---
 
@@ -162,22 +163,26 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `agstew update [--check]` 下载最新发布版、校验校验和并热重载 Daemon；`agstew reload` 热重载到已安装的二进制。两者都保留全部会话。
 - `agstew logs --daemon` / `--tui` / `--crash` 读取 `~/.agstew/logs/` 下的诊断日志。
 - TUI 无论怎样结束（退出、出错、`SIGHUP` / `SIGTERM` / `SIGINT` / `SIGQUIT`、`SIGTSTP`）都会恢复终端。只有 `kill -9` 或 ssh 连接断开会让终端继续上报鼠标移动（提示符下出现 `35;22;2M…`），此时在该终端执行 `reset`（[详情](./docs/tui-and-layout_zh.md#终端模式与恢复)）。
+- **重启后恢复**：Daemon 在每次变化后片刻把状态写入 `~/.agstew/state/current/`（工作组、任务、卡片、页、列、拆分与尺寸、Pin、未读信箱、通知、各 Agent 的会话 ID、各 Shell 的前台程序与目录，以及每个会话最多 2 MiB、合计最多 64 MiB 的屏幕历史）。Daemon 结束后（重启、崩溃、被杀，或 `agstew stop` / `restart`），下一次 `agstew` 会先询问，并说明何时、如何结束：用 `Space`、`a` 勾选或取消工作组和任务，`Enter` 恢复，`d` 不恢复（快照归档，不删除），`Esc` 稍后再说。命令行用 `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` / `agstew resume --discard`；`agstew start --no-tui` 只给出提示。
+  - 恢复的任务保持原 ID、标题、父任务、卡片和布局位置，在被使用前显示 `↻ RESTORED`。Agent 任务恢复到它自己的会话（`claude --resume`、`codex resume`、`agy --conversation`、自定义 Agent 的 `resume_args`），照常注入指南；无法恢复的 Agent（OpenCode，或没有拿到会话 ID）带着任务标题、摘要和最后输出重新启动。Shell 回放屏幕历史（仅显示），在原目录启动，并重新打开查看/监视类程序（`vim`、`nvim`、`less`、`man`、`htop`、`top`、`btop`、`tail -f`、`ssh 主机`、不带参数的 REPL，以及 `~/.agstew/settings.json` 中 `restore_programs` 列出的程序）；其他命令放到提示符上（zsh）或写入历史并打印（bash），绝不执行。
+  - 随旧进程一起丢失、并在卡片和通知中心说明的：等待答复的 `blocked` 问题、正在运行的 `wait` / `watch`。已不存在的 Worktree 会被注明，任务改在工作组目录中启动。
+  - `agstew stop` / `restart` 之后同样可以恢复，并标注为 "You stopped it with `agstew stop` at <时间>"，与崩溃区分；`agstew stop --discard` / `restart --discard` 则直接归档（不再询问）。新 Daemon 绝不覆盖上一份快照：仍待恢复的旧快照会归档为 `superseded`。`agstew reload` / `update` 本来就保留运行中的会话。文件权限为 `0600`、目录 `0700`；屏幕历史可能包含敏感信息：可在设置中关闭（*Save Screen History*）或写入 `"save_screen_history": false`，旧快照在 `~/.agstew/state/archive/` 下，可自行删除。
 - `agstew screenshot` 无需终端即可把 TUI 当前显示的内容输出为文本、ANSI 或 SVG（`-f`、`-o`、`-g`、`--size`）。不带动作时严格只读（不发送输入，不改变布局、焦点或 PTY 尺寸，显示的通知也不会被标为已处理）。带输入动作（`key:C-b c`、`type:…`、`click:@文本`、`rclick:…`、`drag:…`、`wait:<文本>`，或 `--script` 文件）时会真实驱动 TUI，可用来截取弹窗和菜单；不希望真正生效的操作应指向隔离的 Daemon（`--socket`）。它不会启动 Daemon。
 
 ### Agent 与配置
 
-| Agent | 唤醒机制 | 上下文注入 |
-|---|---|---|
-| `claude` | `Monitor` 流式读取 `agstew watch` | 窗格 Shim 追加 `--append-system-prompt` |
-| `agy` | Background Task 挂起 `agstew wait --any` | `SessionStart` 钩子 |
-| `codex` | `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` |
-| `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` 中的 instructions |
-| 自定义 | — | `~/.agstew/agents/<id>.json` |
+| Agent | 唤醒机制 | 上下文注入 | 重启后恢复 |
+|---|---|---|---|
+| `claude` | `Monitor` 流式读取 `agstew watch` | 窗格 Shim 追加 `--append-system-prompt` | `--resume <会话 ID>` |
+| `agy` | Background Task 挂起 `agstew wait --any` | `SessionStart` 钩子 | `--conversation <id>` |
+| `codex` | `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` | `codex resume <id>` |
+| `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` 中的 instructions | 带任务上下文重新启动 |
+| 自定义 | — | `~/.agstew/agents/<id>.json` | `resume_args` + `session_id_env`，否则重新启动 |
 
 - `agstew agents` 列出已注册的适配器及其二进制是否找到；`agstew context` 输出注入当前窗格的协同指南。
 - **偏好**（`agstew prefs show | path | edit | set | append | clear | list`）：自由格式的 Markdown，保存在 `~/.agstew/preferences.md`（全局）和 `~/.agstew/projects/<name>-<hash>/preferences.md`（按项目：Git 仓库根目录，Worktree 归属其主仓库，否则为目录本身）。agstew 启动的每个任务（Main 与子任务）都会在指南中收到它们，标明是用户在本机的偏好：优先于仓库的默认做法，但不授予任何权限。每个文件最多注入 8 KiB；已在运行的任务可用 `agstew prefs show` 查看。不要在其中存放密钥。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#2-单二进制动态上下文注入无需外置-skill)。
 - 协同指南只注入到 agstew 的窗格中（PATH Shim / `SessionStart` 钩子），在其他终端中启动的同一 Agent 不受影响。
-- **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin。主题、空闲阈值和默认 Pin 保存在 Daemon 中，所有 TUI 共享。
+- **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin、通知开关，以及是否为重启后恢复保存屏幕历史。除滚轮和复制策略外都保存在 Daemon 中，所有 TUI 共享。
 - **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
 
 ### CLI 速查
@@ -189,6 +194,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew` / `agstew tui` | 打开或重连 TUI |
 | `agstew start` / `stop` / `restart` | 启动 / 停止 / 先停再启 Daemon（stop 与 restart 会关闭全部会话） |
 | `agstew reload` | 热重载到已安装的新二进制，保留全部会话 |
+| `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` / `--discard` | 重启后：列出、恢复（全部或部分）或归档旧 Daemon 留下的会话 |
 | `agstew update [--check]` | 自升级到最新发布版并热重载 Daemon |
 | `agstew group list` / `new --name <n> [--agent <id>]` / `rename` / `close` | 管理工作组标签页；新工作组跟随 Main 终端所在目录 |
 | `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <名称>] [--pin\|--no-pin] [-- <cmd>]` | 派生子任务（在任务内部派生时默认不 Pin） |

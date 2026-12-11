@@ -184,9 +184,9 @@ pub fn help_contract_covers_every_subcommand() {
 
     let cases: &[(&[&str], &[&str])] = &[
         (&["tui"], &["--dir"]),
-        (&["stop"], &[]),
+        (&["stop"], &["--discard", "agstew resume", "Examples:"]),
         (&["start"], &["--no-tui"]),
-        (&["restart"], &["--no-tui"]),
+        (&["restart"], &["--no-tui", "--discard", "agstew resume --yes"]),
         (&["reload"], &["--no-tui"]),
         (&["group", "new"], &["--name", "--dir", "--agent", "--json"]),
         (&["group", "list"], &["--json"]),
@@ -197,7 +197,7 @@ pub fn help_contract_covers_every_subcommand() {
             &["--title", "--agent", "--prompt", "--worktree", "--pin", "--parent", "$AGSTEW_GROUP_ID", "$AGSTEW_TASK_ID", "Examples:"],
         ),
         (&["card"], &["--title", "--status", "--summary", "$AGSTEW_TASK_ID", "agstew update"]),
-        (&["update"], &["--check", "--no-reload", "agstew card", "AGSTEW_UPDATE_API", "SHA-256"]),
+        (&["update"], &["--check", "--no-reload", "agstew card", "AGSTEW_UPDATE_API", "SHA-256", "AGSTEW_UPDATE_CURRENT", "local development build"]),
         (&["report"], &["--status", "--to", "$AGSTEW_PARENT_ID", "Examples:"]),
         (&["watch"], &["--persistent", "--from", "--json", "exits 0", "status=idle"]),
         (&["wait"], &["--any", "--all", "--timeout", "--from", "WaitMsBeforeAsync: 500"]),
