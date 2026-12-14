@@ -2,6 +2,11 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## Unreleased
+
+- **无权访问的 socket 绝不会被删除或替换**：此前只要连接 Daemon socket 失败，就一律当作“没有 Daemon”，于是在沙箱内运行的 `agstew`（Agent 的命令沙箱拦截了 socket）会删掉正在运行的 Daemon 的 socket 文件，并在沙箱内另起第二个 Daemon，TUI 和其他命令从此连不上原先那个 Daemon 的会话。现在只有 socket 不存在或无人监听（`ECONNREFUSED`）才算遗留文件并被替换；其他错误（`EPERM` / `EACCES` 等）下命令直接报错 `cannot reach the agstew daemon socket at <path>: ... The socket was left alone and no new daemon was started`，并指出可能是沙箱所致；`agstew stop`、`agstew daemon status`、`agstew daemon start`、`agstew daemon run` 同样如此。
+- **Codex 主任务会被子任务事件唤醒**：codex-cli 0.177 或更新版本下，汇报、退出、空闲、批复事件进入 Codex 主任务的信箱时，Daemon 用 `codex queue --thread <id> --message <text>` 向其会话推送一行 `[agstew event] ...` 消息，Main 派出子任务后正常结束回合，不必再阻塞在 `agstew wait --any`。Main 读取信箱之前只推送一次；调用的是真实的 `codex` 二进制，不带 `-c` 覆盖参数。agstew 会先检查 `codex queue --help`：codex 版本较旧，或 Daemon 环境中设置了 `AGSTEW_CODEX_QUEUE_WAKE=0` 时，指南与行为保持原样（`agstew wait --any`）。Codex 子任务不变。Codex 默认沙箱会拦截 agstew socket，[docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md) 给出了让 `agstew` 命令在沙箱外运行的一行 Codex 规则。
+
 ## 0.1.7
 
 _2026-12-11_

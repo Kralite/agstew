@@ -56,6 +56,20 @@ First-run Setup:
   SessionStart hook in ~/.gemini/config/hooks.json when ~/.gemini exists.
   Set AGSTEW_NO_AUTO_SETUP=1 to disable that (then run `agstew install` yourself if you want it).
 
+Codex Steward Wakeup:
+  A Codex steward is woken on its subtask events by a one-line `[agstew event] ...` message the
+  daemon pushes with `codex queue --thread <id> --message <text>` (real codex binary, no `-c`
+  overrides), when the installed codex has `queue` (checked with `codex queue --help`) and the
+  steward has run an agstew command (so its thread id is known). One push until it reads its
+  inbox. Otherwise its guide keeps `agstew wait --any`. Start the daemon with
+  AGSTEW_CODEX_QUEUE_WAKE=0 to turn the push (and its guide text) off.
+
+Daemon Socket:
+  Commands that need the daemon start it when its socket is missing or nobody listens on it
+  (a leftover file is replaced). If the socket exists but may not be reached (permission
+  denied, e.g. a sandbox around the calling agent), the command fails with an error and never
+  removes the socket or starts a second daemon; `stop` / `daemon status` report it the same way.
+
 Session Environment (auto-injected into every agstew PTY):
   AGSTEW_SOCKET, AGSTEW_GROUP_ID, AGSTEW_TASK_ID (e.g. g1.t2), AGSTEW_PARENT_ID, AGSTEW_ROLE";
 
@@ -598,7 +612,7 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
     },
 
     /// List registered Agent Adapters (built-in `claude`, `agy`, `codex`, `opencode` + `~/.agstew/agents/*.json`)
-    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands, session_id_env, resume_args} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id). session_id_env names the environment variable through which the agent tells the commands it runs its session id, and resume_args (e.g. [\"--resume\", \"{session_id}\"]) the arguments that resume that session after a reboot (`agstew resume`); without them a restored task starts the agent afresh with the task's context. The resume column says how each agent is resumed.")]
+    #[command(after_help = "Custom Extension: Place a JSON file at ~/.agstew/agents/<id>.json with fields {id, binary} plus optional {display_name, aliases, system_prompt_flag, system_prompt_env, prompt_flag, submit_key, extra_args, passthrough_subcommands, session_id_env, resume_args} to add new CLI agents without recompiling. display_name is the label task cards show for the agent (defaults to id). session_id_env names the environment variable through which the agent tells the commands it runs its session id, and resume_args (e.g. [\"--resume\", \"{session_id}\"]) the arguments that resume that session after a reboot (`agstew resume`); without them a restored task starts the agent afresh with the task's context. The resume column says how each agent is resumed. A Codex steward is woken with `codex queue` when the installed codex supports it (AGSTEW_CODEX_QUEUE_WAKE=0 in the daemon's environment turns that off); see `agstew --help`.")]
     Agents {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -1299,6 +1313,10 @@ async fn async_main() -> Result<()> {
                             tasks
                         );
                     }
+                } else if let agstew_server::SocketProbe::Blocked(err) =
+                    agstew_server::probe_socket(&socket_path)
+                {
+                    return Err(agstew_server::blocked_socket_error(&socket_path, &err));
                 } else {
                     println!("stopped socket={}", socket_path.display());
                 }
@@ -3253,8 +3271,16 @@ async fn stop_daemon(socket_path: &Path, restart: bool, discard: bool) {
             }
         }
     } else {
-        let _ = std::fs::remove_file(socket_path);
-        println!("agstew daemon is not running.");
+        match agstew_server::probe_socket(socket_path) {
+            agstew_server::SocketProbe::Blocked(err) => {
+                eprintln!("agstew: {:#}", agstew_server::blocked_socket_error(socket_path, &err));
+                std::process::exit(1);
+            }
+            _ => {
+                let _ = std::fs::remove_file(socket_path);
+                println!("agstew daemon is not running.");
+            }
+        }
     }
 }
 
@@ -3403,6 +3429,12 @@ async fn ensure_daemon(socket_path: &Path) -> Result<()> {
         if client.request(&RpcRequest::Ping).await.is_ok() {
             return Ok(());
         }
+    }
+    // Only a missing or refused socket is stale. Anything else (EPERM / EACCES, typically a
+    // sandbox around this process) may hide a live daemon: never remove its socket or start a
+    // second daemon beside it.
+    if let agstew_server::SocketProbe::Blocked(err) = agstew_server::probe_socket(socket_path) {
+        return Err(agstew_server::blocked_socket_error(socket_path, &err));
     }
 
     auto_host_setup();

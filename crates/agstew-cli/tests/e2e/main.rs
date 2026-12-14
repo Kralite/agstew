@@ -8,6 +8,8 @@
 //!   and submit-key adaptation.
 //! - `wakeup`: cross-agent wakeup, each agent as steward waking on a worker of another agent
 //!   through its native mechanism (Monitor / Background Task / blocking wait); direct-send mesh.
+//! - `codex_queue`: a Codex steward woken by `[agstew event]` pushes through `codex queue`
+//!   (coalesced, override-free, guide text and fallback with and without the subcommand).
 //! - `nested`: subtask → sub-subtask chains, sibling-to-sibling wakeup, routing isolation.
 //! - `layout`: card order / session columns / splits / weights / worktree via CLI.
 //! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
@@ -24,6 +26,7 @@
 mod support;
 
 mod agents;
+mod codex_queue;
 mod guides;
 mod layout;
 mod lifecycle;
@@ -54,6 +57,7 @@ fn main() {
     tests.extend(guides::tests());
     tests.extend(prefs::tests());
     tests.extend(wakeup::tests());
+    tests.extend(codex_queue::tests());
     tests.extend(nested::tests());
     tests.extend(layout::tests());
     tests.extend(tui::tests());
