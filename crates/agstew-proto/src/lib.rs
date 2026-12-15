@@ -702,6 +702,10 @@ pub struct ScreenMatchRule {
     pub rows: String,
     #[serde(default)]
     pub transform: Option<TransformSpec>,
+    /// A row right above the marker whose text (blanks trimmed) is exactly this is hidden too
+    /// (e.g. the code fence's language name an agent's renderer shows): the picture starts on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_above: Option<String>,
 }
 
 /// How many pane rows a `screen.match` hit may span (a long marker wrapped by the agent).

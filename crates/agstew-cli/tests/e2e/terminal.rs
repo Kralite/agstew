@@ -56,6 +56,14 @@ impl PtyTui {
 
     /// Like [`Self::start`], with extra environment for the TUI process.
     fn start_with(e: &E2e, env: &[(&str, &str)]) -> Self {
+        let t = Self::spawn(e, env);
+        t.ready();
+        t
+    }
+
+    /// Start `agstew tui` on a new pty without waiting for its first frame (to answer terminal
+    /// queries it sends while starting); [`Self::ready`] waits for it.
+    fn spawn(e: &E2e, env: &[(&str, &str)]) -> Self {
         // A daemon started outside the pty, so it is nobody's child there.
         e.ok(&["start", "--no-tui"]);
         let (mut master, mut slave) = (0, 0);
@@ -101,12 +109,15 @@ impl PtyTui {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        let t = PtyTui { child, master, out };
-        t.wait_for("TUI on the alternate screen with mouse reporting", |o| {
+        PtyTui { child, master, out }
+    }
+
+    /// Wait for the alternate screen and the first frame.
+    fn ready(&self) {
+        self.wait_for("TUI on the alternate screen with mouse reporting", |o| {
             contains(o, "\x1b[?1049h") && contains(o, "\x1b[?1003h") && contains(o, "\x1b[>1u")
         });
-        t.wait_for("first frame drawn", |o| contains(o, "agstew"));
-        t
+        self.wait_for("first frame drawn", |o| contains(o, "agstew"));
     }
 
     fn output(&self) -> Vec<u8> {
@@ -318,9 +329,13 @@ fn show_draws_the_image_with_kitty_and_deletes_it() {
     show_on_a_real_terminal("term-show-kitty", &[], true);
 }
 
-/// A plugin marker in a pane on the real TUI (iTerm2 protocol under WezTerm): the picture goes
-/// out once while it stays in place; when the text scrolls, the frame clears the screen and sends
-/// it again at its new place, all inside one synchronized update (`?2026h` … `?2026l`).
+/// A plugin marker in a pane on the real TUI (iTerm2 protocol under WezTerm): with a plugin
+/// enabled the TUI asks the terminal for its cell size when it starts, before any synchronized
+/// update (WezTerm holds its answers until such an update ends: asked inside one, the query
+/// timed out and fell back to 10x20 half blocks). The picture is sent at the real pixel size
+/// (Retina cells of 17x34 px), once while it stays in place; when the text scrolls, the frame
+/// clears the screen and sends it again at its new place, all inside one synchronized update
+/// (`?2026h` … `?2026l`).
 fn inline_image_is_sent_once_and_repainted_when_it_moves() {
     let e = E2e::new("term-inline-image");
     let png = e.project.join("pic.png");
@@ -331,20 +346,36 @@ fn inline_image_is_sent_once_and_repainted_when_it_moves() {
     let (_g, s) = e.group_new("pics", None, &["sh"]);
     let marker = e.script(
         "marker.sh",
-        r#"printf '⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+        r#"printf 'agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
     );
-    let mut t = PtyTui::start_with(&e, &[("TERM_PROGRAM", "WezTerm")]);
+    let mut t = PtyTui::spawn(&e, &[("TERM_PROGRAM", "WezTerm")]);
+    // Asked at startup (before the first frame), outside any synchronized update.
+    t.wait_for("cell size query", |o| contains(o, "\x1b[16t") && contains(o, "\x1b[5n"));
+    let o = t.output();
+    let q = o.windows(5).position(|w| w == b"\x1b[16t").unwrap();
+    let opened = o[..q].windows(8).filter(|w| *w == b"\x1b[?2026h").count();
+    let closed = o[..q].windows(8).filter(|w| *w == b"\x1b[?2026l").count();
+    assert_eq!(opened, closed, "query sent inside a synchronized update");
+    t.write(b"\x1b[6;34;17t\x1b[0n");
+    t.ready();
     let mark = t.len();
     e.send(&s, &format!("seq 1 60; sh {marker} {} 4", png.display()));
-    // The first marker on screen makes the TUI ask the terminal for its cell size.
-    t.wait_for("cell size query", |o| contains(&o[mark..], "\x1b[16t") && contains(&o[mark..], "\x1b[5n"));
-    t.write(b"\x1b[6;20;10t\x1b[0n");
     let image = "\x1b]1337;File=";
     t.wait_for("picture sent", |o| contains(&o[mark..], image));
+    // 120x60 px is not scaled up: padded to whole 17x34 px cells (8x2 cells = 136x68 px).
+    t.wait_for("picture size", |o| contains(&o[mark..], "width=136px;height=68px"));
     std::thread::sleep(Duration::from_millis(500));
     let count = |o: &[u8]| o.windows(image.len()).filter(|w| *w == image.as_bytes()).count();
     assert_eq!(count(&t.output()[mark..]), 1, "sent again while in place");
     assert!(contains(&t.output()[mark..], "\x1b[?2026h") && contains(&t.output()[mark..], "\x1b[?2026l"));
+    assert_eq!(
+        t.output().windows(5).filter(|w| *w == b"\x1b[16t").count(),
+        1,
+        "terminal asked more than once"
+    );
+    let tui_log = std::fs::read_to_string(e.home.join(".agstew/logs/tui.log")).unwrap_or_default();
+    assert!(tui_log.contains("image protocol iterm2, cell 17x34 px (CSI 16t)"), "{tui_log}");
+    assert!(tui_log.contains("inline image pic.png in "), "{tui_log}");
 
     let moved = t.len();
     e.send(&s, "echo one");

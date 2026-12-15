@@ -25,8 +25,10 @@ pub struct InlineImages {
     scans: HashMap<TaskId, (u64, Vec<ScreenHit>)>,
     decorator: Option<ImageDecorator>,
     /// A marker is on screen but there is no picker yet: the caller makes one before the next
-    /// frame (asking the terminal only once something is to be drawn).
+    /// frame (outside any synchronized update).
     pub needs_picker: bool,
+    /// Kitty deletions of a decorator that was replaced.
+    raw_output: String,
 }
 
 fn screen_hash(screen: &ScreenSnapshot, rows: u16, cols: u16) -> u64 {
@@ -71,7 +73,14 @@ impl InlineImages {
 
     /// Kitty deletions to write before the next frame.
     pub fn take_raw_output(&mut self) -> String {
-        self.decorator.as_mut().map(ImageDecorator::take_raw_output).unwrap_or_default()
+        let mut out = std::mem::take(&mut self.raw_output);
+        out.push_str(&self.decorator.as_mut().map(ImageDecorator::take_raw_output).unwrap_or_default());
+        out
+    }
+
+    /// Log lines for the TUI log (how each picture was prepared, and how long it took).
+    pub fn take_logs(&mut self) -> Vec<String> {
+        self.decorator.as_mut().map(ImageDecorator::take_logs).unwrap_or_default()
     }
 
     /// The hits of one pane (cached while its visible text is unchanged).
@@ -101,7 +110,8 @@ impl InlineImages {
                 match &hit.action {
                     HitAction::Image { path, transform } => out.push(Placement::in_pane(
                         inner,
-                        hit.area,
+                        hit.cover,
+                        hit.picture,
                         hit.plugin.clone(),
                         path.clone(),
                         transform.clone(),
@@ -126,14 +136,22 @@ impl InlineImages {
             return DrawOutcome::default();
         }
         let placements = self.placements(panes, screens);
-        if self.decorator.is_none() {
-            let Some(picker) = picker else {
-                self.needs_picker = !placements.is_empty();
-                return DrawOutcome::default();
-            };
-            self.decorator = Some(ImageDecorator::new(picker.clone()));
+        let Some(picker) = picker else {
+            self.needs_picker = !placements.is_empty();
+            return DrawOutcome::default();
+        };
+        // A new cell size (font zoom, another screen) or protocol: prepare everything again.
+        let mut replaced_showing = false;
+        if self.decorator.as_ref().is_some_and(|d| !d.uses(picker)) {
+            if let Some(mut old) = self.decorator.take() {
+                replaced_showing = old.showing();
+                old.forget_all();
+                self.raw_output.push_str(&old.take_raw_output());
+            }
         }
-        let Some(d) = self.decorator.as_mut() else { return DrawOutcome::default() };
-        d.draw(f, &placements, occluders)
+        let d = self.decorator.get_or_insert_with(|| ImageDecorator::new(picker.clone()));
+        let mut out = d.draw(f, &placements, occluders);
+        out.needs_clear |= replaced_showing;
+        out
     }
 }

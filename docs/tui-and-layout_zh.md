@@ -149,7 +149,7 @@ add-zsh-hook precmd _mouse_reporting_off
 子窗格无法显示图片：它们的输出经虚拟屏幕再由 TUI 重绘，内联图片转义序列（iTerm2、kitty、sixel）会被丢弃，且子窗格 PTY 不报告像素尺寸（`wezterm imgcat` 会提示 "no size information"）。在任意子窗格运行 `agstew show <文件>`，daemon 会让每个已连接的 TUI 弹出预览：居中覆盖层（约占屏幕 80%），标题为文件名，图片按比例缩放适配（不会放大，经插件转换的文件例外，例如 SVG：按覆盖层像素尺寸渲染），底部显示 `Esc/q close · <协议>`。打开期间 `Esc`、`q` 或 `Ctrl-C` 关闭，其余按键和点击都被忽略；关闭时显式删除 kitty 图片并整屏重绘（同时清掉 iTerm2 / sixel 的像素）。终端窗口尺寸变化时重新适配。
 
 - 格式：agstew 自己解码 `.png` 和 `.jpg`/`.jpeg`。其他格式要经过已启用插件的 `transform` helper（[插件](./plugins_zh.md)）：inline-image 插件把 `.svg`/`.svgz`（系统字体，含中文）、`.gif`、`.webp` 渲染成 PNG。没有这样的插件时，命令行会拒绝该文件并给出提示。
-- 图形协议（`ratatui-image`）在第一次显示图片时确定：`TERM_PROGRAM` 为 WezTerm / iTerm.app 等 → iTerm2；否则查询终端（kitty 图形协议、DA1 回复中的 sixel）以及字符格像素尺寸（`CSI 16 t`）；1 秒内无应答则回退为 unicode 半块字符。在 TUI 的环境中设置 `AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks` 可强制指定。
+- 图形协议（`ratatui-image`）在启用了插件的 TUI 启动时确定（否则在第一次显示图片时），且在任何同步更新之外：`TERM_PROGRAM` 为 WezTerm / iTerm.app 等 → iTerm2；否则查询终端（kitty 图形协议、DA1 回复中的 sixel）以及字符格像素尺寸（`CSI 16 t`，设备像素；否则取窗口像素尺寸，再否则 16×32）；2 秒内无应答则回退为 unicode 半块字符。在 TUI 的环境中设置 `AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks` 可强制指定协议，`AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可指定字符格像素尺寸。
 - 之后才连接的 TUI 不会重放先前的请求；请求不会跨 daemon 重启保存。
 
 ### 窗格内嵌图片（插件）

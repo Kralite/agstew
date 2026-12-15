@@ -119,21 +119,41 @@ pub fn decode_native(path: &Path) -> Result<DynamicImage> {
         .with_context(|| format!("cannot decode {}", path.display()))
 }
 
+/// How long the steps of [`load_timed`] took.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadTimes {
+    /// The transform helper (`None`: decoded natively).
+    pub transform: Option<Duration>,
+    pub decode: Duration,
+}
+
 /// Load `path` for a box of `px` pixels: through the first applicable transform, else
 /// natively. Only local files: nothing is fetched.
 pub fn load(path: &Path, transforms: &[TransformSpec], px: (u32, u32)) -> Result<DynamicImage> {
+    load_timed(path, transforms, px).map(|(img, _)| img)
+}
+
+/// [`load`], with the time each step took.
+pub fn load_timed(path: &Path, transforms: &[TransformSpec], px: (u32, u32)) -> Result<(DynamicImage, LoadTimes)> {
     let meta = std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     if !meta.is_file() {
         bail!("{} is not a file", path.display());
     }
-    if let Some(t) = pick_transform(path, transforms) {
+    let mut times = LoadTimes::default();
+    let file = if let Some(t) = pick_transform(path, transforms) {
+        let t0 = Instant::now();
         let png = run_transform(t, path, px)?;
-        return decode_native(&png);
-    }
-    if !is_native(path) {
+        times.transform = Some(t0.elapsed());
+        png
+    } else if is_native(path) {
+        path.to_path_buf()
+    } else {
         return Err(unsupported(path));
-    }
-    decode_native(path)
+    };
+    let t0 = Instant::now();
+    let img = decode_native(&file)?;
+    times.decode = t0.elapsed();
+    Ok((img, times))
 }
 
 #[cfg(test)]

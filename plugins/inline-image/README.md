@@ -2,7 +2,10 @@
 
 Draws pictures inside agent replies. An agent writes an image file, then prints a marker block
 in its reply; the agstew TUI finds the marker on the pane's screen and draws the picture over
-the blank placeholder rows under it, following the text when it scrolls.
+it and the blank placeholder rows under it, following the text when it scrolls. The marker
+(wrapped rows included) and the `agstew-img` row Claude Code shows above it (`hide_above`) are
+hidden, also while the picture loads. Pictures are rendered at the terminal's real pixel size
+(Retina included).
 
 ```agstew-img
 ⟪agstew:img /absolute/path/diagram.svg rows=12⟫

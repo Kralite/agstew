@@ -11,6 +11,8 @@ regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
 action = "image"
 path = "$1"
 rows = "$2"
+# Claude Code shows the code fence's language as a row of its own above the marker: hidden too.
+hide_above = "agstew-img"
 # PNG and JPEG are decoded by agstew; everything else is converted by the helper.
 transform = { exec = "bin/agstew-inline-image", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 15000 }
 

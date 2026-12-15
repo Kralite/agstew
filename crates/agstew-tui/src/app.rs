@@ -86,9 +86,13 @@ pub struct TuiApp {
     /// Last `ImageShow::seq` acted on; `None` until the first state (the request the daemon
     /// holds when this TUI attaches is not shown).
     image_seen_seq: Option<u64>,
-    /// How to get the image picker; it is made when the first image is shown.
+    /// How to get the image picker; on a real terminal it is made before the first frame when
+    /// plugins draw pictures (else when the first image is shown), outside any synchronized update.
     picker_source: PickerSource,
     picker: Option<Picker>,
+    /// The picker's cell size follows the window's pixel size (checked when the screen size
+    /// changes: font zoom, another display), with the screen size it was last checked at.
+    picker_tracks_window: Option<Rect>,
     /// Escape sequence to write before the next frame (kitty image deletion).
     pending_raw_output: String,
     /// The next frame must repaint every cell (an image was on screen).
@@ -199,6 +203,7 @@ impl TuiApp {
             image_seen_seq: None,
             picker_source: PickerSource::Halfblocks,
             picker: None,
+            picker_tracks_window: None,
             pending_raw_output: String::new(),
             needs_full_redraw: false,
             last_screen: None,
@@ -3082,17 +3087,10 @@ impl TuiApp {
         if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
             overlay.refit(picker, screen);
         }
-        // Inline pictures need the terminal's protocol and cell size: asked once, when the first
-        // marker shows up (the frame that found it drew nothing).
-        if self.picker.is_none() && std::mem::take(&mut self.inline.needs_picker) {
-            let picker = make_picker(self.picker_source);
-            append_log(
-                &self.socket_path,
-                LogFileKind::Tui,
-                "INFO",
-                &format!("inline images via {}", image_preview::protocol_name(picker.protocol_type())),
-            );
-            self.picker = Some(picker);
+        // The headless TUI has no terminal to ask: its picker can be made here. A real one is
+        // made by `ensure_picker` before the frame's synchronized update starts.
+        if self.picker_source == PickerSource::Halfblocks {
+            self.ensure_picker();
         }
         if self.draw_once(terminal, screen)?.needs_clear {
             // A picture moved or went away: the terminal still shows it under cells ratatui
@@ -3130,6 +3128,9 @@ impl TuiApp {
         });
         self.image_overlay = overlay;
         self.inline = inline;
+        for line in self.inline.take_logs() {
+            append_log(&self.socket_path, LogFileKind::Tui, "INFO", &line);
+        }
         drawn?;
         self.last_hit = new_hit;
         Ok(outcome)
@@ -3154,11 +3155,51 @@ impl TuiApp {
         self.open_image(PathBuf::from(show.path));
     }
 
+    /// Make the image picker (asking a real terminal for its graphics protocol and cell size)
+    /// once pictures may be drawn: plugins with `screen.match` rules, or a marker on screen.
+    /// On a real terminal this runs before a frame's synchronized update: a terminal holds its
+    /// answers until such an update ends, so the query would time out (and fall back to half
+    /// blocks). Afterwards, keeps the cell size in step with the window's pixel size.
+    fn ensure_picker(&mut self) {
+        if self.picker.is_none() {
+            if !(self.inline.has_rules() || std::mem::take(&mut self.inline.needs_picker)) {
+                return;
+            }
+            self.make_picker();
+            return;
+        }
+        let Some(checked) = self.picker_tracks_window else { return };
+        let Some(screen) = self.last_screen.filter(|s| *s != checked) else { return };
+        self.picker_tracks_window = Some(screen);
+        let (Some(px), Some(picker)) = (image_preview::window_cell_px(), self.picker.as_mut()) else { return };
+        if px != picker.font_size() {
+            *picker = image_preview::picker_with(picker.protocol_type(), px);
+            append_log(
+                &self.socket_path,
+                LogFileKind::Tui,
+                "INFO",
+                &format!("image cell size now {}x{} px (window size)", px.0, px.1),
+            );
+        }
+    }
+
+    fn make_picker(&mut self) -> &Picker {
+        let probe = make_picker(self.picker_source);
+        append_log(&self.socket_path, LogFileKind::Tui, "INFO", &probe.describe());
+        let tracks = self.picker_source == PickerSource::Query
+            && probe.cell_source != image_preview::ENV_IMAGE_CELL_PX
+            && image_preview::window_cell_px() == Some(probe.picker.font_size());
+        self.picker_tracks_window = tracks.then(|| self.last_screen.unwrap_or_default());
+        self.picker.insert(probe.picker)
+    }
+
     /// Show `path` in the overlay (replacing the one already open).
     fn open_image(&mut self, path: PathBuf) {
         self.close_image();
-        let source = self.picker_source;
-        let picker = self.picker.get_or_insert_with(|| make_picker(source));
+        if self.picker.is_none() {
+            self.make_picker();
+        }
+        let Some(picker) = self.picker.as_ref() else { return };
         let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
         let screen = self.last_screen.unwrap_or(Rect::new(0, 0, w, h));
         let transforms = self.inline.transforms();
@@ -3368,6 +3409,9 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
 
         // With plugin pictures on screen the frame (and a repaint it may need) is one
         // synchronized update, so a picture that moves never flickers through a cleared screen.
+        // Ask the terminal (once) before the synchronized update below: it would not answer
+        // inside one.
+        app.ensure_picker();
         let sync = app.decorations_active();
         let mut raw = app.take_raw_output();
         if sync {

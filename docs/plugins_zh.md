@@ -55,7 +55,7 @@ about = "打印标记块"
 
 | 挂载点 | 触发时机 | 字段 | agstew 的行为 |
 | --- | --- | --- | --- |
-| `[[screen.match]]` | TUI 每画一帧（窗格可见文字不变时使用缓存） | `regex`（必填，[`regex-lite`](https://docs.rs/regex-lite) 语法）、`action`（必填）、`path`（默认 `$1`）、`rows`（默认 `$2`）、`transform`（可选） | 对每个窗格的可见行做正则匹配，每个命中执行 `action` |
+| `[[screen.match]]` | TUI 每画一帧（窗格可见文字不变时使用缓存） | `regex`（必填，[`regex-lite`](https://docs.rs/regex-lite) 语法）、`action`（必填）、`path`（默认 `$1`）、`rows`（默认 `$2`）、`transform`（可选）、`hide_above`（可选） | 对每个窗格的可见行做正则匹配，每个命中执行 `action` |
 | `[[guide]]` | 为 agent 生成指南时（任务启动、shim、SessionStart hook、`agstew context`） | `text` 或 `file`（二选一，最多 4 KiB）、`roles`、`agents` | 把文本用 `<<< plugin <name> … >>>` 包起来，追加在用户偏好之后 |
 | `[[command]]` | `agstew <name> …` | `name`（必填，不能与内置命令重名）、`exec`（必填）、`args`、`about` | 用 `args` + 剩余参数运行 helper，继承标准输入输出，以 helper 的退出码退出。环境变量：`AGSTEW_PLUGIN_NAME`、`AGSTEW_PLUGIN_DIR`、`AGSTEW_PLUGIN_CACHE` |
 
@@ -66,11 +66,13 @@ about = "打印标记块"
 - `path` 和 `rows` 是基于正则捕获组（`$1`、`${name}`）的模板。路径必须是绝对路径；`rows` 取 1–200。
 - 如果 agent 的渲染器把标记折到了最多 4 行，先把这几行拼起来再匹配（后续行去掉行首空白）；匹配必须从第一行开始。
 - 占位区域是标记正下方的 `rows` 行，从标记所在列到窗格右边缘减一列。这些行从该列起必须**全部是空白**（这样正文里引用的标记、或被 agent 渲染器合并掉的占位，都不会盖住文字），并且**完全可见**。
-- 图片按比例缩放放进占位区域（不放大），左对齐、顶部对齐。
+- 标记本身不显示：标记所占的行（含折行的续行）一并盖住；标记正上方紧邻的一行，若去掉首尾空白后正好等于 `hide_above`，也一并盖住（inline-image 插件设置了 `hide_above = "agstew-img"`：Claude Code 会把代码块的语言名单独显示成一行）。覆盖区域从这些行首字符中最靠左的列开始，到窗格右边缘为止；该区域先被清空，图片从它的左上角开始画，所以可用高度是占位行数加上被隐藏的行数。
+- 图片按比例缩放放进该区域（去掉窗格最后一列；不放大），左对齐、顶部对齐。像素尺寸 = 区域的格数 × 终端真实的字符格像素尺寸（设备像素，含 HiDPI / Retina）：transform 按这个尺寸生成，位图用 Catmull-Rom 滤波缩小（不放大）并补齐到整格，终端按像素原样显示。
+- 图片准备期间，区域里只显示一行暗色提示 `⧗ loading <file>…`（标记依然隐藏）。
 - 图片跟随文字：窗格滚动（新输出、回看历史）时，标记移动，图片画到新位置。占位区域被窗格上沿或下沿截断时整张不画（不画半张），被弹窗、菜单、拖拽或 `agstew show` 预览层遮住时也不画。
-- 只显示本地文件，不发任何网络请求。文件不存在、格式不支持或 transform 失败时，在占位处显示一行红色角标 `⚠ <plugin>: <原因>`，不画图。
+- 只显示本地文件，不发任何网络请求。文件不存在、格式不支持或 transform 失败时，在区域第一行显示一行红色角标 `⚠ <plugin>: <原因>`，不画图（标记依然隐藏）。
 
-绘制方式（本体侧，`agstew-tui/src/inline/`）：匹配器（`matcher.rs`）只负责把窗格文字变成 `ScreenHit { area, action }`；装饰层（`decoration.rs`）负责在屏幕矩形里画图，对标记一无所知。图片使用 TUI 的图形协议（`ratatui-image`：WezTerm / iTerm 用 iTerm2，终端有应答时用 kitty 或 sixel，否则用 unicode 半块字符），在第一个标记出现时探测。图片按（文件、mtime、像素尺寸）在工作线程上解码一次。图片下方的单元格标记为 *skip*，图片不动时 ratatui 不会覆盖它；图片移动或消失时，这一帧在一次同步更新（`CSI ? 2026 h/l`，支持的终端不会闪烁）里清屏并整屏重画，kitty 图片会被显式删除。
+绘制方式（本体侧，`agstew-tui/src/inline/`）：匹配器（`matcher.rs`）只负责把窗格文字变成 `ScreenHit { area, cover, picture, action }`；装饰层（`decoration.rs`）负责清空屏幕矩形并在里面画图，对标记一无所知。图片使用 TUI 的图形协议（`ratatui-image`：WezTerm / iTerm 用 iTerm2，终端有应答时用 kitty 或 sixel，否则用 unicode 半块字符）和字符格像素尺寸（`CSI 16 t` 的应答，否则窗口像素尺寸，否则 16×32），在启用了插件的 TUI 启动时、任何同步更新之前探测一次（终端会把应答压到同步更新结束后才发）。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 和 `AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可覆盖探测结果；TUI 日志（`~/.agstew/logs/tui.log`）记录探测结果，以及每张图各步骤的耗时（transform、解码、缩放、编码）。每张图按（文件、mtime、格数）在工作线程上准备一次，编码结果会缓存（按最近最少使用淘汰；kitty 图片只在显示期间保留）。图片下方的单元格标记为 *skip*，图片不动时 ratatui 不会覆盖它；图片移动或消失时，这一帧在一次同步更新（`CSI ? 2026 h/l`，支持的终端不会闪烁）里清屏并整屏重画，kitty 图片会被显式删除。
 
 ## 4. `transform`：helper 调用约定
 

@@ -9,7 +9,9 @@
 //! to [`SCREEN_MATCH_MAX_JOIN`] rows is joined first, continuation rows without their leading
 //! blanks), followed by `rows` placeholder rows that are entirely visible and blank from the
 //! marker's column to the right edge. The area is those rows, from the marker's column to the
-//! pane's right edge minus one column. Anything else (placeholder cut by the pane's bottom,
+//! pane's right edge minus one column. The marker rows, and a row right above them whose text
+//! is the rule's `hide_above`, are covered too: [`ScreenHit::cover`] is what the host draws over
+//! (the marker never shows, whether the picture is ready or not). Anything else (placeholder cut by the pane's bottom,
 //! marker scrolled off the top, text in the placeholder) is no hit.
 
 use agstew_proto::{ScreenMatchRule, ScreenSnapshot, TransformSpec, SCREEN_MATCH_MAX_JOIN};
@@ -62,6 +64,11 @@ pub struct ScreenHit {
     pub marker_rows: (u16, u16),
     /// The placeholder area under the marker.
     pub area: CellArea,
+    /// What the host blanks: the placeholder plus the marker rows (and the `hide_above` row
+    /// right above them), from the leftmost of their first columns to the pane's right edge.
+    pub cover: CellArea,
+    /// Where the picture goes: the cover without the pane's last column.
+    pub picture: CellArea,
     pub action: HitAction,
 }
 
@@ -99,6 +106,14 @@ impl RowText {
             Ok(i) => self.cols[i].1,
             Err(i) => self.cols.get(i).map_or(self.end, |c| c.1),
         }
+    }
+
+    /// Column of the first non-blank char.
+    fn first_text_col(&self) -> Option<u16> {
+        self.cols
+            .iter()
+            .find(|(o, _)| self.text[*o..].chars().next().is_some_and(|c| !c.is_whitespace()))
+            .map(|(_, c)| *c)
     }
 
     /// Whether every char from column `col` on is blank.
@@ -182,10 +197,32 @@ fn match_at(cr: &CompiledRule, rows: &[RowText], r: usize, n: usize, vis_cols: u
         if width == 0 {
             return None;
         }
+        // Cover the marker rows (continuations from their first char) and the label above.
+        let label = cr
+            .rule
+            .hide_above
+            .as_deref()
+            .filter(|h| r > 0 && rows[r - 1].text.trim() == *h)
+            .map(|_| r - 1);
+        let cover_top = label.unwrap_or(r);
+        let cover_col = label
+            .into_iter()
+            .chain(r + 1..=r + k)
+            .filter_map(|i| rows[i].first_text_col())
+            .fold(col, u16::min);
+        let cover = CellArea {
+            row: cover_top as u16,
+            col: cover_col,
+            width: vis_cols.saturating_sub(cover_col),
+            height: (bottom - cover_top) as u16,
+        };
+        let picture = CellArea { width: cover.width.saturating_sub(1), ..cover };
         return Some(ScreenHit {
             plugin: cr.rule.plugin.clone(),
             marker_rows: (r as u16, (r + k) as u16),
             area: CellArea { row: top as u16, col, width, height },
+            cover,
+            picture,
             action: match cr.rule.action.as_str() {
                 "image" => HitAction::Image { path, transform: cr.rule.transform.clone() },
                 _ => return None,
@@ -214,6 +251,7 @@ mod tests {
             path: "$1".into(),
             rows: "$2".into(),
             transform: None,
+            hide_above: Some("agstew-img".into()),
         }])
         .0
     }
@@ -238,6 +276,9 @@ mod tests {
         let h = &hits[0];
         assert_eq!(h.marker_rows, (2, 2));
         assert_eq!(h.area, CellArea { row: 3, col: 2, width: 37, height: 3 });
+        // No label above: the cover is the marker row and the placeholder.
+        assert_eq!(h.cover, CellArea { row: 2, col: 2, width: 38, height: 4 });
+        assert_eq!(h.picture, CellArea { row: 2, col: 2, width: 37, height: 4 });
         assert_eq!(h.action, HitAction::Image { path: "/tmp/a.svg".into(), transform: None });
     }
 
@@ -267,10 +308,41 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].marker_rows, (0, 1));
         assert_eq!(hits[0].area, CellArea { row: 2, col: 2, width: 27, height: 2 });
+        assert_eq!(hits[0].cover, CellArea { row: 0, col: 2, width: 28, height: 4 });
         assert_eq!(
             hits[0].action,
             HitAction::Image { path: "/very/long/path/demo.svg".into(), transform: None }
         );
+    }
+
+    #[test]
+    fn label_row_and_wrapped_marker_rows_are_covered() {
+        // Claude Code: the fence's language on a row of its own, then the marker wrapped over
+        // two rows (the continuation starts further left), then the placeholder.
+        let screen = rows(&[
+            "⏺ Diagram:",
+            "",
+            "   agstew-img ",
+            "   ⟪agstew:img /very/long/pa",
+            "  th/demo.svg rows=2⟫",
+            "",
+            "",
+            "after",
+        ]);
+        let hits = scan(&rule(), &screen, 8, 30);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].marker_rows, (3, 4));
+        assert_eq!(hits[0].area, CellArea { row: 5, col: 3, width: 26, height: 2 });
+        assert_eq!(hits[0].cover, CellArea { row: 2, col: 2, width: 28, height: 5 });
+        assert_eq!(hits[0].picture, CellArea { row: 2, col: 2, width: 27, height: 5 });
+        // Only an exact label right above the marker is hidden.
+        for above in ["agstew-img extra", "", "```agstew-img"] {
+            let screen = rows(&[above, "⟪agstew:img /a.png rows=1⟫", ""]);
+            let hits = scan(&rule(), &screen, 3, 30);
+            assert_eq!(hits[0].cover, CellArea { row: 1, col: 0, width: 30, height: 2 }, "{above:?}");
+        }
+        let screen = rows(&["agstew-img", "", "⟪agstew:img /a.png rows=1⟫", ""]);
+        assert_eq!(scan(&rule(), &screen, 4, 30)[0].cover.row, 2, "a blank row in between");
     }
 
     #[test]

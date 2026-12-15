@@ -4,10 +4,12 @@
 //! ratatui, so inline-image escape sequences are dropped, and their PTYs report no pixel size.
 //! The TUI therefore draws the picture itself, on the outer terminal, with
 //! [`ratatui_image`]: the graphics protocol and the font's pixel size come from
-//! [`Picker::from_query_stdio`] (environment first: `TERM_PROGRAM=WezTerm` / `iTerm.app` →
-//! iTerm2, tmux; then terminal queries: kitty graphics, sixel in DA1, `CSI 16 t` cell size),
-//! falling back to unicode half blocks when nothing answers. `AGSTEW_IMAGE_PROTOCOL`
-//! (`kitty` / `iterm2` / `sixel` / `halfblocks`) overrides the protocol.
+//! [`Picker::from_query_stdio`] when the TUI starts (environment first: `TERM_PROGRAM=WezTerm` /
+//! `iTerm.app` → iTerm2, tmux; then terminal queries: kitty graphics, sixel in DA1, `CSI 16 t`
+//! cell size in device pixels, HiDPI included; the window's pixel size next; else
+//! [`DEFAULT_CELL_PX`]), falling back to unicode half blocks when nothing answers.
+//! `AGSTEW_IMAGE_PROTOCOL` (`kitty` / `iterm2` / `sixel` / `halfblocks`) overrides the protocol,
+//! `AGSTEW_IMAGE_CELL_PX` (`WxH`) the cell size.
 //!
 //! PNG and JPEG are decoded in process; other formats (SVG…) go through the `transform` helper
 //! of an enabled plugin (`inline-image`), asked for the pixel size of the overlay
@@ -31,35 +33,121 @@ use std::path::PathBuf;
 
 /// Environment variable that forces a graphics protocol.
 pub const ENV_IMAGE_PROTOCOL: &str = "AGSTEW_IMAGE_PROTOCOL";
+/// Environment variable that sets the terminal's cell size in pixels (`WxH`, e.g. `17x34`),
+/// for terminals that report none (or a wrong one).
+pub const ENV_IMAGE_CELL_PX: &str = "AGSTEW_IMAGE_CELL_PX";
+/// Cell size assumed when the terminal reports none: a Retina-sized cell, so that pictures
+/// are rendered with enough pixels (a smaller real cell only scales them down).
+pub const DEFAULT_CELL_PX: (u16, u16) = (16, 32);
+/// Cell size of the headless TUI (half blocks only need about 2 pixels per cell).
+const HALFBLOCKS_CELL_PX: (u16, u16) = (10, 20);
 
 /// How the TUI gets its [`Picker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerSource {
-    /// A real terminal: query it (once, when the first image is shown).
+    /// A real terminal: query it once, when the TUI starts (outside any synchronized update:
+    /// a terminal holds its answers until such an update ends).
     Query,
     /// No terminal to ask (headless TUI): unicode half blocks.
     Halfblocks,
 }
 
-/// Build the picker: query the terminal (or not), then apply `AGSTEW_IMAGE_PROTOCOL`.
-pub fn make_picker(source: PickerSource) -> Picker {
-    let mut picker = match source {
-        PickerSource::Query => Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks()),
-        PickerSource::Halfblocks => Picker::halfblocks(),
-    };
-    if let Ok(forced) = std::env::var(ENV_IMAGE_PROTOCOL) {
-        let proto = match forced.to_ascii_lowercase().as_str() {
-            "kitty" => Some(ProtocolType::Kitty),
-            "iterm2" | "iterm" => Some(ProtocolType::Iterm2),
-            "sixel" => Some(ProtocolType::Sixel),
-            "halfblocks" | "blocks" => Some(ProtocolType::Halfblocks),
-            _ => None,
-        };
-        if let Some(p) = proto {
-            picker.set_protocol_type(p);
-        }
+/// A picker and how it was found (logged by the TUI).
+pub struct PickerProbe {
+    pub picker: Picker,
+    /// Where the cell size came from: `AGSTEW_IMAGE_CELL_PX`, `CSI 16t`, `TIOCGWINSZ`,
+    /// `default`, `halfblocks`.
+    pub cell_source: &'static str,
+    /// Time spent asking the terminal.
+    pub elapsed: std::time::Duration,
+}
+
+impl PickerProbe {
+    pub fn describe(&self) -> String {
+        let (w, h) = self.picker.font_size();
+        format!(
+            "image protocol {}, cell {w}x{h} px ({}), terminal asked in {:.1} ms",
+            protocol_name(self.picker.protocol_type()),
+            self.cell_source,
+            self.elapsed.as_secs_f64() * 1000.0
+        )
     }
+}
+
+/// `WxH` (pixels, both > 0).
+pub fn parse_cell_px(s: &str) -> Option<(u16, u16)> {
+    let (w, h) = s.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The cell size from the window's pixel size (`TIOCGWINSZ`), when the terminal fills it in.
+pub fn window_cell_px() -> Option<(u16, u16)> {
+    let ws = crossterm::terminal::window_size().ok()?;
+    if ws.width == 0 || ws.height == 0 || ws.columns == 0 || ws.rows == 0 {
+        return None;
+    }
+    Some((ws.width / ws.columns, ws.height / ws.rows)).filter(|(w, h)| *w > 0 && *h > 0)
+}
+
+/// The cell size to use: the environment override, else the terminal's answer to `CSI 16t`,
+/// else the window's pixel size, else `fallback`.
+pub fn resolve_cell_px(
+    env: Option<&str>,
+    queried: Option<(u16, u16)>,
+    window: Option<(u16, u16)>,
+    fallback: ((u16, u16), &'static str),
+) -> ((u16, u16), &'static str) {
+    if let Some(px) = env.and_then(parse_cell_px) {
+        return (px, ENV_IMAGE_CELL_PX);
+    }
+    if let Some(px) = queried.filter(|(w, h)| *w > 0 && *h > 0) {
+        return (px, "CSI 16t");
+    }
+    if let Some(px) = window {
+        return (px, "TIOCGWINSZ");
+    }
+    fallback
+}
+
+/// A picker for `protocol` with `cell` pixel cells.
+pub fn picker_with(protocol: ProtocolType, cell: (u16, u16)) -> Picker {
+    #[allow(deprecated)] // the only constructor that takes a cell size
+    let mut picker = Picker::from_fontsize(cell);
+    picker.set_protocol_type(protocol);
     picker
+}
+
+fn forced_protocol() -> Option<ProtocolType> {
+    match std::env::var(ENV_IMAGE_PROTOCOL).ok()?.to_ascii_lowercase().as_str() {
+        "kitty" => Some(ProtocolType::Kitty),
+        "iterm2" | "iterm" => Some(ProtocolType::Iterm2),
+        "sixel" => Some(ProtocolType::Sixel),
+        "halfblocks" | "blocks" => Some(ProtocolType::Halfblocks),
+        _ => None,
+    }
+}
+
+/// Build the picker: query the terminal (or not), resolve the cell size, then apply
+/// `AGSTEW_IMAGE_PROTOCOL` / `AGSTEW_IMAGE_CELL_PX`.
+pub fn make_picker(source: PickerSource) -> PickerProbe {
+    let env_cell = std::env::var(ENV_IMAGE_CELL_PX).ok();
+    let t0 = std::time::Instant::now();
+    let (protocol, queried, window, fallback) = match source {
+        PickerSource::Query => {
+            let q = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+            let queried = q.capabilities().iter().find_map(|c| match c {
+                ratatui_image::picker::Capability::CellSize(Some(px)) => Some(*px),
+                _ => None,
+            });
+            (q.protocol_type(), queried, window_cell_px(), (DEFAULT_CELL_PX, "default"))
+        }
+        PickerSource::Halfblocks => (ProtocolType::Halfblocks, None, None, (HALFBLOCKS_CELL_PX, "halfblocks")),
+    };
+    let elapsed = t0.elapsed();
+    let (cell, cell_source) = resolve_cell_px(env_cell.as_deref(), queried, window, fallback);
+    let picker = picker_with(forced_protocol().unwrap_or(protocol), cell);
+    PickerProbe { picker, cell_source, elapsed }
 }
 
 pub fn protocol_name(p: ProtocolType) -> &'static str {
@@ -168,7 +256,7 @@ impl ImageOverlay {
         f.render_widget(block, outer);
         match self.state.as_mut() {
             Ok(proto) => {
-                let resize = Resize::Fit(Some(FilterType::Triangle));
+                let resize = Resize::Fit(Some(FilterType::CatmullRom));
                 let size = proto.size_for(resize.clone(), inner);
                 let area = Rect {
                     x: inner.x + inner.width.saturating_sub(size.width) / 2,
@@ -196,6 +284,21 @@ pub fn kitty_delete_sequence(id: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_size_comes_from_env_then_query_then_window_then_default() {
+        let fb = (DEFAULT_CELL_PX, "default");
+        assert_eq!(parse_cell_px("17x34"), Some((17, 34)));
+        assert_eq!(parse_cell_px(" 8 X 16 "), Some((8, 16)));
+        assert_eq!(parse_cell_px("0x16"), None);
+        assert_eq!(parse_cell_px("big"), None);
+        assert_eq!(resolve_cell_px(Some("9x18"), Some((17, 34)), Some((8, 16)), fb), ((9, 18), ENV_IMAGE_CELL_PX));
+        assert_eq!(resolve_cell_px(Some("junk"), Some((17, 34)), Some((8, 16)), fb), ((17, 34), "CSI 16t"));
+        assert_eq!(resolve_cell_px(None, Some((0, 0)), Some((8, 16)), fb), ((8, 16), "TIOCGWINSZ"));
+        assert_eq!(resolve_cell_px(None, None, None, fb), ((16, 32), "default"));
+        let p = picker_with(ProtocolType::Iterm2, (17, 34));
+        assert_eq!((p.protocol_type(), p.font_size()), (ProtocolType::Iterm2, (17, 34)));
+    }
 
     #[test]
     fn overlay_is_centered_and_about_eighty_percent() {

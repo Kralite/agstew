@@ -115,10 +115,12 @@ TUI opens the preview. PNG and JPEG are decoded by agstew itself; any other form
 enabled plugin with a `transform` for it (the inline-image plugin renders .svg .svgz .gif .webp
 to PNG, SVG with the system fonts, CJK included); without one the file is refused.
 
-Graphics protocol: detected by the TUI when the first image is shown: iTerm2 for
-TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak it), otherwise the terminal
-is asked (kitty graphics, sixel); unicode half blocks when nothing answers. Set
-AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks in the TUI's environment to force one.
+Graphics protocol: detected by the TUI when it starts with plugins enabled (else when the first
+image is shown): iTerm2 for TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak
+it), otherwise the terminal is asked (kitty graphics, sixel); unicode half blocks when nothing
+answers. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
+size, else 16x32. In the TUI's environment, AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks
+forces a protocol and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell size.
 
 Examples:
   agstew show diagram.svg

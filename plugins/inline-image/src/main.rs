@@ -144,7 +144,7 @@ fn transform() -> Result<PathBuf> {
                 .decode()
                 .with_context(|| format!("cannot decode {}", req.input.display()))?;
             if img.width() > w || img.height() > h {
-                img.resize(w, h, image::imageops::FilterType::Triangle)
+                img.resize(w, h, image::imageops::FilterType::Lanczos3)
             } else {
                 img
             }

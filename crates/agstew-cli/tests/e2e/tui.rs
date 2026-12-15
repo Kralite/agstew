@@ -1305,6 +1305,7 @@ regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
 action = "image"
 path = "$1"
 rows = "$2"
+hide_above = "agstew-img"
 transform = { exec = "bin/helper", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 5000 }
 
 [[guide]]
@@ -1364,11 +1365,14 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
     let log = e.root.join("transform.log");
     let dir = crate::support::write_plugin(&e, "demo", DEMO_PLUGIN, &demo_helper(&png, &log));
     e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
-    // The marker block: a line before, the marker, N blank rows, a line after.
+    // The marker block as Claude Code shows it: a line before, the fence's language on a row of
+    // its own, the marker, N blank rows, a line after.
     let marker = e.script(
         "marker.sh",
-        r#"printf 'before\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
     );
+    // The label row (top of the picture) of the block whose `before` line is on screen.
+    let top = |t: &HeadlessTui| t.find("before").map(|(x, y)| (x, y + 1));
     let _ = &g;
 
     block_on(async {
@@ -1378,53 +1382,65 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
         // Fill the pane so that more output scrolls it.
         e.send(&s, "seq 1 80");
         see(&mut t, "79").await;
-        // PNG: decoded by agstew, drawn under the marker, left-aligned, within the 4 rows.
+        // PNG: decoded by agstew, drawn from the label row (label and marker hidden),
+        // left-aligned, within the 4 + 2 rows.
         e.send(&s, &format!("sh {marker} {} 4", png.display()));
-        see(&mut t, "rows=4⟫").await;
-        let (x, y) = t.find("⟪agstew:img").unwrap();
-        until(&mut t, "PNG drawn", |t| t.picture_at(x, y + 1)).await;
-        assert_eq!(picture_cells(&t, 0, y + 5, W, 1), 0, "drawn past its placeholder");
-        assert_eq!(picture_cells(&t, 0, y, W, 1), 0, "drawn over the marker");
-        assert!(!t.picture_at(x.saturating_sub(1), y + 1), "not left-aligned on the marker");
-        let before = picture_cells(&t, x, y + 1, W - x, 4);
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG drawn", |t| t.picture_at(x, y)).await;
+        assert!(!t.contains("⟪agstew:img") && !t.contains("agstew-img"), "marker shown:\n{}", t.text());
+        assert_eq!(picture_cells(&t, 0, y + 6, W, 1), 0, "drawn past its placeholder");
+        assert_eq!(picture_cells(&t, 0, y - 1, W, 1), 0, "drawn over the line before");
+        assert!(!t.picture_at(x.saturating_sub(1), y), "not left-aligned on the block");
+        let before = picture_cells(&t, x, y, W - x, 6);
 
         // More output scrolls the block up: the picture moves with it.
         e.send(&s, "echo one; echo two");
-        until(&mut t, "text scrolled", |t| t.find("⟪agstew:img").is_some_and(|(_, ny)| ny < y)).await;
-        let (x2, y2) = t.find("⟪agstew:img").unwrap();
-        until(&mut t, "picture moved", |t| t.picture_at(x2, y2 + 1)).await;
-        assert_eq!(picture_cells(&t, x2, y2 + 1, W - x2, 4), before);
-        assert_eq!(picture_cells(&t, 0, y2 + 5, W, 1), 0);
+        until(&mut t, "text scrolled", |t| top(t).is_some_and(|(_, ny)| ny < y)).await;
+        let (x2, y2) = top(&t).unwrap();
+        until(&mut t, "picture moved", |t| t.picture_at(x2, y2)).await;
+        assert_eq!(picture_cells(&t, x2, y2, W - x2, 6), before);
+        assert_eq!(picture_cells(&t, 0, y2 + 6, W, 1), 0);
 
         // A popup over the screen hides it; closing it brings it back.
         t.key(KeyCode::Char('?')).await.unwrap();
         until(&mut t, "picture hidden under the popup", |t| picture_cells(t, 0, 0, W, H) == 0).await;
         t.key(KeyCode::Esc).await.unwrap();
-        until(&mut t, "picture back", |t| t.picture_at(x2, y2 + 1)).await;
+        until(&mut t, "picture back", |t| t.picture_at(x2, y2)).await;
 
         // Cleared away: no picture left.
         e.send(&s, "clear");
-        until(&mut t, "marker gone", |t| !t.contains("⟪agstew:img")).await;
+        until(&mut t, "block gone", |t| !t.contains("before")).await;
         until(&mut t, "picture gone", |t| picture_cells(t, 0, 0, W, H) == 0).await;
 
         // SVG: through the transform helper (JSON request with the pixel box), cached.
         e.send(&s, &format!("seq 1 80; sh {marker} {} 3", svg.display()));
-        see(&mut t, "rows=3⟫").await;
-        let (x, y) = t.find("⟪agstew:img").unwrap();
-        until(&mut t, "SVG drawn", |t| t.picture_at(x, y + 1)).await;
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "SVG drawn", |t| t.picture_at(x, y)).await;
         let req = std::fs::read_to_string(&log).unwrap();
         assert_eq!(req.lines().count(), 1, "{req}");
-        assert!(req.contains("pic.svg") && req.contains("\"height_px\":60") && req.contains("cache_dir"), "{req}");
+        // The pixel box: the picture's cells (3 rows + label + marker; the pane's width from the
+        // block's column, less the last column) x the cell size (10x20 in the headless TUI).
+        let pane_right = t.hit_map().panes[0].inner_rect.right();
+        let width_px = (pane_right - x - 1) as u32 * 10;
+        assert!(
+            req.contains("pic.svg") && req.contains("\"height_px\":100") && req.contains(&format!("\"width_px\":{width_px}}}")) && req.contains("cache_dir"),
+            "{req} (expected width_px {width_px}: x {x}, panes {:?})", t.hit_map().panes.iter().map(|p| p.inner_rect).collect::<Vec<_>>()
+        );
         e.send(&s, "echo three");
-        until(&mut t, "SVG moved", |t| t.find("⟪agstew:img").is_some_and(|(_, ny)| ny < y)).await;
-        let (x, y) = t.find("⟪agstew:img").unwrap();
-        until(&mut t, "SVG drawn again", |t| t.picture_at(x, y + 1)).await;
+        until(&mut t, "SVG moved", |t| top(t).is_some_and(|(_, ny)| ny < y)).await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "SVG drawn again", |t| t.picture_at(x, y)).await;
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "transform not cached");
 
-        // A helper error: a badge in the placeholder, no picture.
+        // A helper error: a badge on the block's first row instead of the label, no picture.
         e.send(&s, &format!("clear; sh {marker} {} 3", broken.display()));
         see(&mut t, "demo: cannot render broken").await;
         assert_eq!(picture_cells(&t, 0, 0, W, H), 0);
+        let (bx, by) = t.find("demo: cannot render broken").unwrap();
+        assert_eq!(by, top(&t).unwrap().1, "badge not on the label row");
+        assert!(bx > 0 && !t.contains("⟪agstew:img") && !t.contains("agstew-img"), "{}", t.text());
 
         // `agstew show` converts an SVG with the same transform.
         e.ok(&["show", svg.to_str().unwrap()]);
@@ -1435,10 +1451,13 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
 
         // Disabled: no rule, no picture (the TUI follows the daemon's reload).
         e.send(&s, &format!("clear; sh {marker} {} 3", png.display()));
-        see(&mut t, "rows=3⟫").await;
-        let (x, y) = t.find("⟪agstew:img").unwrap();
-        until(&mut t, "PNG drawn", |t| t.picture_at(x, y + 1)).await;
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG drawn", |t| t.picture_at(x, y)).await;
         e.ok(&["plugin", "disable", "demo"]);
         until(&mut t, "picture gone after disable", |t| picture_cells(t, 0, 0, W, H) == 0).await;
+        // Without the plugin the block is plain text again.
+        see(&mut t, "⟪agstew:img").await;
+        assert!(t.contains("agstew-img"), "{}", t.text());
     });
 }

@@ -89,6 +89,9 @@ impl Plugin {
         let mut out = Vec::new();
         for r in &self.screen_match {
             out.push(format!("screen.match  /{}/ -> {} (path {}, rows {})", r.regex, r.action, r.path, r.rows));
+            if let Some(h) = &r.hide_above {
+                out.push(format!("  hide_above  a row `{h}` right above the marker"));
+            }
             if let Some(t) = &r.transform {
                 out.push(format!(
                     "  transform   runs {}{} when {} (timeout {} ms)",
@@ -356,7 +359,8 @@ fn parse_screen_match(home: &Path, p: &Plugin, t: &toml::Table) -> Result<Screen
         }
         Some(_) => bail!("`transform` must be a table: transform = {{ exec = \"bin/…\", when = \"…\" }}"),
     };
-    Ok(ScreenMatchRule { plugin: p.name.clone(), regex, action, path, rows, transform })
+    let hide_above = str_field(t, "hide_above")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(ScreenMatchRule { plugin: p.name.clone(), regex, action, path, rows, transform, hide_above })
 }
 
 fn parse_guide(t: &toml::Table, dir: &Path) -> Result<GuideDecl> {
@@ -627,6 +631,7 @@ action = "image"
 path = "$1"
 rows = "$2"
 transform = { exec = "bin/helper", args = ["transform"], when = "ext != png" }
+hide_above = " agstew-img "
 
 [[screen.match]]
 regex = 'x'
@@ -662,6 +667,7 @@ label = "x"
         assert!(t.exec.ends_with(".agstew/plugins/demo/bin/helper"), "{}", t.exec);
         assert_eq!(t.args, vec!["transform"]);
         assert_eq!(t.timeout_ms, DEFAULT_TRANSFORM_TIMEOUT_MS);
+        assert_eq!(p.screen_match[0].hide_above.as_deref(), Some("agstew-img"));
         assert_eq!(p.guide.len(), 1);
         assert_eq!(p.commands.len(), 1);
         let w = p.warnings.join("\n");
