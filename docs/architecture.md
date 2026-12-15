@@ -18,10 +18,20 @@ This document describes `agstew`'s client/server daemon architecture, crate boun
 `agstew reload` asks the running daemon to re-`exec` itself as the agstew binary you just ran (e.g. after re-running the installer), in the **same process**:
 
 1. The daemon serializes its whole state (groups, tasks, layout, mailboxes, settings, each pane's `vt100` screen and log ring) to `~/.agstew/handoff-<pid>.json`, and clears `FD_CLOEXEC` on every PTY master it owns.
-2. It `exec`s `agstew daemon run --resume <file>`. The pid is unchanged, so every pane process stays its child (exit codes are still reaped with `waitpid`) and every PTY master descriptor is inherited.
-3. The new binary rebuilds the engine from the file, re-attaches the PTYs (nudging full-screen apps to repaint) and serves the socket again.
+2. It `exec`s `agstew daemon run --resume <file>`. The pid is unchanged, so every pane process stays its child (exit codes are still reaped with `waitpid`) and every PTY master descriptor is inherited. So are the `daemon.lock` descriptor and, when the new binary's `daemon run --help` says it `takes over the daemon lock and listening socket`, the listening socket: their `FD_CLOEXEC` is cleared just before the `exec` (set again if it fails) and their numbers go into the file (`daemon_lock_fd`, `listener_fd`, with the socket's device and inode; all optional, so either side may be an older build).
+3. The new binary reads the file first, takes over the lock and the listener (checking each descriptor is that lock file / a socket listening on that path, then setting `FD_CLOEXEC` again), rebuilds the engine, re-attaches the PTYs (nudging full-screen apps to repaint) and serves the socket again. The lock is never free and the socket never refuses a connection during the reload: a command run meanwhile waits in the listener's backlog instead of seeing a stale socket and starting a second daemon. An older target binary gets only the lock (it ignores it, the process keeps holding it) and binds the socket again; a hand-off from an older daemon has neither, so the new image takes the lock and binds as on a fresh start.
 
 Shells and agents in the panes never notice. `agstew watch` streams and blocked `agstew wait` calls reconnect on their own (a normally finished watch ends with an explicit `WatchEnded` frame, so a dropped connection is recognisable), and the TUI reconnects on its next request. A daemon older than this feature can't hand off; run `agstew restart` once. `start` / `stop` / `restart` are the conventional lifecycle trio: `stop` (and therefore `restart` = stop + start) closes every session.
+
+### Single Instance (`daemon.lock`)
+
+One daemon per socket directory: `<socket dir>/daemon.lock` (`0600`, never deleted: a new file would be a different inode a second daemon could lock) is held with an exclusive `flock` for the daemon's whole life, across hot reloads; the kernel releases it when the process dies, even on `kill -9`. The holder writes `pid`, `version`, `started_at_ms` and `socket` into it.
+
+- **Start** (`daemon run`): take the lock first, retrying for up to 10 s (a stopping daemon still saving its final snapshot), and give up early when the socket already answers or cannot be reached. If another process holds it: exit quietly when its socket answers, else fail naming its pid, leaving everything alone. Only the holder removes a stale socket (connect gives `ENOENT` / `ECONNREFUSED`; a socket that answers belongs to an older lock-less daemon and is left to it) and binds; it records the socket file's device and inode right after `bind`, then rotates the reboot snapshot. A filesystem without `flock` (NFS, SMB) is refused with an error suggesting a socket on a local disk.
+- **Exit** (`SIGTERM`, `SIGHUP`, `agstew stop` / `restart`): final snapshot, then remove the socket only if that path is still the file this daemon bound (`lstat` device + inode), then release the lock, then exit.
+- **Superseded daemon**: a daemon whose lock file was replaced (`fstat` of its descriptor differs from `stat` of the path) writes no more reboot snapshots, settings, `--discard` archives or `codex queue` wakeups.
+- **Clients**: `agstew stop` waits (up to 30 s) for the lock to be released and never removes a socket while it is held; `agstew daemon status` answers `running`, `running but unreachable` (pid from the lock file, exit 1) or `stopped`; `agstew stop --force` SIGTERMs an unreachable lock holder after checking it (still the holder, started before the lock was taken, `agstew … --socket <socket> daemon run` per `ps`). Commands that need a daemon start one only when nobody holds the lock and the socket is missing or refused, and never from an agstew pane whose `$AGSTEW_SOCKET` is the target socket (that daemon must be running: a failed connect there is an error, usually a sandbox). The daemon they start runs in its own session (`setsid`) without the caller's `AGSTEW_*` pane variables, pane shim directory, agent session ids or `CODEX_SANDBOX*`. There is no sandbox self-check and `daemon run` never refuses because of environment variables: a daemon inherits the environment of whoever started it, and `daemon run --resume` must work wherever the previous image ran.
+- **Settings**: only the daemon on `~/.agstew/agstew.sock` reads and writes `~/.agstew/settings.json`; a daemon on any other socket keeps `settings.json` next to its socket (`settings-<socket name>.json` for another socket inside `~/.agstew`), starting from the defaults.
 
 ### Restore After a Reboot (reboot snapshot)
 
@@ -45,8 +55,10 @@ Hot reload keeps the processes; a reboot (or a crash, or `kill -9`) loses them. 
 ### Background Lifecycle and Log Commands
 ```bash
 agstew start            # Start the daemon if needed, then open the TUI (--no-tui: daemon only)
-agstew stop             # Stop the daemon (closing all sessions; restorable next start) and remove the socket file
+agstew stop             # Stop the daemon (closing all sessions; restorable next start); waits for it to release daemon.lock
 agstew stop --discard   # ... keeping nothing to restore (snapshot archived as <time>-discarded)
+agstew stop --force     # A daemon that holds daemon.lock but whose socket is unreachable: checked, then SIGTERM
+agstew daemon status    # running / running but unreachable (pid) / stopped
 agstew restart          # stop + start: closes all sessions (offered back, never restored by itself), then opens the TUI (--no-tui: daemon only; --discard)
 agstew reload           # Hot-reload onto this binary, KEEPING every session, then open the TUI (--no-tui: daemon only)
 agstew resume           # After a reboot: restore what the previous daemon left (--list, --yes, -g, --task, --discard)

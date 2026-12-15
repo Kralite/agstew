@@ -63,7 +63,7 @@ Prebuilt binaries for macOS (Apple Silicon / Intel) and Linux (x86_64 / ARM64):
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 ```
 
-That's all: the installer puts `agstew` in `~/.local/bin` and adds it to your `PATH`, and the first launch sets up everything else (pane shims, and the `agy` hook if you use agy). Open a new terminal and run `agstew agents` to see which agents were detected. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
+That's all: the installer puts `agstew` in `~/.local/bin` and adds it to your `PATH`, and the first launch sets up everything else (pane shims, and the `agy` hook if you use agy). If you use agy, also run `agstew install` once: it lets agy run `agstew` outside its terminal sandbox without asking you each time (agy's sandbox blocks the daemon socket). Open a new terminal and run `agstew agents` to see which agents were detected. You also need the agent CLIs you want to use (`claude`, `codex`, `agy`, `opencode`) on your `PATH`.
 
 ## Quick start
 
@@ -183,7 +183,7 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 - **Preferences** (`agstew prefs show | path | edit | set | append | clear | list`): free-form Markdown in `~/.agstew/preferences.md` (global) and `~/.agstew/projects/<name>-<hash>/preferences.md` (per project: the Git repository root, a worktree counting as its main repository, else the directory). They are added to the guide of every task agstew launches, Main and subtasks, as the user's preferences on this machine: they take precedence over a repository's default practices but grant no permissions. Up to 8 KiB per file; tasks already running can read them with `agstew prefs show`. Do not store secrets there. Details: [docs/coordination-and-agents.md](./docs/coordination-and-agents.md#2-single-binary-dynamic-context-injection-no-external-skills).
 - The coordination guide is injected only inside agstew panes (PATH shim / `SessionStart` hook); the same agents started in other terminals are unaffected.
 - **Settings** (`S`): color theme (six themes), idle threshold, mouse-wheel policy for TUI apps in panes, auto-copy on select, whether new tasks are pinned by default, notifications, and whether screen history is saved for a restore after a reboot. Everything but the wheel and copy policies is stored in the daemon and shared by all TUIs.
-- **Files and environment**: `~/.agstew/preferences.md` and `~/.agstew/projects/*/preferences.md` (your preferences), `~/.agstew/agents/<id>.json` (custom agents), `~/.agstew/submit_keys.json` or `AGSTEW_SUBMIT_KEY_<AGENT>` (submit keys), `.worktreeinclude` (worktree files), `AGSTEW_NO_AUTO_SETUP=1` (skip the automatic `agy` hook), `AGSTEW_NO_REPORT_REMINDER=1` (no reminder on `send`), `GH_TOKEN` / `GITHUB_TOKEN` (GitHub quota for `agstew update`).
+- **Files and environment**: `~/.agstew/preferences.md` and `~/.agstew/projects/*/preferences.md` (your preferences), `~/.agstew/agents/<id>.json` (custom agents), `~/.agstew/submit_keys.json` or `AGSTEW_SUBMIT_KEY_<AGENT>` (submit keys), `.worktreeinclude` (worktree files), `AGSTEW_NO_AUTO_SETUP=1` (skip the automatic `agy` hook; agy's `command(agstew)` permission rule is only ever added by `agstew install`), `AGSTEW_NO_REPORT_REMINDER=1` (no reminder on `send`), `GH_TOKEN` / `GITHUB_TOKEN` (GitHub quota for `agstew update`).
 
 ### CLI reference
 

@@ -250,6 +250,9 @@ pub struct StewardEngine {
     /// `~/.agstew/settings.json` once the daemon has called [`Self::use_settings_file`]: every
     /// settings change is written there, so settings survive a daemon restart and upgrades.
     settings_file: Mutex<Option<PathBuf>>,
+    /// Whether this daemon still owns its state (its `daemon.lock`); set by the daemon with
+    /// [`Self::set_state_owner`]. A daemon that lost it writes no settings.
+    state_owner: Mutex<Option<StateOwner>>,
     inner: Mutex<EngineInner>,
     event_tx: broadcast::Sender<MailboxMessage>,
     notify: Notify,
@@ -261,6 +264,10 @@ pub struct StewardEngine {
     /// `ReloadPlugins`, with the revision TUIs compare (`State.plugins_rev`).
     plugins: Mutex<Option<(u64, crate::plugins::Registry)>>,
 }
+
+/// Asked before the engine writes shared state (settings): `false` once this daemon no longer
+/// owns its `daemon.lock`.
+pub type StateOwner = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// A pushed codex wake not consumed after this long no longer holds back the next one.
 pub const CODEX_WAKE_STALE_MS: u64 = 10 * 60 * 1000;
@@ -278,6 +285,7 @@ impl StewardEngine {
         Arc::new(Self {
             socket_path,
             settings_file: Mutex::new(None),
+            state_owner: Mutex::new(None),
             inner: Mutex::new(EngineInner::default()),
             event_tx,
             notify: Notify::new(),
@@ -289,6 +297,17 @@ impl StewardEngine {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Install the check that this daemon still owns its state (see [`StateOwner`]).
+    pub fn set_state_owner(&self, owner: StateOwner) {
+        *self.state_owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
+    }
+
+    /// `true` unless a [`StateOwner`] says this daemon was superseded.
+    pub fn owns_state(&self) -> bool {
+        let owner = self.state_owner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        owner.is_none_or(|f| f())
     }
 
     pub fn acquire_mailbox_waiter(self: &Arc<Self>, task_id: &str) -> Option<MailboxWaiterGuard> {
@@ -616,6 +635,15 @@ impl StewardEngine {
         let Some(path) = self.settings_file.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
         };
+        if !self.owns_state() {
+            crate::logging::append_log(
+                &self.socket_path,
+                crate::logging::LogFileKind::Daemon,
+                "WARN",
+                &format!("settings not saved to {}: this daemon no longer owns its daemon.lock", path.display()),
+            );
+            return;
+        }
         let write = || -> Result<()> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;

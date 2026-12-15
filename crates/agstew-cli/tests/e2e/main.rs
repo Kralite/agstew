@@ -17,6 +17,8 @@
 //!   on SIGHUP / SIGTERM / SIGINT / SIGQUIT / SIGTSTP.
 //! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
 //! - `reboot`: restore after a reboot (SIGKILL of the daemon and every session), `agstew resume`.
+//! - `single_instance`: one daemon per socket directory (`daemon.lock`): unreachable sockets,
+//!   concurrent starts, reload hand-over, the pane rule, `stop --force`, superseded daemons.
 //! - `prefs`: `agstew prefs` files (global + per project) and their injection into every guide.
 //! - `plugins`: `agstew plugin …`, plugin guide text, plugin commands, refused manifests (the
 //!   pictures plugins draw in panes are in `tui`).
@@ -39,6 +41,7 @@ mod plugins;
 mod prefs;
 mod reboot;
 mod screenshot;
+mod single_instance;
 mod terminal;
 mod tui;
 mod wakeup;
@@ -68,5 +71,6 @@ fn main() {
     tests.extend(terminal::tests());
     tests.extend(screenshot::tests());
     tests.extend(reboot::tests());
+    tests.extend(single_instance::tests());
     support::runner::run(tests);
 }

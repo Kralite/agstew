@@ -426,12 +426,19 @@ pub fn worker_long_wait_rule(how: &str) -> String {
     )
 }
 
-/// Append the user's preferences section (`crate::prefs`) and the enabled plugins' guide
-/// fragments for `agent` (`crate::plugins`) to a role guide.
+/// Shared by every guide (added after the role guide by [`with_prefs`]): an agent whose agstew
+/// calls cannot reach the daemon must not "repair" it. The pane's daemon runs (it holds the
+/// pane); the error almost always means a sandbox, and agstew already refuses to start a
+/// second daemon from a pane.
+pub const DAEMON_UNREACHABLE_RULE: &str = "If an agstew command fails with `cannot reach the agstew daemon socket`, do not try to repair it: never run `agstew start`, `agstew restart`, `agstew stop` or `agstew daemon run` for it, and never delete the socket or `daemon.lock`. Your pane's daemon is still running; something around you (usually your sandbox) blocks the socket. Tell the user, quoting the error, so they can let `agstew` run outside the sandbox.";
+
+/// Append the shared [`DAEMON_UNREACHABLE_RULE`], the user's preferences section
+/// (`crate::prefs`) and the enabled plugins' guide fragments for `agent` (`crate::plugins`)
+/// to a role guide.
 pub fn with_prefs(guide: String, ctx: &TaskSessionEnv, agent: Option<&str>) -> String {
     let home = submit::default_home_dir();
     format!(
-        "{guide}\n{}{}",
+        "{guide}\n- {DAEMON_UNREACHABLE_RULE}\n{}{}",
         crate::prefs::guide_section(&home, ctx.cwd.as_deref(), ctx.role),
         crate::plugins::guide_section(&home, ctx.role, agent)
     )
@@ -449,7 +456,7 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
             "[agstew steward] group={} task={}\n\
              - {STEWARD_DELEGATION_RULE}\n\
              - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
-             - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
+             - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`, `BypassSandbox: true`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
              - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`\n\
              - Dispatching to an existing subtask (check `agstew status` first):\n\
                * `waiting_mailbox=true` (blocked inside `agstew wait`): use `agstew reply <id> \"...\"` (mailbox delivery).\n\
@@ -469,6 +476,31 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
                 ctx.group_id, ctx.task_id, worker_long_wait_rule(LONG_WAIT_HOW_AGSTEW)
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_rule_tests {
+    use super::*;
+
+    #[test]
+    fn every_guide_says_not_to_repair_an_unreachable_daemon() {
+        for role in [TaskRole::Steward, TaskRole::Worker] {
+            let ctx = TaskSessionEnv {
+                group_id: "g1".into(),
+                task_id: "g1.t2".into(),
+                parent_id: Some("g1.t1".into()),
+                role,
+                socket_path: Some(PathBuf::from("/tmp/agstew-test.sock")),
+                cwd: None,
+            };
+            let reg = AgentRegistry::default();
+            for a in reg.adapters() {
+                assert!(a.render_guide(&ctx).contains(DAEMON_UNREACHABLE_RULE), "{} {role:?}", a.id());
+            }
+            assert!(generic_coordination_guide(&ctx).contains(DAEMON_UNREACHABLE_RULE));
+        }
+        assert!(DAEMON_UNREACHABLE_RULE.contains("cannot reach the agstew daemon socket"));
     }
 }
 

@@ -63,7 +63,7 @@ Daemon（Socket：~/.agstew/agstew.sock）
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 ```
 
-这样就装好了：安装脚本会把 `agstew` 放到 `~/.local/bin` 并加入 `PATH`，其余配置（窗格 Shim，以及使用 agy 时的钩子）在首次启动时自动完成。打开一个新终端，运行 `agstew agents` 即可查看检测到了哪些 Agent。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
+这样就装好了：安装脚本会把 `agstew` 放到 `~/.local/bin` 并加入 `PATH`，其余配置（窗格 Shim，以及使用 agy 时的钩子）在首次启动时自动完成。如果使用 agy，再执行一次 `agstew install`：它让 agy 在其终端沙箱外运行 `agstew` 时不再每次询问（agy 的沙箱会拦截 Daemon socket）。打开一个新终端，运行 `agstew agents` 即可查看检测到了哪些 Agent。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
 
 ## 快速开始
 
@@ -183,7 +183,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - **偏好**（`agstew prefs show | path | edit | set | append | clear | list`）：自由格式的 Markdown，保存在 `~/.agstew/preferences.md`（全局）和 `~/.agstew/projects/<name>-<hash>/preferences.md`（按项目：Git 仓库根目录，Worktree 归属其主仓库，否则为目录本身）。agstew 启动的每个任务（Main 与子任务）都会在指南中收到它们，标明是用户在本机的偏好：优先于仓库的默认做法，但不授予任何权限。每个文件最多注入 8 KiB；已在运行的任务可用 `agstew prefs show` 查看。不要在其中存放密钥。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#2-单二进制动态上下文注入无需外置-skill)。
 - 协同指南只注入到 agstew 的窗格中（PATH Shim / `SessionStart` 钩子），在其他终端中启动的同一 Agent 不受影响。
 - **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin、通知开关，以及是否为重启后恢复保存屏幕历史。除滚轮和复制策略外都保存在 Daemon 中，所有 TUI 共享。
-- **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
+- **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子；agy 的 `command(agstew)` 权限规则只由 `agstew install` 添加）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
 
 ### CLI 速查
 

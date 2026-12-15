@@ -45,8 +45,10 @@ pub const SUBMIT_PROFILE: &[(&str, &str, &str, &str, &str)] = &[
     (
         "agy",
         ".gemini/antigravity-cli/keybindings.json",
-        r#"{"chat.submit":"meta+enter"}"#,
-        "meta+enter",
+        // What a user who moved submit off Enter has in the real file: agy's submit action is
+        // `cli.enter`, and Enter itself only inserts a newline.
+        r#"{"cli.enter":["alt+enter"],"prompt.insert_newline":["enter","shift+enter","ctrl+j"]}"#,
+        "alt+enter",
         "1b5b31333b3375",
     ),
     (
