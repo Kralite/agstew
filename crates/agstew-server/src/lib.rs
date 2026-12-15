@@ -565,6 +565,10 @@ pub async fn run_uds_daemon_with_resume(
                     .and_then(|g| g.clone())
                     .or_else(|| std::env::current_exe().ok());
                 let Some(exe) = exe else { continue };
+                // The new image seeds each session's screen history from the saved scrollback
+                // files: save now, or the output of the last moments (up to one snapshot period)
+                // would be missing from it for good.
+                save_snapshot(None);
                 let lock_fd = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(DaemonLock::raw_fd);
                 let err = live_restart_exec(&engine, &socket_path, &exe, lock_fd, listener.as_raw_fd(), socket_id);
                 append_log(
@@ -905,7 +909,21 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
             RpcRequest::GetState { group_id } => Ok(RpcResponse::State {
                 groups: engine.get_state(group_id.as_deref()),
                 notifications_enabled: engine.notifications_enabled(),
+                image_show: engine.image_show(),
+                plugins_rev: engine.plugins_rev(),
             }),
+            RpcRequest::GetPlugins => {
+                let (rev, screen_match, problems) = engine.plugin_rules();
+                Ok(RpcResponse::Plugins { rev, screen_match, problems })
+            }
+            RpcRequest::ReloadPlugins => {
+                let (rev, screen_match, problems) = engine.reload_plugins();
+                Ok(RpcResponse::Plugins { rev, screen_match, problems })
+            }
+            RpcRequest::ShowImage { path, from_task_id } => {
+                engine.show_image(&path, from_task_id.as_deref())?;
+                Ok(RpcResponse::Ok)
+            }
             RpcRequest::CreateGroup(params) => Ok(RpcResponse::GroupCreated {
                 group: engine.create_group(params)?,
             }),

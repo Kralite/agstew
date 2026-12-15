@@ -1,3 +1,4 @@
+mod plugin_cmd;
 mod prefs_cmd;
 
 use agstew_core::{
@@ -45,6 +46,11 @@ Steward / Worker Coordination & Diagnostics:
   agstew logs --crash                     Inspect crash backtraces (~/.agstew/logs/crash.log)
   agstew logs --daemon                    Inspect background daemon log (~/.agstew/logs/daemon.log)
   agstew screenshot -f svg -o shot.svg    Capture what the TUI shows, headless and read-only
+
+Plugins (optional, ~/.agstew/plugins/<name>/plugin.toml; see `agstew plugin --help`):
+  agstew plugin install <dir> --enable    Install a local plugin directory and enable it
+  agstew plugin list                      Installed plugins, what they declare, why one is not loaded
+  agstew <command> ...                    A command an enabled plugin adds (`[[command]]`)
 
 Task IDs:
   Group-scoped: every WorkGroup numbers tasks from t1, full id is <group>.t<n> (e.g. g2.t3).
@@ -114,6 +120,28 @@ enum ShotFormat {
     /// A standalone SVG image
     Svg,
 }
+
+const SHOW_AFTER_HELP: &str = "\
+Panes cannot display images themselves (their output goes through a virtual screen), so the
+TUI draws the picture on the outer terminal: a centered overlay (about 80% of the screen) titled
+with the file name, the image scaled to fit. Esc or q closes it; the screen is restored.
+
+Run it in any pane (or any shell that reaches the daemon through $AGSTEW_SOCKET): every attached
+TUI opens the preview. It never starts a daemon: without one it says so, and a daemon it may not
+reach (a sandbox around the caller) fails with `cannot reach the agstew daemon socket`. PNG and JPEG are decoded by agstew itself; any other format needs an
+enabled plugin with a `transform` for it (the inline-image plugin renders .svg .svgz .gif .webp
+to PNG, SVG with the system fonts, CJK included); without one the file is refused.
+
+Graphics protocol: detected by the TUI when it starts with plugins enabled (else when the first
+image is shown): iTerm2 for TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak
+it), otherwise the terminal is asked (kitty graphics, sixel); unicode half blocks when nothing
+answers. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
+size, else 16x32. In the TUI's environment, AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks
+forces a protocol and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell size.
+
+Examples:
+  agstew show diagram.svg
+  agstew show ~/Pictures/screenshot.png";
 
 const SCREENSHOT_AFTER_HELP: &str = "\
 Renders one frame with the real TUI renderer (the same code as `agstew tui`) attached headlessly
@@ -497,6 +525,13 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         json: bool,
     },
 
+    /// Show an image (PNG / JPEG; SVG and others with a plugin) in a preview overlay of the attached agstew TUI
+    #[command(after_help = SHOW_AFTER_HELP)]
+    Show {
+        /// Image file (relative paths are resolved against the current directory)
+        file: PathBuf,
+    },
+
     /// Read unread plain-text messages from a task's Event Mailbox
     Inbox {
         /// Target task ID (defaults to $AGSTEW_TASK_ID or group steward)
@@ -651,6 +686,17 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         #[command(subcommand)]
         event: HookEvent,
     },
+
+    /// Optional plugins in ~/.agstew/plugins: list, install (local directory), enable, disable, remove
+    #[command(after_help = plugin_cmd::PLUGIN_AFTER_HELP)]
+    Plugin {
+        #[command(subcommand)]
+        action: plugin_cmd::PluginAction,
+    },
+
+    /// A command added by an enabled plugin (`[[command]]` in its plugin.toml)
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1374,6 +1420,8 @@ async fn async_main() -> Result<()> {
             }
         },
         Some(Commands::Prefs { action }) => prefs_cmd::run(action)?,
+        Some(Commands::Plugin { action }) => plugin_cmd::run(action, &socket_path).await?,
+        Some(Commands::External(args)) => plugin_cmd::run_external(args)?,
         Some(Commands::Notify { action }) => {
             ensure_daemon(&socket_path).await?;
             let mut client = UdsClient::connect(&socket_path).await?;
@@ -1793,6 +1841,46 @@ async fn async_main() -> Result<()> {
                         }
                     }
                 }
+            }
+        }
+        Some(Commands::Show { file }) => {
+            let path = std::path::absolute(&file)
+                .with_context(|| format!("cannot resolve {}", file.display()))?;
+            let meta = std::fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("{} is not a file", path.display());
+            }
+            let transforms: Vec<_> = agstew_core::plugins::Registry::load(&agstew_core::agents::submit::default_home_dir())
+                .screen_match()
+                .into_iter()
+                .filter_map(|r| r.transform)
+                .collect();
+            if !agstew_tui::image_load::can_load(&path, &transforms) {
+                bail!(
+                    "cannot show .{} files: agstew decodes PNG and JPEG itself; other formats need an enabled plugin that converts them (e.g. inline-image for SVG, GIF, WebP: see `agstew plugin --help`)",
+                    agstew_tui::image_load::extension(&path)
+                );
+            }
+            let mut client = connect_running_daemon(&socket_path, || {
+                anyhow!(
+                    "no agstew daemon at {}: start the TUI (`agstew`) first",
+                    socket_path.display()
+                )
+            })
+            .await?;
+            match client
+                .request(&RpcRequest::ShowImage {
+                    path: path.to_string_lossy().to_string(),
+                    from_task_id: env_non_empty(ENV_TASK_ID),
+                })
+                .await?
+            {
+                RpcResponse::Ok => println!(
+                    "Showing {} in the attached agstew TUI (Esc or q closes it).",
+                    path.display()
+                ),
+                RpcResponse::Error { message } => bail!(message),
+                other => bail!("unexpected response: {other:?}"),
             }
         }
         Some(Commands::Inbox {
@@ -2451,22 +2539,16 @@ fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, L
         let out = child.wait_with_output().map_err(|e| LookupError::Network {
             detail: format!("curl failed: {e}"),
         })?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(LookupError::Network {
-                detail: if err.is_empty() {
-                    format!("curl exited with {}", out.status)
-                } else {
-                    err
-                },
-            });
-        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let w = String::from_utf8_lossy(&out.stdout).to_string();
         let mut lines = w.lines();
-        let status: u16 = lines
-            .next()
-            .and_then(|c| c.trim().parse().ok())
-            .unwrap_or(0);
+        let code = lines.next().unwrap_or("");
+        // Never trust the exit code alone: some curl builds (macOS 27's /usr/bin/curl 8.14) exit
+        // 0 with `--retry` after a failed connect, printing `curl: (7) …` and http_code 000.
+        let status = match curl_outcome(out.status.success(), code, &err, url) {
+            Ok(status) => status,
+            Err(detail) => return Err(LookupError::Network { detail }),
+        };
         let redirect_url = lines.next().unwrap_or("").trim().to_string();
         let effective_url = lines.next().unwrap_or("").trim().to_string();
         let raw_headers = std::fs::read_to_string(&head_file).unwrap_or_default();
@@ -2482,8 +2564,7 @@ fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, L
             .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
             .collect();
         Ok(HttpReply {
-            // Non-HTTP URLs (`file://` in tests and mirrors) report 0 on success.
-            status: if status == 0 { 200 } else { status },
+            status,
             headers,
             body: std::fs::read_to_string(&body_file).unwrap_or_default(),
             redirect_url,
@@ -2493,6 +2574,49 @@ fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, L
     let _ = std::fs::remove_file(&head_file);
     let _ = std::fs::remove_file(&body_file);
     result
+}
+
+/// The first `curl: (N) …` error line curl wrote to stderr, if any.
+fn curl_error_line(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            l.strip_prefix("curl: (")
+                .and_then(|r| r.split_once(')'))
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Judges one curl run of [`http_get`] from everything it reported, not just its exit code:
+/// `Ok(status)` for a completed exchange, `Err(detail)` for a transport failure. A failed exit,
+/// a `curl: (N)` error on stderr, or an HTTP(S) request whose `%{http_code}` is 000, missing or
+/// unparsable is a network error. Only `file://` URLs (tests, mirrors) legitimately report 000,
+/// which then means 200.
+fn curl_outcome(success: bool, http_code: &str, stderr: &str, url: &str) -> Result<u16, String> {
+    let stderr = stderr.trim();
+    let detail = |fallback: String| {
+        if stderr.is_empty() {
+            fallback
+        } else {
+            stderr.to_string()
+        }
+    };
+    if !success {
+        return Err(detail("curl failed".to_string()));
+    }
+    if curl_error_line(stderr).is_some() {
+        return Err(stderr.to_string());
+    }
+    let code = http_code.trim();
+    match code.parse::<u16>() {
+        Ok(status) if status != 0 => Ok(status),
+        Ok(_) if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) => Ok(200),
+        _ => Err(detail(format!(
+            "curl got no HTTP response (status code {:?})",
+            if code.is_empty() { "missing" } else { code }
+        ))),
+    }
 }
 
 /// Latest tag from the REST API's latest-release JSON.
@@ -2674,13 +2798,25 @@ fn curl(url: &str, out: Option<&Path>) -> Result<String> {
         cmd.arg("-o").arg(o);
     }
     let res = cmd.arg(url).output().context("failed to run curl")?;
-    if !res.status.success() {
-        bail!(
-            "download failed: {url} ({})",
-            String::from_utf8_lossy(&res.stderr).trim()
-        );
+    let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+    let body = String::from_utf8_lossy(&res.stdout).to_string();
+    // Not the exit code alone: some curl builds exit 0 after a failed transfer with `--retry`
+    // (see `curl_outcome`), leaving a `curl: (N)` line on stderr and no output.
+    let empty = match out {
+        Some(o) => std::fs::metadata(o).map(|m| m.len() == 0).unwrap_or(true),
+        None => body.trim().is_empty(),
+    };
+    if !res.status.success() || curl_error_line(&stderr).is_some() || empty {
+        let why = if !stderr.is_empty() {
+            stderr
+        } else if !res.status.success() {
+            format!("curl exited with {}", res.status)
+        } else {
+            "empty response".to_string()
+        };
+        bail!("download failed: {url} ({why})");
     }
-    Ok(String::from_utf8_lossy(&res.stdout).to_string())
+    Ok(body)
 }
 
 /// SemVer precedence of `a` and `b` (a leading `v` allowed): `0.1.10 > 0.1.9`, a pre-release
@@ -3525,6 +3661,31 @@ async fn daemon_answers(socket_path: &Path) -> bool {
     }
 }
 
+/// Connect to the daemon serving `socket_path` without ever starting one. When it cannot be
+/// reached, the error says why like [`ensure_daemon`] does (an agstew pane of this socket, a
+/// socket the caller may not reach, a daemon holding `daemon.lock`), so an agent sees
+/// `cannot reach the agstew daemon socket`; `none` is the error for "no daemon runs".
+async fn connect_running_daemon(socket_path: &Path, none: impl FnOnce() -> anyhow::Error) -> Result<UdsClient> {
+    use agstew_server::lock::{lock_state, LockState};
+    use agstew_server::SocketProbe;
+    if let Ok(client) = UdsClient::connect(socket_path).await {
+        return Ok(client);
+    }
+    let probe = agstew_server::probe_socket(socket_path);
+    if let Some(task) = pane_task_for_socket(socket_path) {
+        return Err(agstew_server::pane_daemon_unreachable_error(socket_path, &task, &probe_reason(&probe)));
+    }
+    match (lock_state(socket_path), &probe) {
+        (LockState::Held(holder), _) => Err(agstew_server::lock_held_error(
+            socket_path,
+            holder.as_ref(),
+            &probe_reason(&probe),
+        )),
+        (_, SocketProbe::Blocked(err)) => Err(agstew_server::blocked_socket_error(socket_path, err)),
+        _ => Err(none()),
+    }
+}
+
 /// What the last connect attempt said, for error messages.
 fn probe_reason(probe: &agstew_server::SocketProbe) -> String {
     match probe {
@@ -3983,6 +4144,36 @@ mod update_lookup_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn curl_outcome_does_not_trust_a_zero_exit_alone() {
+        let refused = "curl: (7) Failed to connect to 127.0.0.1 port 1 after 1 ms: Could not connect to server";
+        // macOS 27's curl 8.14 with `--retry`: exit 0, http_code 000, the error only on stderr.
+        assert_eq!(
+            curl_outcome(true, "000", refused, "http://127.0.0.1:1/x"),
+            Err(refused.to_string())
+        );
+        // A `curl: (N)` line on stderr is an error even with a status code.
+        assert!(curl_outcome(true, "200", refused, "https://a/b").is_err());
+        // 000 / missing / garbage without any stderr: a network error, never HTTP 200.
+        for code in ["000", "", "abc"] {
+            let e = curl_outcome(true, code, "", "https://a/b").unwrap_err();
+            assert!(e.contains("no HTTP response"), "{code}: {e}");
+        }
+        assert_eq!(
+            curl_outcome(false, "000", "", "https://a/b"),
+            Err("curl failed".into())
+        );
+        assert_eq!(curl_outcome(false, "000", refused, "https://a/b"), Err(refused.into()));
+        // Real statuses pass through; only file:// maps 000 to 200.
+        assert_eq!(curl_outcome(true, "404", "", "https://a/b"), Ok(404));
+        assert_eq!(curl_outcome(true, "000", "", "file:///x/latest.json"), Ok(200));
+        assert!(curl_outcome(true, "000", "curl: (37) Couldn't open file /x", "file:///x").is_err());
+        // Warnings that are not curl errors do not count.
+        assert_eq!(curl_error_line("Warning: Problem : timeout. Will retry"), None);
+        assert_eq!(curl_error_line("x\n curl: (22) The requested URL returned error: 404"), Some("curl: (22) The requested URL returned error: 404"));
+        assert_eq!(curl_error_line("curl: (x) nope"), None);
     }
 
     #[test]

@@ -444,6 +444,75 @@ fn unreachable_endpoints_report_a_network_problem_not_a_rate_limit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A `curl` first on `PATH` that behaves like macOS 27's `/usr/bin/curl` 8.14 with `--retry`
+/// on a failed connect: `curl: (7) …` on stderr, `%{http_code}` 000, no output file, but exit 0.
+/// `file://` requests go to the real curl. Returns the `PATH` to use.
+fn fake_curl_exiting_0_on_failure(dir: &Path) -> String {
+    let bin = dir.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("curl");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+w=0
+for a in "$@"; do
+  case "$a" in
+    http://*|https://*) url="$a" ;;
+    -w) w=1 ;;
+  esac
+done
+if [ -z "$url" ]; then exec /usr/bin/curl "$@"; fi
+echo "curl: (7) Failed to connect to 127.0.0.1 port 1 after 0 ms: Could not connect to server" >&2
+if [ "$w" = 1 ]; then printf '000\n\n%s' "$url"; fi
+exit 0
+"#,
+    )
+    .unwrap();
+    Command::new("chmod").arg("755").arg(&script).status().unwrap();
+    format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display())
+}
+
+#[test]
+fn curl_exiting_0_after_a_failed_connect_is_a_network_error() {
+    let d = tmp("curl0");
+    let bin = copy_bin(&d);
+    let path = fake_curl_exiting_0_on_failure(&d);
+    // Release lookup: both endpoints "refused", curl exits 0 with http_code 000.
+    let envs = [
+        ("PATH", path.clone()),
+        ("AGSTEW_UPDATE_API", "http://127.0.0.1:1/api/latest".to_string()),
+        ("AGSTEW_UPDATE_LATEST_URL", "http://127.0.0.1:1/releases/latest".to_string()),
+    ];
+    let o = run(&bin, &d, &["update", "--check"], &envs);
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}{err}");
+    assert_eq!(err.matches("): network error: curl: (7)").count(), 2, "{err}");
+    assert!(err.contains("could not be reached") && err.contains("proxy"), "{err}");
+    assert!(
+        !err.contains("HTTP 200") && !err.contains("could not parse") && !err.contains("rate limit"),
+        "{err}"
+    );
+
+    // Download: the lookup works (file://), the archive download "fails" with exit 0 and no file.
+    let (api, _) = fake_release(&d, "v9.9.9", true);
+    let envs = [
+        ("PATH", path),
+        ("AGSTEW_UPDATE_API", api),
+        ("AGSTEW_UPDATE_DOWNLOAD", "http://127.0.0.1:1/dl".to_string()),
+    ];
+    let o = run(&bin, &d, &["update", "--no-reload"], &envs);
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}{err}");
+    assert!(
+        err.contains("download failed: http://127.0.0.1:1/dl/v9.9.9/") && err.contains("curl: (7)"),
+        "{err}"
+    );
+    assert!(!err.contains("checksum"), "{err}");
+    let v = text(&run(&bin, &d, &["--version"], &[])).0;
+    assert!(v.contains(env!("AGSTEW_BUILD_VERSION")), "binary must be untouched: {v}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn overridden_api_does_not_fall_back_unless_a_release_page_is_given() {
     let d = tmp("nofallback");

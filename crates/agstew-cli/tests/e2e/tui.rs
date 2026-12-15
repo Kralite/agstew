@@ -32,6 +32,9 @@ pub fn tests() -> Vec<Test> {
         notification_center_two_clients_and_cli_stay_in_sync,
         notifications_switch_in_settings_and_the_center,
         status_bar_path_keeps_clear_of_the_hint,
+        show_opens_an_image_overlay_and_esc_closes_it,
+        tui_on_a_daemon_without_plugins_never_asks_for_plugin_rules,
+        plugin_markers_draw_inline_images_that_follow_the_text,
     ]
 }
 
@@ -1227,5 +1230,355 @@ pub fn status_bar_path_keeps_clear_of_the_hint() {
                 );
             }
         }
+    });
+}
+
+/// `agstew show <file>` (run from a pane, like an agent would) opens a centered preview overlay
+/// in the attached TUI (half blocks in the headless terminal); Esc / q close it and the workspace
+/// is drawn again; a TUI that attaches later does not replay the old request; bad files are
+/// refused by the CLI (SVG without a plugin that converts it too), and an undecodable one shows
+/// its error in the overlay.
+pub fn show_opens_an_image_overlay_and_esc_closes_it() {
+    let e = E2e::new("tui-show");
+    let (g, s) = e.group_new("pics", None, &["sh"]);
+    let png = e.project.join("diagram.png");
+    crate::support::write_png(&png, 200, 100);
+    let svg = e.project.join("diagram.svg");
+    std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"/>").unwrap();
+    let broken = e.project.join("broken.png");
+    std::fs::write(&broken, b"not a png").unwrap();
+    let notes = e.project.join("notes.txt");
+    std::fs::write(&notes, b"hi").unwrap();
+
+    // Refused before reaching the daemon.
+    assert!(e.fails(&["show", "missing.png"]).contains("cannot read"));
+    assert!(e.fails(&["show", "notes.txt"]).contains("cannot show .txt files"));
+    let no_plugin = e.fails(&["show", "diagram.svg"]);
+    assert!(no_plugin.contains("cannot show .svg files") && no_plugin.contains("plugin"), "{no_plugin}");
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 1:pics ").await;
+        let before = t.text();
+
+        // Relative path, resolved against the caller's directory; sent from Main's pane.
+        let out = e.ok_as(Some(as_task(&g, &s, None)), &["show", "diagram.png"]);
+        assert!(out.contains(&png.display().to_string()), "{out}");
+        see(&mut t, " diagram.png ").await;
+        assert!(t.contains("Esc/q close · halfblocks"), "{}", t.text());
+        assert!(t.contains("▀") || t.contains("▄"), "no half-block pixels:\n{}", t.text());
+
+        // Mouse and other keys do nothing while it is open.
+        t.key(KeyCode::Char('x')).await.unwrap();
+        t.click(1, 1).await.unwrap();
+        assert!(t.contains(" diagram.png "), "{}", t.text());
+
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
+        assert!(t.contains(" 1:pics ") && !t.contains("diagram.png"), "{}", t.text());
+        assert_eq!(t.lines().len(), before.lines().count());
+
+        // A TUI attaching now does not replay it.
+        let mut late = attach(&e).await;
+        late.tick().await.unwrap();
+        assert!(!late.contains("Esc/q close"), "{}", late.text());
+
+        // A file that cannot be decoded: the overlay says why; `q` closes it.
+        e.ok(&["show", broken.to_str().unwrap()]);
+        see(&mut t, " broken.png ").await;
+        see(&mut late, " broken.png ").await;
+        assert!(t.contains("Cannot show"), "{}", t.text());
+        t.key(KeyCode::Char('q')).await.unwrap();
+        until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
+    });
+}
+
+/// A socket in front of the real daemon that answers like a daemon older than plugins: `State`
+/// without `plugins_rev` / `image_show`, and `GetPlugins` refused as an unknown request (what an
+/// older daemon's parser says). Returns how many `GetPlugins` requests reached it.
+fn old_daemon_proxy(real: &std::path::Path, at: &std::path::Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::Ordering;
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = UnixListener::bind(at).unwrap();
+    let (real, counter) = (real.to_path_buf(), asked.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            let (real, counter) = (real.clone(), counter.clone());
+            std::thread::spawn(move || {
+                let Ok(daemon) = UnixStream::connect(&real) else { return };
+                let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
+                let mut to_daemon = daemon;
+                let mut to_client = client.try_clone().unwrap();
+                for line in BufReader::new(client).lines() {
+                    let Ok(line) = line else { return };
+                    let reply = if serde_json::from_str::<serde_json::Value>(&line)
+                        .is_ok_and(|v| v == serde_json::to_value(RpcRequest::GetPlugins).unwrap())
+                    {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        serde_json::to_string(&RpcResponse::Error {
+                            message: "invalid JSON request: unknown variant `GetPlugins`".into(),
+                        })
+                        .unwrap()
+                    } else {
+                        if writeln!(to_daemon, "{line}").is_err() {
+                            return;
+                        }
+                        let mut resp = String::new();
+                        if from_daemon.read_line(&mut resp).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                        if v["type"] == "state" {
+                            if let Some(state) = v.get_mut("data").and_then(|s| s.as_object_mut()) {
+                                assert!(state.remove("plugins_rev").is_some(), "{resp}");
+                                state.remove("image_show");
+                            }
+                        }
+                        v.to_string()
+                    };
+                    if writeln!(to_client, "{reply}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    asked
+}
+
+/// A TUI of this build attached to a daemon older than plugins (no `plugins_rev`, `GetPlugins`
+/// unknown) asks it nothing about plugins and shows no error: it used to send `GetPlugins` on
+/// every refresh and put the refusal in the status bar.
+pub fn tui_on_a_daemon_without_plugins_never_asks_for_plugin_rules() {
+    let e = E2e::new("tui-old-daemon");
+    e.group_new("old", None, &["sh"]);
+    let proxy = e.sock.with_file_name("old.sock");
+    let asked = old_daemon_proxy(&e.sock, &proxy);
+    block_on(async {
+        let mut t = HeadlessTui::attach(&proxy, &e.project.display().to_string(), W, H)
+            .await
+            .expect("attach headless TUI through the proxy");
+        t.disable_auto_copy();
+        see(&mut t, " 1:old ").await;
+        for _ in 0..5 {
+            t.tick().await.unwrap();
+        }
+        assert!(!t.contains("unknown variant"), "{}", t.text());
+    });
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "GetPlugins sent to an old daemon");
+}
+
+/// Manifest of the e2e plugin `demo`: the inline-image marker rule with a transform for
+/// everything but PNG / JPEG, run by `bin/helper transform`.
+pub const DEMO_PLUGIN: &str = r#"
+name = "demo"
+version = "0.2.0"
+api = 1
+description = "e2e plugin"
+
+[[screen.match]]
+regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)(?:\s*bg=(\S+?))?\s*⟫'
+action = "image"
+path = "$1"
+rows = "$2"
+bg = "$3"
+hide_above = "agstew-img"
+transform = { exec = "bin/helper", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 5000 }
+
+[[guide]]
+roles = ["worker"]
+agents = ["claude"]
+text = "DEMO-GUIDE: put a marker block in your reply."
+
+[[command]]
+name = "demo-cmd"
+exec = "bin/helper"
+args = ["cmd"]
+
+[[sidebar.panel]]
+title = "not a mount point"
+"#;
+
+/// The `demo` plugin's helper: `transform` records each request in `log` and answers with
+/// `png` (or an error for a file named `broken*`); `cmd` echoes its arguments and exits 7.
+pub fn demo_helper(png: &std::path::Path, log: &std::path::Path) -> String {
+    format!(
+        r#"case "$1" in
+transform)
+  req=$(cat)
+  printf '%s\n' "$req" >> '{log}'
+  case "$req" in *broken*) echo '{{"error":"cannot render broken"}}'; exit 0;; esac
+  echo '{{"output":"{png}"}}'
+  ;;
+cmd)
+  shift
+  echo "demo-cmd args: $* plugin=$AGSTEW_PLUGIN_NAME"
+  exit 7
+  ;;
+esac"#,
+        log = log.display(),
+        png = png.display()
+    )
+}
+
+/// Cells of a picture in the `rows` x `cols` box whose top-left is (x, y).
+fn picture_cells(t: &HeadlessTui, x: u16, y: u16, cols: u16, rows: u16) -> usize {
+    (y..y + rows).flat_map(|yy| (x..x + cols).map(move |xx| (xx, yy))).filter(|(xx, yy)| t.picture_at(*xx, *yy)).count()
+}
+
+/// A `screen.match` plugin draws pictures over marker blocks printed in a pane (half blocks in
+/// the headless TUI): PNG natively, SVG through the plugin's transform (called once per file and
+/// size, then cached; a `bg=` asks it again with the colour), a helper error as a one-line badge; the picture follows the text when it
+/// scrolls, disappears with it, and is hidden under a popup. `agstew show` uses the transform too.
+pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
+    let e = E2e::new("tui-inline-images");
+    let (g, s) = e.group_new("pics", None, &["sh"]);
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 120, 60);
+    let svg = e.project.join("pic.svg");
+    std::fs::write(&svg, "<svg/>").unwrap();
+    let broken = e.project.join("broken.svg");
+    std::fs::write(&broken, "<svg/>").unwrap();
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(&e, "demo", DEMO_PLUGIN, &demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    // The marker block as Claude Code shows it: a line before, the fence's language on a row of
+    // its own, the marker (with ` bg=$3` when given), N blank rows, a line after.
+    let marker = e.script(
+        "marker.sh",
+        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s%s⟫\n' "$1" "$2" "${3:+ bg=$3}"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    // A block as a renderer that squeezes empty lines leaves it: `rows=$2` asked for, `$3` rows
+    // printed, each holding `$4` (U+2800 or nothing), then a line of text.
+    let squeezed = e.script(
+        "squeezed.sh",
+        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$3" ]; do printf '%s\n' "$4"; i=$((i+1)); done; echo after"#,
+    );
+    // The label row (top of the picture) of the block whose `before` line is on screen.
+    let top = |t: &HeadlessTui| t.find("before").map(|(x, y)| (x, y + 1));
+    let _ = &g;
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 1:pics ").await;
+
+        // Fill the pane so that more output scrolls it.
+        e.send(&s, "seq 1 80");
+        see(&mut t, "79").await;
+        // PNG: decoded by agstew, drawn from the label row (label and marker hidden),
+        // left-aligned, within the 4 + 2 rows.
+        e.send(&s, &format!("sh {marker} {} 4", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG drawn", |t| t.picture_at(x, y)).await;
+        assert!(!t.contains("⟪agstew:img") && !t.contains("agstew-img"), "marker shown:\n{}", t.text());
+        assert_eq!(picture_cells(&t, 0, y + 6, W, 1), 0, "drawn past its placeholder");
+        assert_eq!(picture_cells(&t, 0, y - 1, W, 1), 0, "drawn over the line before");
+        assert!(!t.picture_at(x.saturating_sub(1), y), "not left-aligned on the block");
+        let before = picture_cells(&t, x, y, W - x, 6);
+
+        // More output scrolls the block up: the picture moves with it.
+        e.send(&s, "echo one; echo two");
+        until(&mut t, "text scrolled", |t| top(t).is_some_and(|(_, ny)| ny < y)).await;
+        let (x2, y2) = top(&t).unwrap();
+        until(&mut t, "picture moved", |t| t.picture_at(x2, y2)).await;
+        assert_eq!(picture_cells(&t, x2, y2, W - x2, 6), before);
+        assert_eq!(picture_cells(&t, 0, y2 + 6, W, 1), 0);
+
+        // A popup over the screen hides it; closing it brings it back.
+        t.key(KeyCode::Char('?')).await.unwrap();
+        until(&mut t, "picture hidden under the popup", |t| picture_cells(t, 0, 0, W, H) == 0).await;
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "picture back", |t| t.picture_at(x2, y2)).await;
+
+        // Cleared away: no picture left.
+        e.send(&s, "clear");
+        until(&mut t, "block gone", |t| !t.contains("before")).await;
+        until(&mut t, "picture gone", |t| picture_cells(t, 0, 0, W, H) == 0).await;
+
+        // SVG: through the transform helper (JSON request with the pixel box), cached.
+        e.send(&s, &format!("seq 1 80; sh {marker} {} 3", svg.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "SVG drawn", |t| t.picture_at(x, y)).await;
+        let req = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(req.lines().count(), 1, "{req}");
+        // The pixel box: the picture's cells (3 rows + label + marker; the pane's width from the
+        // block's column, less the last column) x the cell size (10x20 in the headless TUI).
+        let pane_right = t.hit_map().panes[0].inner_rect.right();
+        let width_px = (pane_right - x - 1) as u32 * 10;
+        assert!(
+            req.contains("pic.svg") && req.contains("\"height_px\":100") && req.contains(&format!("\"width_px\":{width_px}}}")) && req.contains("cache_dir"),
+            "{req} (expected width_px {width_px}: x {x}, panes {:?})", t.hit_map().panes.iter().map(|p| p.inner_rect).collect::<Vec<_>>()
+        );
+        e.send(&s, "echo three");
+        until(&mut t, "SVG moved", |t| top(t).is_some_and(|(_, ny)| ny < y)).await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "SVG drawn again", |t| t.picture_at(x, y)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "transform not cached");
+        assert!(!req.contains("\"bg\""), "no bg asked: {req}");
+
+        // The same SVG with `bg=`: another picture (the colour is part of the cache key), the
+        // helper is asked again with the colour, and the marker stays hidden.
+        e.send(&s, &format!("clear; seq 1 80; sh {marker} {} 3 '#232136'", svg.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "SVG with bg drawn", |t| t.picture_at(x, y)).await;
+        assert!(!t.contains("⟪agstew:img") && !t.contains("bg="), "marker shown:\n{}", t.text());
+        let reqs = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(reqs.lines().count(), 2, "{reqs}");
+        assert!(reqs.lines().nth(1).unwrap().contains("\"bg\":\"#232136\""), "{reqs}");
+
+        // Placeholder rows of U+2800: a hit like empty rows, the ⠀ rows hidden under the picture.
+        e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 3 3 ⠀", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG over ⠀ rows", |t| t.picture_at(x, y)).await;
+        assert!(!t.contains("⠀") && !t.contains("⟪agstew:img"), "placeholder shown:\n{}", t.text());
+        assert_eq!(picture_cells(&t, 0, y + 5, W, 1), 0, "drawn past its placeholder");
+
+        // Squeezed to 1 of 6 rows: drawn smaller, in the rows that are there (label + marker + 1).
+        e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 6 1 ''", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG in the squeezed block", |t| t.picture_at(x, y)).await;
+        assert_eq!(picture_cells(&t, 0, y + 3, W, 1), 0, "drawn over the text after the block");
+        assert!(t.find("after").is_some_and(|(_, ay)| ay == y + 3), "{}", t.text());
+
+        // No placeholder row left: a notice instead, marker and label hidden.
+        e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 6 0 ''", png.display()));
+        see(&mut t, "demo: 占位行被裁掉，图片未显示").await;
+        assert!(!t.contains("⟪agstew:img") && !t.contains("agstew-img"), "{}", t.text());
+        let cells: Vec<_> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| t.picture_at(x, y)).collect();
+        assert!(cells.is_empty(), "picture cells {cells:?} with the notice:\n{}", t.text());
+
+        // A helper error: a badge on the block's first row instead of the label, no picture.
+        e.send(&s, &format!("clear; sh {marker} {} 3", broken.display()));
+        see(&mut t, "demo: cannot render broken").await;
+        assert_eq!(picture_cells(&t, 0, 0, W, H), 0);
+        let (bx, by) = t.find("demo: cannot render broken").unwrap();
+        assert_eq!(by, top(&t).unwrap().1, "badge not on the label row");
+        assert!(bx > 0 && !t.contains("⟪agstew:img") && !t.contains("agstew-img"), "{}", t.text());
+
+        // `agstew show` converts an SVG with the same transform.
+        e.ok(&["show", svg.to_str().unwrap()]);
+        see(&mut t, " pic.svg ").await;
+        until(&mut t, "overlay picture", |t| picture_cells(t, 0, 0, W, H) > 0).await;
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
+
+        // Disabled: no rule, no picture (the TUI follows the daemon's reload).
+        e.send(&s, &format!("clear; sh {marker} {} 3", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG drawn", |t| t.picture_at(x, y)).await;
+        e.ok(&["plugin", "disable", "demo"]);
+        until(&mut t, "picture gone after disable", |t| picture_cells(t, 0, 0, W, H) == 0).await;
+        // Without the plugin the block is plain text again.
+        see(&mut t, "⟪agstew:img").await;
+        assert!(t.contains("agstew-img"), "{}", t.text());
     });
 }

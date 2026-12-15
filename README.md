@@ -207,6 +207,8 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew notify list` / `raise [-k decision] "<title>" ["<details>"]` / `ack <id> [--reason …]` / `reopen <id>` / `on` / `off` / `status` | List, raise, mark handled and reopen notifications for the user; turn them on or off |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | Session and layout control, close a subtask |
 | `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | Your preferences for agents (global / this project), added to every new task's guide |
+| `agstew plugin list` / `install <dir> [--enable]` / `enable` / `disable` / `remove` | Optional plugins in `~/.agstew/plugins` (e.g. inline-image: pictures inside agent replies); see [docs/plugins.md](./docs/plugins.md) |
+| `agstew show <file>` | Show an image in a preview overlay of the attached TUI (PNG / JPEG; SVG and others with a plugin) |
 | `agstew agents` / `context` / `install` | List adapters, print the injected guide, optional manual install |
 | `agstew logs --daemon` / `--crash` / `--tui` | Diagnostic logs under `~/.agstew/logs/` |
 

@@ -10,7 +10,7 @@ use crate::render::{
 use agstew_proto::{
     short_task_id,
     CardMoveTarget, CreateGroupParams, Notification, NotificationHandler, NotificationKind,
-    RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
+    ImageShow, RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
     SpawnTaskParams, TaskId, TaskRole, UpdateTaskParams, WorkGroupInfo,
 };
 use agstew_server::{append_log, install_panic_hook, LogFileKind, UdsClient};
@@ -30,7 +30,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::image_preview::{self, make_picker, ImageOverlay, PickerSource};
+use crate::inline::{decoration::DrawOutcome, InlineImages};
 use crate::term;
+use ratatui::layout::Rect;
+use ratatui_image::picker::Picker;
 
 pub mod headless;
 
@@ -77,6 +81,26 @@ pub struct TuiApp {
     /// Directory for the first WorkGroup, created once the restore dialog is answered without
     /// restoring anything (it is asked before a fresh daemon gets its default group).
     deferred_first_group: Option<String>,
+    /// `agstew show` preview on top of everything (see [`crate::image_preview`]).
+    image_overlay: Option<ImageOverlay>,
+    /// Last `ImageShow::seq` acted on; `None` until the first state (the request the daemon
+    /// holds when this TUI attaches is not shown).
+    image_seen_seq: Option<u64>,
+    /// How to get the image picker; on a real terminal it is made before the first frame when
+    /// plugins draw pictures (else when the first image is shown), outside any synchronized update.
+    picker_source: PickerSource,
+    picker: Option<Picker>,
+    /// The picker's cell size follows the window's pixel size (checked when the screen size
+    /// changes: font zoom, another display), with the screen size it was last checked at.
+    picker_tracks_window: Option<Rect>,
+    /// Escape sequence to write before the next frame (kitty image deletion).
+    pending_raw_output: String,
+    /// The next frame must repaint every cell (an image was on screen).
+    needs_full_redraw: bool,
+    /// Screen size of the last frame.
+    last_screen: Option<Rect>,
+    /// Plugin `screen.match` rules and the pictures they put in panes (see [`crate::inline`]).
+    inline: InlineImages,
 }
 
 impl TuiApp {
@@ -175,6 +199,15 @@ impl TuiApp {
             read_only,
             refused: Vec::new(),
             deferred_first_group,
+            image_overlay: None,
+            image_seen_seq: None,
+            picker_source: PickerSource::Halfblocks,
+            picker: None,
+            picker_tracks_window: None,
+            pending_raw_output: String::new(),
+            needs_full_redraw: false,
+            last_screen: None,
+            inline: InlineImages::default(),
         })
     }
 
@@ -677,12 +710,22 @@ impl TuiApp {
     }
 
     async fn refresh_state_and_screens(&mut self) -> Result<()> {
-        if let Some(RpcResponse::State { groups, notifications_enabled }) =
+        if let Some(RpcResponse::State { groups, notifications_enabled, image_show, plugins_rev }) =
             self.rpc(&RpcRequest::GetState { group_id: None }).await
         {
             self.groups = groups;
             // Follows a change made elsewhere (`agstew notify on|off`, another TUI).
             self.prefs.notifications_enabled = notifications_enabled;
+            if plugins_rev == 0 {
+                // A daemon older than plugins (no `plugins_rev`, no `GetPlugins`): no rules, and
+                // no request it would answer with an error on every refresh.
+                if self.inline.rev != Some(0) {
+                    self.inline.set_rules(0, &[], Vec::new());
+                }
+            } else if self.inline.rev != Some(plugins_rev) {
+                self.load_plugin_rules().await;
+            }
+            self.take_image_show(image_show);
         }
         if self.groups.is_empty() {
             self.active_group_idx = 0;
@@ -3024,14 +3067,171 @@ impl TuiApp {
         }
     }
 
+    /// Fetch the enabled plugins' `screen.match` rules from the daemon.
+    async fn load_plugin_rules(&mut self) {
+        if let Some(RpcResponse::Plugins { rev, screen_match, problems }) = self.rpc(&RpcRequest::GetPlugins).await {
+            for p in &problems {
+                append_log(&self.socket_path, LogFileKind::Tui, "WARN", &format!("plugin {p}"));
+            }
+            self.inline.set_rules(rev, &screen_match, problems);
+        }
+    }
+
+    /// Whether frames draw plugin pictures (the caller wraps them in a synchronized update).
+    fn decorations_active(&self) -> bool {
+        self.inline.active()
+    }
+
     /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
     fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
-        let mut new_hit = HitMap::default();
-        terminal.draw(|f| {
-            new_hit = draw_workspace(f, &self.render_view());
-        })?;
-        self.last_hit = new_hit;
+        if std::mem::take(&mut self.needs_full_redraw) {
+            terminal.clear()?;
+        }
+        let size = terminal.size()?;
+        let screen = Rect::new(0, 0, size.width, size.height);
+        self.last_screen = Some(screen);
+        if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
+            overlay.refit(picker, screen);
+        }
+        // The headless TUI has no terminal to ask: its picker can be made here. A real one is
+        // made by `ensure_picker` before the frame's synchronized update starts.
+        if self.picker_source == PickerSource::Halfblocks {
+            self.ensure_picker();
+        }
+        if self.draw_once(terminal, screen)?.needs_clear {
+            // A picture moved or went away: the terminal still shows it under cells ratatui
+            // thinks are unchanged, so repaint everything.
+            terminal.clear()?;
+            self.draw_once(terminal, screen)?;
+        }
         Ok(())
+    }
+
+    fn draw_once<B: Backend>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
+        let mut new_hit = HitMap::default();
+        let mut outcome = DrawOutcome::default();
+        // Taken out for the frame: the workspace view borrows `self` while the overlay's
+        // image state and the inline pictures are updated by rendering.
+        let mut overlay = self.image_overlay.take();
+        let mut inline = std::mem::take(&mut self.inline);
+        let picker = self.picker.clone();
+        let drawn = terminal.draw(|f| {
+            let view = self.render_view();
+            new_hit = draw_workspace(f, &view);
+            // Pictures are hidden under anything drawn over the panes.
+            let mut occluders: Vec<Rect> = Vec::new();
+            if overlay.is_some() || view.modal.is_some() || view.drag_source.is_some() {
+                occluders.push(screen);
+            }
+            occluders.extend(new_hit.context_menu_rect);
+            if let Some(ind) = view.drop_preview.and_then(|d| d.indicator()) {
+                occluders.push(ind.rect);
+            }
+            outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref());
+            if let Some(o) = overlay.as_mut() {
+                o.draw(f);
+            }
+        });
+        self.image_overlay = overlay;
+        self.inline = inline;
+        for line in self.inline.take_logs() {
+            append_log(&self.socket_path, LogFileKind::Tui, "INFO", &line);
+        }
+        drawn?;
+        self.last_hit = new_hit;
+        Ok(outcome)
+    }
+
+    /// Escape sequences to write to the real terminal before the next frame.
+    fn take_raw_output(&mut self) -> String {
+        let mut out = std::mem::take(&mut self.pending_raw_output);
+        out.push_str(&self.inline.take_raw_output());
+        out
+    }
+
+    /// Open the overlay for a new `agstew show` request (see `image_seen_seq`).
+    fn take_image_show(&mut self, show: Option<ImageShow>) {
+        let seq = show.as_ref().map_or(0, |s| s.seq);
+        let Some(seen) = self.image_seen_seq else {
+            self.image_seen_seq = Some(seq);
+            return;
+        };
+        let Some(show) = show.filter(|s| s.seq > seen) else { return };
+        self.image_seen_seq = Some(show.seq);
+        self.open_image(PathBuf::from(show.path));
+    }
+
+    /// Make the image picker (asking a real terminal for its graphics protocol and cell size)
+    /// once pictures may be drawn: plugins with `screen.match` rules, or a marker on screen.
+    /// On a real terminal this runs before a frame's synchronized update: a terminal holds its
+    /// answers until such an update ends, so the query would time out (and fall back to half
+    /// blocks). Afterwards, keeps the cell size in step with the window's pixel size.
+    fn ensure_picker(&mut self) {
+        if self.picker.is_none() {
+            if !(self.inline.has_rules() || std::mem::take(&mut self.inline.needs_picker)) {
+                return;
+            }
+            self.make_picker();
+            return;
+        }
+        let Some(checked) = self.picker_tracks_window else { return };
+        let Some(screen) = self.last_screen.filter(|s| *s != checked) else { return };
+        self.picker_tracks_window = Some(screen);
+        let (Some(px), Some(picker)) = (image_preview::window_cell_px(), self.picker.as_mut()) else { return };
+        if px != picker.font_size() {
+            *picker = image_preview::picker_with(picker.protocol_type(), px);
+            append_log(
+                &self.socket_path,
+                LogFileKind::Tui,
+                "INFO",
+                &format!("image cell size now {}x{} px (window size)", px.0, px.1),
+            );
+        }
+    }
+
+    fn make_picker(&mut self) -> &Picker {
+        let probe = make_picker(self.picker_source);
+        append_log(&self.socket_path, LogFileKind::Tui, "INFO", &probe.describe());
+        let tracks = self.picker_source == PickerSource::Query
+            && probe.cell_source != image_preview::ENV_IMAGE_CELL_PX
+            && image_preview::window_cell_px() == Some(probe.picker.font_size());
+        self.picker_tracks_window = tracks.then(|| self.last_screen.unwrap_or_default());
+        self.picker.insert(probe.picker)
+    }
+
+    /// Show `path` in the overlay (replacing the one already open).
+    fn open_image(&mut self, path: PathBuf) {
+        self.close_image();
+        if self.picker.is_none() {
+            self.make_picker();
+        }
+        let Some(picker) = self.picker.as_ref() else { return };
+        let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
+        let screen = self.last_screen.unwrap_or(Rect::new(0, 0, w, h));
+        let transforms = self.inline.transforms();
+        let overlay = ImageOverlay::open(picker, path, screen, &transforms);
+        append_log(
+            &self.socket_path,
+            LogFileKind::Tui,
+            "INFO",
+            &format!(
+                "image preview {} via {}",
+                overlay.path.display(),
+                image_preview::protocol_name(overlay.protocol)
+            ),
+        );
+        self.image_overlay = Some(overlay);
+        self.needs_full_redraw = true;
+    }
+
+    /// Close the overlay and wipe the image from the terminal.
+    fn close_image(&mut self) {
+        if let Some(o) = self.image_overlay.take() {
+            if let Some(id) = o.kitty_image_id() {
+                self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
+            }
+            self.needs_full_redraw = true;
+        }
     }
 
     /// Refresh daemon state + screens, surfacing failures in the status bar instead of aborting.
@@ -3050,6 +3250,24 @@ impl TuiApp {
     /// Route one terminal input event. Returns `true` when the caller should force a refresh
     /// on the next tick (e.g. after a terminal resize).
     async fn dispatch_event(&mut self, ev: Event) -> bool {
+        if self.image_overlay.is_some() {
+            match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    if matches!(k.code, KeyCode::Esc | KeyCode::Char('q'))
+                        || (k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL)
+                    {
+                        self.close_image();
+                    }
+                    return false;
+                }
+                Event::Resize(_, _) => {
+                    self.needs_full_redraw = true;
+                    return true;
+                }
+                // Everything else (mouse, paste, focus) is swallowed while the preview is open.
+                _ => return false,
+            }
+        }
         match ev {
             Event::Key(k) => {
                 if let Err(err) = self.handle_key(k).await {
@@ -3164,6 +3382,7 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
 
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
+    app.picker_source = PickerSource::Query;
 
     let tick_rate = Duration::from_millis(40);
     let mut last_refresh = Instant::now() - tick_rate;
@@ -3194,7 +3413,31 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
             last_refresh = Instant::now();
         }
 
+        // With plugin pictures on screen the frame (and a repaint it may need) is one
+        // synchronized update, so a picture that moves never flickers through a cleared screen.
+        // Ask the terminal (once) before the synchronized update below: it would not answer
+        // inside one.
+        app.ensure_picker();
+        let sync = app.decorations_active();
+        let mut raw = app.take_raw_output();
+        if sync {
+            raw.insert_str(0, SYNC_BEGIN);
+        }
+        if !raw.is_empty() {
+            use std::io::Write as _;
+            terminal.backend_mut().write_all(raw.as_bytes())?;
+            std::io::Write::flush(terminal.backend_mut())?;
+        }
         app.draw_frame(&mut terminal)?;
+        let raw = app.take_raw_output();
+        if sync || !raw.is_empty() {
+            use std::io::Write as _;
+            terminal.backend_mut().write_all(raw.as_bytes())?;
+            if sync {
+                terminal.backend_mut().write_all(SYNC_END.as_bytes())?;
+            }
+            std::io::Write::flush(terminal.backend_mut())?;
+        }
 
         if event::poll(Duration::from_millis(16))? && app.dispatch_event(event::read()?).await {
             last_refresh = Instant::now() - tick_rate;
@@ -3216,6 +3459,10 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
     append_log(socket_path, LogFileKind::Tui, "INFO", "detached TUI cleanly");
     Ok(())
 }
+
+/// Synchronized output (DEC mode 2026): terminals that know it show the frame at once.
+const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
 
 /// Minimum column width / pane height (cells) a border drag can shrink a session area to.
 const SESSION_MIN_RESIZE_WIDTH: u16 = crate::render::SESSION_MIN_BOX_WIDTH;

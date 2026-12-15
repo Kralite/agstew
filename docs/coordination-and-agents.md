@@ -135,6 +135,8 @@ All coordination instruction templates are compiled directly into the `agstew` b
    agstew prefs list                                              # every preferences file
    ```
 
+5. **Plugin guide text**: after the preferences come the `[[guide]]` fragments of the enabled plugins ([plugins](./plugins.md)) that target the task's role and agent, each framed by `<<< plugin <name> … >>>`. They are read when the guide is generated, like the preferences; the inline-image plugin uses this to tell agents its marker format.
+
 ---
 
 ## 3. Built-In Adapter Matrix for 4 Mainstream Agents

@@ -308,6 +308,20 @@ impl HeadlessTui {
         self.terminal.backend().buffer()[(x, y)].fg
     }
 
+    /// Whether the cell at (x, y) is part of a picture (half blocks paint RGB backgrounds,
+    /// which pane text drawn from a vt100 screen of the fake agents never uses).
+    ///
+    /// The cell right after a wide character does not count: ratatui never sends it (a terminal
+    /// covers it with the character), so the in-memory backend keeps what an earlier frame drew
+    /// there, e.g. a picture that has since been replaced by CJK text.
+    pub fn picture_at(&self, x: u16, y: u16) -> bool {
+        let buf = self.terminal.backend().buffer();
+        if x > 0 && ratatui::text::Span::raw(buf[(x - 1, y)].symbol()).width() > 1 {
+            return false;
+        }
+        matches!(buf[(x, y)].bg, Color::Rgb(..))
+    }
+
     pub fn hit_map(&self) -> &HitMap {
         &self.app.last_hit
     }

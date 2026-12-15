@@ -258,6 +258,11 @@ pub struct StewardEngine {
     notify: Notify,
     /// Asks the reboot-snapshot writer to save now (a task / WorkGroup was closed).
     persist: Notify,
+    /// The latest `agstew show` request, handed to TUIs with the state they poll. Not saved.
+    image_show: Mutex<Option<agstew_proto::ImageShow>>,
+    /// Plugins under `~/.agstew/plugins` (see [`crate::plugins`]), loaded on first use and on
+    /// `ReloadPlugins`, with the revision TUIs compare (`State.plugins_rev`).
+    plugins: Mutex<Option<(u64, crate::plugins::Registry)>>,
 }
 
 /// Asked before the engine writes shared state (settings): `false` once this daemon no longer
@@ -285,6 +290,8 @@ impl StewardEngine {
             event_tx,
             notify: Notify::new(),
             persist: Notify::new(),
+            image_show: Mutex::new(None),
+            plugins: Mutex::new(None),
         })
     }
 
@@ -654,6 +661,60 @@ impl StewardEngine {
                 &format!("could not save settings to {}: {err:#}", path.display()),
             );
         }
+    }
+
+    /// Record an `agstew show` request for the attached TUIs. `path` must be absolute.
+    pub fn show_image(&self, path: &str, from_task_id: Option<&str>) -> Result<()> {
+        if !Path::new(path).is_absolute() {
+            bail!("image path must be absolute: {path}");
+        }
+        if let Some(t) = from_task_id {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.tasks.contains_key(t) {
+                bail!("unknown task {t}");
+            }
+        }
+        let mut slot = self.image_show.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = slot.as_ref().map_or(1, |s| s.seq + 1);
+        *slot = Some(agstew_proto::ImageShow {
+            seq,
+            path: path.to_string(),
+            from_task_id: from_task_id.map(str::to_string),
+            at_ms: now_ms(),
+        });
+        Ok(())
+    }
+
+    /// The plugin registry with its revision, loading it the first time.
+    fn with_plugins<R>(&self, f: impl FnOnce(u64, &crate::plugins::Registry) -> R) -> R {
+        let mut slot = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+        let (rev, reg) = slot.get_or_insert_with(|| (now_ms().max(1), crate::plugins::Registry::load(&default_home_dir())));
+        f(*rev, reg)
+    }
+
+    /// Revision of the loaded plugins (changes on every load, also across daemons).
+    pub fn plugins_rev(&self) -> u64 {
+        self.with_plugins(|rev, _| rev)
+    }
+
+    /// `(rev, screen.match rules, problems)` of the enabled plugins.
+    pub fn plugin_rules(&self) -> (u64, Vec<agstew_proto::ScreenMatchRule>, Vec<String>) {
+        self.with_plugins(|rev, reg| (rev, reg.screen_match(), reg.problems()))
+    }
+
+    /// Scan `~/.agstew/plugins` again.
+    pub fn reload_plugins(&self) -> (u64, Vec<agstew_proto::ScreenMatchRule>, Vec<String>) {
+        {
+            let mut slot = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            let old = slot.as_ref().map_or(0, |(r, _)| *r);
+            *slot = Some(((now_ms()).max(old + 1), crate::plugins::Registry::load(&default_home_dir())));
+        }
+        self.plugin_rules()
+    }
+
+    /// The latest `agstew show` request (see [`Self::show_image`]).
+    pub fn image_show(&self) -> Option<agstew_proto::ImageShow> {
+        self.image_show.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn notifications_enabled(&self) -> bool {
