@@ -2469,22 +2469,16 @@ fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, L
         let out = child.wait_with_output().map_err(|e| LookupError::Network {
             detail: format!("curl failed: {e}"),
         })?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(LookupError::Network {
-                detail: if err.is_empty() {
-                    format!("curl exited with {}", out.status)
-                } else {
-                    err
-                },
-            });
-        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let w = String::from_utf8_lossy(&out.stdout).to_string();
         let mut lines = w.lines();
-        let status: u16 = lines
-            .next()
-            .and_then(|c| c.trim().parse().ok())
-            .unwrap_or(0);
+        let code = lines.next().unwrap_or("");
+        // Never trust the exit code alone: some curl builds (macOS 27's /usr/bin/curl 8.14) exit
+        // 0 with `--retry` after a failed connect, printing `curl: (7) …` and http_code 000.
+        let status = match curl_outcome(out.status.success(), code, &err, url) {
+            Ok(status) => status,
+            Err(detail) => return Err(LookupError::Network { detail }),
+        };
         let redirect_url = lines.next().unwrap_or("").trim().to_string();
         let effective_url = lines.next().unwrap_or("").trim().to_string();
         let raw_headers = std::fs::read_to_string(&head_file).unwrap_or_default();
@@ -2500,8 +2494,7 @@ fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, L
             .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
             .collect();
         Ok(HttpReply {
-            // Non-HTTP URLs (`file://` in tests and mirrors) report 0 on success.
-            status: if status == 0 { 200 } else { status },
+            status,
             headers,
             body: std::fs::read_to_string(&body_file).unwrap_or_default(),
             redirect_url,
@@ -2511,6 +2504,49 @@ fn http_get(url: &str, token: Option<&str>, follow: bool) -> Result<HttpReply, L
     let _ = std::fs::remove_file(&head_file);
     let _ = std::fs::remove_file(&body_file);
     result
+}
+
+/// The first `curl: (N) …` error line curl wrote to stderr, if any.
+fn curl_error_line(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            l.strip_prefix("curl: (")
+                .and_then(|r| r.split_once(')'))
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Judges one curl run of [`http_get`] from everything it reported, not just its exit code:
+/// `Ok(status)` for a completed exchange, `Err(detail)` for a transport failure. A failed exit,
+/// a `curl: (N)` error on stderr, or an HTTP(S) request whose `%{http_code}` is 000, missing or
+/// unparsable is a network error. Only `file://` URLs (tests, mirrors) legitimately report 000,
+/// which then means 200.
+fn curl_outcome(success: bool, http_code: &str, stderr: &str, url: &str) -> Result<u16, String> {
+    let stderr = stderr.trim();
+    let detail = |fallback: String| {
+        if stderr.is_empty() {
+            fallback
+        } else {
+            stderr.to_string()
+        }
+    };
+    if !success {
+        return Err(detail("curl failed".to_string()));
+    }
+    if curl_error_line(stderr).is_some() {
+        return Err(stderr.to_string());
+    }
+    let code = http_code.trim();
+    match code.parse::<u16>() {
+        Ok(status) if status != 0 => Ok(status),
+        Ok(_) if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) => Ok(200),
+        _ => Err(detail(format!(
+            "curl got no HTTP response (status code {:?})",
+            if code.is_empty() { "missing" } else { code }
+        ))),
+    }
 }
 
 /// Latest tag from the REST API's latest-release JSON.
@@ -2692,13 +2728,25 @@ fn curl(url: &str, out: Option<&Path>) -> Result<String> {
         cmd.arg("-o").arg(o);
     }
     let res = cmd.arg(url).output().context("failed to run curl")?;
-    if !res.status.success() {
-        bail!(
-            "download failed: {url} ({})",
-            String::from_utf8_lossy(&res.stderr).trim()
-        );
+    let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+    let body = String::from_utf8_lossy(&res.stdout).to_string();
+    // Not the exit code alone: some curl builds exit 0 after a failed transfer with `--retry`
+    // (see `curl_outcome`), leaving a `curl: (N)` line on stderr and no output.
+    let empty = match out {
+        Some(o) => std::fs::metadata(o).map(|m| m.len() == 0).unwrap_or(true),
+        None => body.trim().is_empty(),
+    };
+    if !res.status.success() || curl_error_line(&stderr).is_some() || empty {
+        let why = if !stderr.is_empty() {
+            stderr
+        } else if !res.status.success() {
+            format!("curl exited with {}", res.status)
+        } else {
+            "empty response".to_string()
+        };
+        bail!("download failed: {url} ({why})");
     }
-    Ok(String::from_utf8_lossy(&res.stdout).to_string())
+    Ok(body)
 }
 
 /// SemVer precedence of `a` and `b` (a leading `v` allowed): `0.1.10 > 0.1.9`, a pre-release
@@ -3734,6 +3782,36 @@ mod update_lookup_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn curl_outcome_does_not_trust_a_zero_exit_alone() {
+        let refused = "curl: (7) Failed to connect to 127.0.0.1 port 1 after 1 ms: Could not connect to server";
+        // macOS 27's curl 8.14 with `--retry`: exit 0, http_code 000, the error only on stderr.
+        assert_eq!(
+            curl_outcome(true, "000", refused, "http://127.0.0.1:1/x"),
+            Err(refused.to_string())
+        );
+        // A `curl: (N)` line on stderr is an error even with a status code.
+        assert!(curl_outcome(true, "200", refused, "https://a/b").is_err());
+        // 000 / missing / garbage without any stderr: a network error, never HTTP 200.
+        for code in ["000", "", "abc"] {
+            let e = curl_outcome(true, code, "", "https://a/b").unwrap_err();
+            assert!(e.contains("no HTTP response"), "{code}: {e}");
+        }
+        assert_eq!(
+            curl_outcome(false, "000", "", "https://a/b"),
+            Err("curl failed".into())
+        );
+        assert_eq!(curl_outcome(false, "000", refused, "https://a/b"), Err(refused.into()));
+        // Real statuses pass through; only file:// maps 000 to 200.
+        assert_eq!(curl_outcome(true, "404", "", "https://a/b"), Ok(404));
+        assert_eq!(curl_outcome(true, "000", "", "file:///x/latest.json"), Ok(200));
+        assert!(curl_outcome(true, "000", "curl: (37) Couldn't open file /x", "file:///x").is_err());
+        // Warnings that are not curl errors do not count.
+        assert_eq!(curl_error_line("Warning: Problem : timeout. Will retry"), None);
+        assert_eq!(curl_error_line("x\n curl: (22) The requested URL returned error: 404"), Some("curl: (22) The requested URL returned error: 404"));
+        assert_eq!(curl_error_line("curl: (x) nope"), None);
     }
 
     #[test]
