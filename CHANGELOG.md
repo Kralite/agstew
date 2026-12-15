@@ -2,7 +2,9 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
-## Unreleased
+## 0.1.8
+
+_2026-12-15_
 
 - **`agy` can reach the daemon from its terminal sandbox**: agy's sandbox (on in its default `auto` mode) refuses every connect to the agstew socket, so an agy Main or worker could not report, wait or read its inbox. The agy guides now start by telling it to run every `agstew` command outside the sandbox (`run_command` with `BypassSandbox: true`), and agy asks you to approve each one. To stop the prompts, run `agstew install` once: it adds one allow rule, `"command(agstew)"`, to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`; the rest of the file is kept and every other command stays sandboxed (`--skip-agy-hook` leaves the file alone). First launch never changes agy's permissions; `agstew --help` and `agstew install --help` say how to add the rule. Details in [docs/coordination-and-agents.md](./docs/coordination-and-agents.md).
 - **Messages to `agy` are submitted when Enter is rebound**: `agstew send` (and `reply` to a worker at its prompt) looked for agy's submit key under action names agy does not use and always fell back to Enter. With `cli.enter` moved to another key in `~/.gemini/antigravity-cli/keybindings.json` (for example `alt+enter` / `ctrl+s`, Enter inserting a newline), the text stayed in agy's input box. agstew now reads `cli.enter` (`vim.insert.submit` in vim mode).
