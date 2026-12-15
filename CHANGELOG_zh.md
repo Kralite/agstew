@@ -2,7 +2,9 @@
 
 [English](./CHANGELOG.md) | 中文
 
-## Unreleased
+## 0.1.8
+
+_2026-12-15_
 
 - **`agy` 能在其终端沙箱下连上 Daemon**：agy 的沙箱（默认的 `auto` 模式下开启）拒绝一切对 agstew socket 的连接，agy 的 Main 或子任务因此无法汇报、等待或读取信箱。现在 agy 指南的第一条就要求它把每条 `agstew` 命令放到沙箱外运行（`run_command` 加 `BypassSandbox: true`），agy 会逐条请你确认。若不想每次确认，执行一次 `agstew install`：它在 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow` 中加入一条允许规则 `"command(agstew)"`，文件其余内容保持不变，其他命令仍在沙箱中（加 `--skip-agy-hook` 则不改动该文件）。首次启动绝不修改 agy 的权限设置；`agstew --help` 与 `agstew install --help` 中写明了如何添加该规则。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md)。
 - **Enter 被改绑时，发给 `agy` 的消息也会被提交**：`agstew send`（以及对停在输入提示处的子任务的 `reply`）此前按 agy 并不使用的动作名查找发送键，结果总是回退到 Enter。当 `~/.gemini/antigravity-cli/keybindings.json` 把 `cli.enter` 改到别的键（例如 `alt+enter` / `ctrl+s`，Enter 只换行）时，文字会留在 agy 的输入框里。现在 agstew 读取 `cli.enter`（vim 模式下读取 `vim.insert.submit`）。
