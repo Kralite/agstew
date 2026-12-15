@@ -1552,7 +1552,8 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
         e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 6 0 ''", png.display()));
         see(&mut t, "demo: 占位行被裁掉，图片未显示").await;
         assert!(!t.contains("⟪agstew:img") && !t.contains("agstew-img"), "{}", t.text());
-        assert_eq!(picture_cells(&t, 0, 0, W, H), 0);
+        let cells: Vec<_> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| t.picture_at(x, y)).collect();
+        assert!(cells.is_empty(), "picture cells {cells:?} with the notice:\n{}", t.text());
 
         // A helper error: a badge on the block's first row instead of the label, no picture.
         e.send(&s, &format!("clear; sh {marker} {} 3", broken.display()));
