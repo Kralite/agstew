@@ -572,7 +572,12 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
             RpcRequest::GetState { group_id } => Ok(RpcResponse::State {
                 groups: engine.get_state(group_id.as_deref()),
                 notifications_enabled: engine.notifications_enabled(),
+                image_show: engine.image_show(),
             }),
+            RpcRequest::ShowImage { path, from_task_id } => {
+                engine.show_image(&path, from_task_id.as_deref())?;
+                Ok(RpcResponse::Ok)
+            }
             RpcRequest::CreateGroup(params) => Ok(RpcResponse::GroupCreated {
                 group: engine.create_group(params)?,
             }),

@@ -32,6 +32,7 @@ pub fn tests() -> Vec<Test> {
         notification_center_two_clients_and_cli_stay_in_sync,
         notifications_switch_in_settings_and_the_center,
         status_bar_path_keeps_clear_of_the_hint,
+        show_opens_an_image_overlay_and_esc_closes_it,
     ]
 }
 
@@ -1227,5 +1228,64 @@ pub fn status_bar_path_keeps_clear_of_the_hint() {
                 );
             }
         }
+    });
+}
+
+/// `agstew show <file>` (run from a pane, like an agent would) opens a centered preview overlay
+/// in the attached TUI (half blocks in the headless terminal); Esc / q close it and the workspace
+/// is drawn again; a TUI that attaches later does not replay the old request; bad files are
+/// refused by the CLI, and an undecodable one shows its error in the overlay.
+pub fn show_opens_an_image_overlay_and_esc_closes_it() {
+    let e = E2e::new("tui-show");
+    let (g, s) = e.group_new("pics", None, &["sh"]);
+    let svg = e.project.join("diagram.svg");
+    std::fs::write(
+        &svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#2563eb"/><text x="20" y="60" font-size="30">架构</text></svg>"##,
+    )
+    .unwrap();
+    let broken = e.project.join("broken.png");
+    std::fs::write(&broken, b"not a png").unwrap();
+    let notes = e.project.join("notes.txt");
+    std::fs::write(&notes, b"hi").unwrap();
+
+    // Refused before reaching the daemon.
+    assert!(e.fails(&["show", "missing.png"]).contains("cannot read"));
+    assert!(e.fails(&["show", "notes.txt"]).contains("unsupported image type"));
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 1:pics ").await;
+        let before = t.text();
+
+        // Relative path, resolved against the caller's directory; sent from Main's pane.
+        let out = e.ok_as(Some(as_task(&g, &s, None)), &["show", "diagram.svg"]);
+        assert!(out.contains(&svg.display().to_string()), "{out}");
+        see(&mut t, " diagram.svg ").await;
+        assert!(t.contains("Esc/q close · halfblocks"), "{}", t.text());
+        assert!(t.contains("▀") || t.contains("▄"), "no half-block pixels:\n{}", t.text());
+
+        // Mouse and other keys do nothing while it is open.
+        t.key(KeyCode::Char('x')).await.unwrap();
+        t.click(1, 1).await.unwrap();
+        assert!(t.contains(" diagram.svg "), "{}", t.text());
+
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
+        assert!(t.contains(" 1:pics ") && !t.contains("diagram.svg"), "{}", t.text());
+        assert_eq!(t.lines().len(), before.lines().count());
+
+        // A TUI attaching now does not replay it.
+        let mut late = attach(&e).await;
+        late.tick().await.unwrap();
+        assert!(!late.contains("Esc/q close"), "{}", late.text());
+
+        // A file that cannot be decoded: the overlay says why; `q` closes it.
+        e.ok(&["show", broken.to_str().unwrap()]);
+        see(&mut t, " broken.png ").await;
+        see(&mut late, " broken.png ").await;
+        assert!(t.contains("Cannot show"), "{}", t.text());
+        t.key(KeyCode::Char('q')).await.unwrap();
+        until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
     });
 }

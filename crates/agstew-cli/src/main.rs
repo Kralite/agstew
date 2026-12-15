@@ -99,6 +99,24 @@ enum ShotFormat {
     Svg,
 }
 
+const SHOW_AFTER_HELP: &str = "\
+Panes cannot display images themselves (their output goes through a virtual screen), so the
+TUI draws the picture on the outer terminal: a centered overlay (about 80% of the screen) titled
+with the file name, the image scaled to fit. Esc or q closes it; the screen is restored.
+
+Run it in any pane (or any shell that reaches the daemon through $AGSTEW_SOCKET): every attached
+TUI opens the preview. Supported: .png .jpg .jpeg .gif .webp .svg .svgz (SVG is rendered in
+process with the system fonts, CJK included).
+
+Graphics protocol: detected by the TUI when the first image is shown: iTerm2 for
+TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak it), otherwise the terminal
+is asked (kitty graphics, sixel); unicode half blocks when nothing answers. Set
+AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks in the TUI's environment to force one.
+
+Examples:
+  agstew show diagram.svg
+  agstew show ~/Pictures/screenshot.png";
+
 const SCREENSHOT_AFTER_HELP: &str = "\
 Renders one frame with the real TUI renderer (the same code as `agstew tui`) attached headlessly
 to the running daemon. Never starts a daemon. It is for checking what the TUI shows (smoke
@@ -476,6 +494,13 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Show an image (PNG / JPEG / GIF / WebP / SVG) in a preview overlay of the attached agstew TUI
+    #[command(after_help = SHOW_AFTER_HELP)]
+    Show {
+        /// Image file (relative paths are resolved against the current directory)
+        file: PathBuf,
     },
 
     /// Read unread plain-text messages from a task's Event Mailbox
@@ -1742,6 +1767,31 @@ async fn async_main() -> Result<()> {
                         }
                     }
                 }
+            }
+        }
+        Some(Commands::Show { file }) => {
+            let path = std::path::absolute(&file)
+                .with_context(|| format!("cannot resolve {}", file.display()))?;
+            agstew_tui::image_preview::check_supported(&path)?;
+            let mut client = UdsClient::connect(&socket_path).await.map_err(|_| {
+                anyhow!(
+                    "no agstew daemon at {}: start the TUI (`agstew`) first",
+                    socket_path.display()
+                )
+            })?;
+            match client
+                .request(&RpcRequest::ShowImage {
+                    path: path.to_string_lossy().to_string(),
+                    from_task_id: env_non_empty(ENV_TASK_ID),
+                })
+                .await?
+            {
+                RpcResponse::Ok => println!(
+                    "Showing {} in the attached agstew TUI (Esc or q closes it).",
+                    path.display()
+                ),
+                RpcResponse::Error { message } => bail!(message),
+                other => bail!("unexpected response: {other:?}"),
             }
         }
         Some(Commands::Inbox {

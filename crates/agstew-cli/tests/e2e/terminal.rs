@@ -22,6 +22,8 @@ pub fn tests() -> Vec<Test> {
         sigterm_restores_the_terminal_and_exits_by_the_signal,
         sigint_and_sigquit_restore_the_terminal,
         sigtstp_restores_then_sigcont_reenters,
+        show_draws_the_image_with_iterm2_under_wezterm_and_clears_it,
+        show_draws_the_image_with_kitty_and_deletes_it,
     ]
 }
 
@@ -48,6 +50,11 @@ struct PtyTui {
 
 impl PtyTui {
     fn start(e: &E2e) -> Self {
+        Self::start_with(e, &[])
+    }
+
+    /// Like [`Self::start`], with extra environment for the TUI process.
+    fn start_with(e: &E2e, env: &[(&str, &str)]) -> Self {
         // A daemon started outside the pty, so it is nobody's child there.
         e.ok(&["start", "--no-tui"]);
         let (mut master, mut slave) = (0, 0);
@@ -60,6 +67,7 @@ impl PtyTui {
         // SAFETY: both fds were just returned by openpty and are owned here.
         let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
         let mut cmd = e.cmd();
+        cmd.envs(env.iter().copied());
         cmd.arg("tui")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -252,4 +260,64 @@ fn sigtstp_restores_then_sigcont_reenters() {
     let st = t.wait_exit();
     assert_eq!(st.code(), Some(0), "detach after resume exits 0: {st:?}");
     assert_restored(&t.output(), mark, "Ctrl-b q after SIGCONT");
+}
+
+/// `agstew show` on the real TUI: the terminal is asked for its cell size (answered here like a
+/// terminal would), the picture goes out once in the expected protocol inside the overlay, and
+/// Esc removes it (kitty: an explicit delete) and repaints the whole screen.
+fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], kitty: bool) {
+    let e = E2e::new(name);
+    let svg = e.project.join("diagram.svg");
+    std::fs::write(
+        &svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#16a34a"/></svg>"##,
+    )
+    .unwrap();
+    let mut t = PtyTui::start_with(&e, env);
+    let mark = t.len();
+    let out = e.ok(&["show", "diagram.svg"]);
+    assert!(out.contains("diagram.svg"), "{out}");
+    t.wait_for("cell size query", |o| contains(&o[mark..], "\x1b[16t") && contains(&o[mark..], "\x1b[5n"));
+    let mut answer = String::from("\x1b[6;20;10t");
+    if kitty {
+        answer.push_str("\x1b_Gi=31;OK\x1b\\");
+    }
+    answer.push_str("\x1b[0n");
+    t.write(answer.as_bytes());
+    let image = if kitty { "\x1b_Gq=2,i=" } else { "\x1b]1337;File=" };
+    t.wait_for("image sent", |o| contains(&o[mark..], image));
+    let proto = if kitty { "kitty" } else { "iterm2" };
+    t.wait_for("overlay drawn", |o| {
+        contains(&o[mark..], "diagram.svg") && contains(&o[mark..], &format!("Esc/q close · {proto}"))
+    });
+    // Sent once, not on every frame.
+    std::thread::sleep(Duration::from_millis(500));
+    let o = t.output();
+    assert_eq!(o[mark..].windows(image.len()).filter(|w| *w == image.as_bytes()).count(), 1);
+
+    let closed = t.len();
+    t.write(b"\x1b");
+    t.wait_for("screen repainted after Esc", |o| contains(&o[closed..], "\x1b[2J"));
+    if kitty {
+        t.wait_for("kitty image deleted", |o| contains(&o[closed..], "\x1b_Ga=d,d=I,i="));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let after = &t.output()[closed..];
+    assert!(!contains(after, "Esc/q close"), "overlay drawn again: {:?}", tail(after));
+    assert!(!contains(after, image), "image sent again: {:?}", tail(after));
+
+    let mark = t.len();
+    t.write(b"\x02");
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    assert_eq!(t.wait_exit().code(), Some(0));
+    assert_restored(&t.output(), mark, "Ctrl-b q after show");
+}
+
+fn show_draws_the_image_with_iterm2_under_wezterm_and_clears_it() {
+    show_on_a_real_terminal("term-show-iterm2", &[("TERM_PROGRAM", "WezTerm")], false);
+}
+
+fn show_draws_the_image_with_kitty_and_deletes_it() {
+    show_on_a_real_terminal("term-show-kitty", &[], true);
 }

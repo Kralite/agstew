@@ -1,6 +1,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod drive;
+pub mod image_preview;
 pub mod keymap;
 pub mod render;
 pub mod snapshot;

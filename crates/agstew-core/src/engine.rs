@@ -255,6 +255,8 @@ pub struct StewardEngine {
     notify: Notify,
     /// Asks the reboot-snapshot writer to save now (a task / WorkGroup was closed).
     persist: Notify,
+    /// The latest `agstew show` request, handed to TUIs with the state they poll. Not saved.
+    image_show: Mutex<Option<agstew_proto::ImageShow>>,
 }
 
 /// A pushed codex wake not consumed after this long no longer holds back the next one.
@@ -277,6 +279,7 @@ impl StewardEngine {
             event_tx,
             notify: Notify::new(),
             persist: Notify::new(),
+            image_show: Mutex::new(None),
         })
     }
 
@@ -626,6 +629,33 @@ impl StewardEngine {
                 &format!("could not save settings to {}: {err:#}", path.display()),
             );
         }
+    }
+
+    /// Record an `agstew show` request for the attached TUIs. `path` must be absolute.
+    pub fn show_image(&self, path: &str, from_task_id: Option<&str>) -> Result<()> {
+        if !Path::new(path).is_absolute() {
+            bail!("image path must be absolute: {path}");
+        }
+        if let Some(t) = from_task_id {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.tasks.contains_key(t) {
+                bail!("unknown task {t}");
+            }
+        }
+        let mut slot = self.image_show.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = slot.as_ref().map_or(1, |s| s.seq + 1);
+        *slot = Some(agstew_proto::ImageShow {
+            seq,
+            path: path.to_string(),
+            from_task_id: from_task_id.map(str::to_string),
+            at_ms: now_ms(),
+        });
+        Ok(())
+    }
+
+    /// The latest `agstew show` request (see [`Self::show_image`]).
+    pub fn image_show(&self) -> Option<agstew_proto::ImageShow> {
+        self.image_show.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn notifications_enabled(&self) -> bool {

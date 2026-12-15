@@ -665,6 +665,21 @@ impl Default for DaemonSettings {
     }
 }
 
+/// The latest `agstew show` request: every attached TUI opens a preview overlay for it once
+/// (each TUI remembers the last `seq` it showed; the request held when it attaches is skipped).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageShow {
+    /// Increases with every request (daemon-wide).
+    pub seq: u64,
+    /// Absolute path of the image file (`.png` / `.jpg` / `.gif` / `.webp` / `.svg`); the TUI
+    /// reads it itself (it runs on the same machine as the daemon).
+    pub path: String,
+    /// The task whose pane ran `agstew show`, if any.
+    #[serde(default)]
+    pub from_task_id: Option<TaskId>,
+    pub at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateGroupParams {
     pub name: String,
@@ -769,6 +784,13 @@ pub enum RpcRequest {
         title: String,
         #[serde(default)]
         body: String,
+    },
+    /// Ask every attached TUI to open an image preview overlay (`agstew show <file>`).
+    /// `path` must be absolute. Answered with `Ok`.
+    ShowImage {
+        path: String,
+        #[serde(default)]
+        from_task_id: Option<TaskId>,
     },
     /// Mark notifications handled. `reason` is required when `by` is the steward.
     ResolveNotifications {
@@ -960,6 +982,8 @@ impl RpcRequest {
             | RpcRequest::KillTask { .. }
             | RpcRequest::LiveRestart { .. }
             | RpcRequest::RaiseNotification { .. }
+            // Opens an overlay in every attached TUI.
+            | RpcRequest::ShowImage { .. }
             // Handling a notification changes what every attached TUI shows.
             | RpcRequest::ResolveNotifications { .. }
             | RpcRequest::ReopenNotifications { .. }
@@ -1052,6 +1076,11 @@ impl RpcRequest {
                     f(t, group_id.as_deref())?;
                 }
             }
+            Self::ShowImage { from_task_id, .. } => {
+                if let Some(t) = from_task_id.as_mut() {
+                    f(t, None)?;
+                }
+            }
             Self::GetScreens { task_ids } => {
                 for t in task_ids {
                     f(t, None)?;
@@ -1090,6 +1119,9 @@ pub enum RpcResponse {
         /// (CLI, another TUI) with the state they already poll. Absent from older daemons: on.
         #[serde(default = "default_true")]
         notifications_enabled: bool,
+        /// The latest `agstew show` request (see [`ImageShow`]); absent from older daemons.
+        #[serde(default)]
+        image_show: Option<ImageShow>,
     },
     GroupCreated {
         group: WorkGroupInfo,

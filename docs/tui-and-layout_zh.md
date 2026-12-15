@@ -143,3 +143,11 @@ autoload -Uz add-zsh-hook
 _mouse_reporting_off() { printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l' }
 add-zsh-hook precmd _mouse_reporting_off
 ```
+
+### 图片预览（`agstew show`）
+
+子窗格无法显示图片：它们的输出经虚拟屏幕再由 TUI 重绘，内联图片转义序列（iTerm2、kitty、sixel）会被丢弃，且子窗格 PTY 不报告像素尺寸（`wezterm imgcat` 会提示 "no size information"）。在任意子窗格运行 `agstew show <文件>`，daemon 会让每个已连接的 TUI 弹出预览：居中覆盖层（约占屏幕 80%），标题为文件名，图片按比例缩放适配（不会放大，SVG 例外：按覆盖层像素尺寸渲染），底部显示 `Esc/q close · <协议>`。打开期间 `Esc`、`q` 或 `Ctrl-C` 关闭，其余按键和点击都被忽略；关闭时显式删除 kitty 图片并整屏重绘（同时清掉 iTerm2 / sixel 的像素）。终端窗口尺寸变化时重新适配。
+
+- 格式：`.png`、`.jpg`/`.jpeg`、`.gif`、`.webp`、`.svg`/`.svgz`。SVG 在进程内用 `resvg` 渲染到白底上，字体来自系统（`fontdb`），`sans-serif` / `serif` 优先映射到中文字体，中文可正常显示。
+- 图形协议（`ratatui-image`）在第一次显示图片时确定：`TERM_PROGRAM` 为 WezTerm / iTerm.app 等 → iTerm2；否则查询终端（kitty 图形协议、DA1 回复中的 sixel）以及字符格像素尺寸（`CSI 16 t`）；1 秒内无应答则回退为 unicode 半块字符。在 TUI 的环境中设置 `AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks` 可强制指定。
+- 之后才连接的 TUI 不会重放先前的请求；请求不会跨 daemon 重启保存。

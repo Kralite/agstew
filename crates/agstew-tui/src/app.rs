@@ -10,7 +10,7 @@ use crate::render::{
 use agstew_proto::{
     short_task_id,
     CardMoveTarget, CreateGroupParams, Notification, NotificationHandler, NotificationKind,
-    RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
+    ImageShow, RpcRequest, RpcResponse, ScreenSnapshot, SessionMoveTarget,
     SpawnTaskParams, TaskId, TaskRole, UpdateTaskParams, WorkGroupInfo,
 };
 use agstew_server::{append_log, install_panic_hook, LogFileKind, UdsClient};
@@ -30,7 +30,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::image_preview::{self, make_picker, ImageOverlay, PickerSource};
 use crate::term;
+use ratatui::layout::Rect;
+use ratatui_image::picker::Picker;
 
 pub mod headless;
 
@@ -77,6 +80,20 @@ pub struct TuiApp {
     /// Directory for the first WorkGroup, created once the restore dialog is answered without
     /// restoring anything (it is asked before a fresh daemon gets its default group).
     deferred_first_group: Option<String>,
+    /// `agstew show` preview on top of everything (see [`crate::image_preview`]).
+    image_overlay: Option<ImageOverlay>,
+    /// Last `ImageShow::seq` acted on; `None` until the first state (the request the daemon
+    /// holds when this TUI attaches is not shown).
+    image_seen_seq: Option<u64>,
+    /// How to get the image picker; it is made when the first image is shown.
+    picker_source: PickerSource,
+    picker: Option<Picker>,
+    /// Escape sequence to write before the next frame (kitty image deletion).
+    pending_raw_output: String,
+    /// The next frame must repaint every cell (an image was on screen).
+    needs_full_redraw: bool,
+    /// Screen size of the last frame.
+    last_screen: Option<Rect>,
 }
 
 impl TuiApp {
@@ -175,6 +192,13 @@ impl TuiApp {
             read_only,
             refused: Vec::new(),
             deferred_first_group,
+            image_overlay: None,
+            image_seen_seq: None,
+            picker_source: PickerSource::Halfblocks,
+            picker: None,
+            pending_raw_output: String::new(),
+            needs_full_redraw: false,
+            last_screen: None,
         })
     }
 
@@ -677,12 +701,13 @@ impl TuiApp {
     }
 
     async fn refresh_state_and_screens(&mut self) -> Result<()> {
-        if let Some(RpcResponse::State { groups, notifications_enabled }) =
+        if let Some(RpcResponse::State { groups, notifications_enabled, image_show }) =
             self.rpc(&RpcRequest::GetState { group_id: None }).await
         {
             self.groups = groups;
             // Follows a change made elsewhere (`agstew notify on|off`, another TUI).
             self.prefs.notifications_enabled = notifications_enabled;
+            self.take_image_show(image_show);
         }
         if self.groups.is_empty() {
             self.active_group_idx = 0;
@@ -3026,12 +3051,78 @@ impl TuiApp {
 
     /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
     fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+        if std::mem::take(&mut self.needs_full_redraw) {
+            terminal.clear()?;
+        }
+        let size = terminal.size()?;
+        let screen = Rect::new(0, 0, size.width, size.height);
+        self.last_screen = Some(screen);
+        if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
+            overlay.refit(picker, screen);
+        }
         let mut new_hit = HitMap::default();
-        terminal.draw(|f| {
+        // Taken out for the frame: the workspace view borrows `self` while the overlay's
+        // image state is updated by rendering.
+        let mut overlay = self.image_overlay.take();
+        let drawn = terminal.draw(|f| {
             new_hit = draw_workspace(f, &self.render_view());
-        })?;
+            if let Some(o) = overlay.as_mut() {
+                o.draw(f);
+            }
+        });
+        self.image_overlay = overlay;
+        drawn?;
         self.last_hit = new_hit;
         Ok(())
+    }
+
+    /// Escape sequences to write to the real terminal before the next frame.
+    fn take_raw_output(&mut self) -> String {
+        std::mem::take(&mut self.pending_raw_output)
+    }
+
+    /// Open the overlay for a new `agstew show` request (see `image_seen_seq`).
+    fn take_image_show(&mut self, show: Option<ImageShow>) {
+        let seq = show.as_ref().map_or(0, |s| s.seq);
+        let Some(seen) = self.image_seen_seq else {
+            self.image_seen_seq = Some(seq);
+            return;
+        };
+        let Some(show) = show.filter(|s| s.seq > seen) else { return };
+        self.image_seen_seq = Some(show.seq);
+        self.open_image(PathBuf::from(show.path));
+    }
+
+    /// Show `path` in the overlay (replacing the one already open).
+    fn open_image(&mut self, path: PathBuf) {
+        self.close_image();
+        let source = self.picker_source;
+        let picker = self.picker.get_or_insert_with(|| make_picker(source));
+        let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
+        let screen = self.last_screen.unwrap_or(Rect::new(0, 0, w, h));
+        let overlay = ImageOverlay::open(picker, path, screen);
+        append_log(
+            &self.socket_path,
+            LogFileKind::Tui,
+            "INFO",
+            &format!(
+                "image preview {} via {}",
+                overlay.path.display(),
+                image_preview::protocol_name(overlay.protocol)
+            ),
+        );
+        self.image_overlay = Some(overlay);
+        self.needs_full_redraw = true;
+    }
+
+    /// Close the overlay and wipe the image from the terminal.
+    fn close_image(&mut self) {
+        if let Some(o) = self.image_overlay.take() {
+            if let Some(id) = o.kitty_image_id() {
+                self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
+            }
+            self.needs_full_redraw = true;
+        }
     }
 
     /// Refresh daemon state + screens, surfacing failures in the status bar instead of aborting.
@@ -3050,6 +3141,24 @@ impl TuiApp {
     /// Route one terminal input event. Returns `true` when the caller should force a refresh
     /// on the next tick (e.g. after a terminal resize).
     async fn dispatch_event(&mut self, ev: Event) -> bool {
+        if self.image_overlay.is_some() {
+            match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    if matches!(k.code, KeyCode::Esc | KeyCode::Char('q'))
+                        || (k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL)
+                    {
+                        self.close_image();
+                    }
+                    return false;
+                }
+                Event::Resize(_, _) => {
+                    self.needs_full_redraw = true;
+                    return true;
+                }
+                // Everything else (mouse, paste, focus) is swallowed while the preview is open.
+                _ => return false,
+            }
+        }
         match ev {
             Event::Key(k) => {
                 if let Err(err) = self.handle_key(k).await {
@@ -3164,6 +3273,7 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
 
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
+    app.picker_source = PickerSource::Query;
 
     let tick_rate = Duration::from_millis(40);
     let mut last_refresh = Instant::now() - tick_rate;
@@ -3194,6 +3304,12 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
             last_refresh = Instant::now();
         }
 
+        let raw = app.take_raw_output();
+        if !raw.is_empty() {
+            use std::io::Write as _;
+            terminal.backend_mut().write_all(raw.as_bytes())?;
+            std::io::Write::flush(terminal.backend_mut())?;
+        }
         app.draw_frame(&mut terminal)?;
 
         if event::poll(Duration::from_millis(16))? && app.dispatch_event(event::read()?).await {
