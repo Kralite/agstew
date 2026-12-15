@@ -51,6 +51,48 @@ pub fn default_settings_path() -> PathBuf {
     agstew_core::agents::submit::default_home_dir().join(".agstew").join("settings.json")
 }
 
+/// What a connect attempt says about the socket file at a path.
+#[derive(Debug)]
+pub enum SocketProbe {
+    /// A daemon accepted the connection.
+    Live,
+    /// Nothing serves the path: no file (`NotFound`) or a leftover file nobody listens on
+    /// (`ConnectionRefused`). Only this case may remove the file and start a daemon.
+    Stale(std::io::ErrorKind),
+    /// Any other error (`EPERM` / `EACCES` from a sandbox or file mode, ...): the socket may well
+    /// belong to a running daemon, so it must be neither removed nor replaced.
+    Blocked(std::io::Error),
+}
+
+/// Classify a connect error: only `NotFound` and `ConnectionRefused` prove a socket stale.
+pub fn classify_connect_error(err: std::io::Error) -> SocketProbe {
+    match err.kind() {
+        kind @ (std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            SocketProbe::Stale(kind)
+        }
+        _ => SocketProbe::Blocked(err),
+    }
+}
+
+/// Try to connect to `socket_path` once (blocking, returns at once for a local socket).
+pub fn probe_socket(socket_path: &Path) -> SocketProbe {
+    match std::os::unix::net::UnixStream::connect(socket_path) {
+        Ok(_) => SocketProbe::Live,
+        Err(err) => classify_connect_error(err),
+    }
+}
+
+/// The error to show when the socket exists but may not be reached.
+pub fn blocked_socket_error(socket_path: &Path, err: &std::io::Error) -> anyhow::Error {
+    anyhow!(
+        "cannot reach the agstew daemon socket at {}: {err}. The socket was left alone and no \
+         new daemon was started. If this command runs inside a sandbox (e.g. a Codex CLI \
+         session), the sandbox is probably blocking access to the socket: allow `agstew` to \
+         run outside it, or check the socket's permissions.",
+        socket_path.display()
+    )
+}
+
 /// Run the daemon; with `resume`, first rebuild state (and re-attach PTYs) from a live-restart
 /// hand-off file written by the previous daemon process. With `settings_file` (the real
 /// daemon), settings are read from it at start and written to it on every change, and the
@@ -67,10 +109,13 @@ pub async fn run_uds_daemon_with_resume(
     }
 
     if socket_path.exists() {
-        if UnixStream::connect(&socket_path).await.is_ok() {
-            return Ok(());
+        match probe_socket(&socket_path) {
+            SocketProbe::Live => return Ok(()),
+            SocketProbe::Stale(_) => {
+                let _ = std::fs::remove_file(&socket_path);
+            }
+            SocketProbe::Blocked(err) => return Err(blocked_socket_error(&socket_path, &err)),
         }
-        let _ = std::fs::remove_file(&socket_path);
     }
 
     let listener = UnixListener::bind(&socket_path)
@@ -192,6 +237,20 @@ pub async fn run_uds_daemon_with_resume(
             loop {
                 tick.tick().await;
                 eng.poll_status_events();
+            }
+        });
+    }
+    // Codex stewards: wake them with `codex queue` on their mailbox events.
+    {
+        let eng = Arc::clone(&engine);
+        let mut rx = engine.subscribe_events();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(msg) => eng.codex_wake_on_event(&msg),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
     }
@@ -843,5 +902,81 @@ impl UdsClient {
             }
         }
         Err(anyhow!(WATCH_INTERRUPTED))
+    }
+}
+
+#[cfg(test)]
+mod socket_probe_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agstew-probe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_missing_or_refused_sockets_are_stale() {
+        assert!(matches!(classify_connect_error(Error::from(ErrorKind::NotFound)), SocketProbe::Stale(ErrorKind::NotFound)));
+        assert!(matches!(
+            classify_connect_error(Error::from(ErrorKind::ConnectionRefused)),
+            SocketProbe::Stale(ErrorKind::ConnectionRefused)
+        ));
+        // EPERM (macOS sandbox) and EACCES both map to PermissionDenied.
+        for errno in [1 /* EPERM */, 13 /* EACCES */] {
+            let err = Error::from_raw_os_error(errno);
+            assert!(matches!(classify_connect_error(err), SocketProbe::Blocked(_)), "errno {errno}");
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::Other, ErrorKind::AddrNotAvailable] {
+            assert!(matches!(classify_connect_error(Error::from(kind)), SocketProbe::Blocked(_)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn probe_tells_live_stale_and_blocked_sockets_apart() {
+        let dir = scratch("states");
+        let sock = dir.join("d.sock");
+        assert!(matches!(probe_socket(&sock), SocketProbe::Stale(ErrorKind::NotFound)));
+
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(matches!(probe_socket(&sock), SocketProbe::Live));
+        drop(listener); // the file stays behind, nobody listens: stale
+        assert!(sock.exists());
+        assert!(matches!(probe_socket(&sock), SocketProbe::Stale(ErrorKind::ConnectionRefused)));
+
+        // A live socket that may not be reached (no search permission on its directory).
+        std::fs::remove_file(&sock).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let probe = probe_socket(&sock);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        match probe {
+            SocketProbe::Blocked(err) => {
+                assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+                let msg = format!("{:#}", blocked_socket_error(&sock, &err));
+                assert!(msg.contains("sandbox") && msg.contains("left alone"), "{msg}");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon itself refuses to start over a socket it may not reach, and keeps the file.
+    #[tokio::test]
+    async fn daemon_start_leaves_an_unreachable_socket_alone() {
+        let dir = scratch("daemon");
+        let sock = dir.join("d.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = run_uds_daemon_with_resume(sock.clone(), None, None).await;
+        let exists = sock.exists();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = res.expect_err("must refuse an unreachable socket");
+        assert!(format!("{err:#}").contains("sandbox"), "{err:#}");
+        assert!(exists, "the socket file must not be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

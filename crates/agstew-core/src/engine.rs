@@ -1,4 +1,5 @@
 use crate::agents::{
+    codex_wake,
     submit::{default_home_dir, encode_key_spec_to_frames},
     AgentRegistry, TaskSessionEnv,
 };
@@ -74,6 +75,9 @@ struct TaskRecord {
     info: TaskInfo,
     mailbox: Vec<MailboxMessage>,
     mailbox_waiters: usize,
+    /// When a `codex queue` wake was last pushed to this (Codex steward) task and not yet
+    /// consumed by reading its mailbox; `0`: none pending (see `codex_wake_on_event`).
+    codex_wake_pending_ms: u64,
     explicit_quiet_status_at_ms: u64,
     pty: Option<Arc<PtySession>>,
     /// Process that registered `info.agent_id` from inside the pane (in-pane shim). `None` for
@@ -252,6 +256,9 @@ pub struct StewardEngine {
     /// Asks the reboot-snapshot writer to save now (a task / WorkGroup was closed).
     persist: Notify,
 }
+
+/// A pushed codex wake not consumed after this long no longer holds back the next one.
+pub const CODEX_WAKE_STALE_MS: u64 = 10 * 60 * 1000;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1158,6 +1165,7 @@ impl StewardEngine {
                 info: steward_info,
                 mailbox: Vec::new(),
                 mailbox_waiters: 0,
+                codex_wake_pending_ms: 0,
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
@@ -1377,6 +1385,7 @@ impl StewardEngine {
                 info: task_info.clone(),
                 mailbox: Vec::new(),
                 mailbox_waiters: 0,
+                codex_wake_pending_ms: 0,
                 explicit_quiet_status_at_ms: 0,
                 pty: Some(pty),
                 agent_pid: None,
@@ -1879,8 +1888,114 @@ impl StewardEngine {
                 }
             }
         }
+        if mark_read {
+            rec.codex_wake_pending_ms = 0;
+        }
         rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
         Ok(out)
+    }
+
+    /// Wake a Codex steward for the mailbox event `msg` by pushing one `[agstew event]` line
+    /// into its thread with `codex queue` (the Codex counterpart of Claude Code's `Monitor` on
+    /// `agstew watch`). Called by the daemon for every event; it never blocks: the queue call
+    /// runs on its own thread, time-boxed.
+    ///
+    /// Only for a live steward whose foreground agent is `codex` and whose thread id agstew
+    /// knows, that is not already blocked in `agstew wait` (that wait delivers the event).
+    /// Coalesced: while an earlier push has not been consumed (the task has not read its
+    /// mailbox since; at most [`CODEX_WAKE_STALE_MS`]) no further wake is pushed, so several
+    /// events cause one turn. When the installed codex cannot queue or the call fails, nothing
+    /// else happens (the event stays in the mailbox) and the daemon log says why.
+    pub fn codex_wake_on_event(self: &Arc<Self>, msg: &MailboxMessage) {
+        if !codex_wake::wake_enabled_by_env() {
+            return;
+        }
+        let now = now_ms();
+        let (thread, cwd) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = guard.tasks.get_mut(&msg.to_task_id) else {
+                return;
+            };
+            if rec.info.role != TaskRole::Steward
+                || rec.info.exit_code.is_some()
+                || rec.pty.is_none()
+                || rec.active_agent_id().as_deref() != Some("codex")
+                || rec.mailbox_waiters > 0
+                || !rec.mailbox.iter().any(|m| m.seq == msg.seq && !m.read)
+            {
+                return;
+            }
+            let Some(sess) = rec.info.agent_session.as_ref().filter(|s| s.agent == "codex") else {
+                drop(guard);
+                append_log(
+                    &self.socket_path,
+                    LogFileKind::Daemon,
+                    "INFO",
+                    &format!(
+                        "codex wake for {}: thread id not known yet (the steward has not run an agstew command); event left in the mailbox",
+                        msg.to_task_id
+                    ),
+                );
+                return;
+            };
+            if rec.codex_wake_pending_ms != 0
+                && now.saturating_sub(rec.codex_wake_pending_ms) < CODEX_WAKE_STALE_MS
+            {
+                return;
+            }
+            rec.codex_wake_pending_ms = now;
+            (sess.id.clone(), rec.info.cwd.clone())
+        };
+        let engine = Arc::clone(self);
+        let text = codex_wake::wake_message(msg);
+        let task_id = msg.to_task_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("codex-wake".into())
+            .spawn(move || engine.run_codex_wake(&task_id, now, &thread, &cwd, &text));
+        if spawned.is_err() {
+            self.clear_codex_wake(&msg.to_task_id, now);
+        }
+    }
+
+    fn clear_codex_wake(&self, task_id: &str, stamp: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.tasks.get_mut(task_id) {
+            if rec.codex_wake_pending_ms == stamp {
+                rec.codex_wake_pending_ms = 0;
+            }
+        }
+    }
+
+    fn run_codex_wake(&self, task_id: &str, stamp: u64, thread: &str, cwd: &str, text: &str) {
+        let log = |level: &str, m: String| append_log(&self.socket_path, LogFileKind::Daemon, level, &m);
+        let fail = |why: String| {
+            self.clear_codex_wake(task_id, stamp);
+            log(
+                "WARN",
+                format!("codex wake for {task_id} not sent ({why}); the event stays in the mailbox (`agstew inbox` / `agstew wait`)"),
+            );
+        };
+        let Some(bin) = codex_wake::real_codex_binary() else {
+            return fail("no `codex` binary on PATH".into());
+        };
+        if !codex_wake::queue_supported() {
+            return fail(format!("{} has no `queue` subcommand", bin.display()));
+        }
+        let cmd = codex_wake::queue_command(&bin, thread, text, Some(Path::new(cwd)));
+        match codex_wake::run_with_timeout(cmd, codex_wake::QUEUE_TIMEOUT) {
+            Some(out) if out.status.success() => log(
+                "INFO",
+                format!("codex wake queued for {task_id} (thread {thread}): {text}"),
+            ),
+            Some(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).replace('\n', " ");
+                fail(format!("`codex queue` exited with {}: {}", out.status, err.trim()))
+            }
+            None => fail(format!(
+                "`codex queue` did not finish within {}s or could not start",
+                codex_wake::QUEUE_TIMEOUT.as_secs()
+            )),
+        }
     }
 
     pub fn mark_message_read(&self, task_id: &str, seq: u64) {
@@ -1891,6 +2006,7 @@ impl StewardEngine {
                     m.read = true;
                 }
             }
+            rec.codex_wake_pending_ms = 0;
             rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
         }
     }
@@ -2015,6 +2131,7 @@ impl StewardEngine {
                                 drained.push(m.clone());
                             }
                         }
+                        rec.codex_wake_pending_ms = 0;
                         rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
                         break 'scan Some(drained);
                     }
@@ -2037,6 +2154,7 @@ impl StewardEngine {
                     }
                     rec.info.unread_count = rec.mailbox.iter().filter(|m| !m.read).count();
                     if !matched.is_empty() {
+                        rec.codex_wake_pending_ms = 0;
                         break 'scan Some(matched);
                     }
                 }
@@ -2549,6 +2667,7 @@ impl StewardEngine {
                     info: t.info,
                     mailbox: t.mailbox,
                     mailbox_waiters: 0,
+                codex_wake_pending_ms: 0,
                     explicit_quiet_status_at_ms: t.explicit_quiet_status_at_ms,
                     pty,
                     agent_pid: t.agent_pid,

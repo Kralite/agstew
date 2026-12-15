@@ -23,6 +23,14 @@
 - **单次退出唤醒 `agstew wait --any`（适配 Antigravity `agy` Background Task）**
   - `agy` 通过 `run_command`（设 `WaitMsBeforeAsync: 500`）将 `agstew wait --any` 挂入后台任务栏并正常结束当前回合；任一事件到达时命令打印纯文本并 `exit 0`，直接触发 `agy` 的 **Reactive Wakeup** 自动唤醒（处理完后若仍有活跃子任务再续挂一条即可）。
   - 子任务遇到阻塞需要请示主任务时，执行 `agstew report --status blocked "<问题>"` 后同样执行 `agstew wait` 挂起；主任务调用 `agstew reply <task-id> "<批复>"` 即通过纯信箱直接唤醒子任务。
+- **通过 `codex queue` 推送唤醒（适配 Codex 主任务）**
+  - Codex 没有 `Monitor`：后台命令不会唤醒模型，钩子也无法开启新回合。自 codex-cli 0.177 起（已在 0.177.4 上验证），`codex queue --thread <id> --message <text>` 可以做到：线程已加载且空闲时约 2 秒内以该消息开启新回合，忙碌时则在之后作为独立回合运行。Daemon 向一个存活的、前台 Agent 为 `codex` 且已知线程 ID 的主任务投递信箱事件（`report`、`exited`、`status idle`、`reply`）时，会以一行以 `[agstew event]` 开头的消息调用该命令（发送方、事件类型、状态、正文前 120 个字符，以及"运行 `agstew inbox` 和 `agstew status`"）。此时主任务指南写明：会话开始时先运行一次 `agstew status`（让 agstew 得知 `CODEX_THREAD_ID`），派出子任务后正常结束回合，不要运行 `agstew wait` / `agstew watch` 或轮询，收到 `[agstew event]` 消息时运行 `agstew inbox` 和 `agstew status`。
+  - **合并唤醒**：推送一次后，在该主任务读取信箱（`agstew inbox`、`wait`、`watch`）之前或 10 分钟内不再推送，多条汇报只触发一个回合。主任务自己正阻塞在 `agstew wait` / `watch` 中时不推送（由该调用投递事件）。
+  - **真实二进制、无覆盖参数**：Daemon 运行其 `PATH` 上第一个不是 agstew Shim 的 `codex`（设置 `CODEX_HOME` 的包装脚本按原样使用），只带 `queue --thread --message`：不加 `-c`（有配置覆盖时 codex 拒绝排队，这也是 `queue` 成为窗格 Shim 透传子命令的原因），也从不加 `--resume`。调用在独立线程中运行，15 秒后被终止；Daemon 从不等待它。
+  - **仅在支持时启用，否则行为不变**：`codex queue --help` 必须描述 `--thread` 与 `--message`（旧版 codex 会以退出码 0 打印主帮助）；结果按二进制缓存 10 分钟。不支持时，或 Daemon 环境中设置了 `AGSTEW_CODEX_QUEUE_WAKE=0` 时，主任务指南保留 `agstew wait --any --timeout 300`，也不推送。线程 ID 尚未得知或调用失败（非 0 退出、超时）时，事件照常留在信箱中，`~/.agstew/logs/daemon.log` 记录原因（`codex wake for <task> not sent (...)`）；失败的推送不会阻止下一次推送。
+  - **仅限主任务**：Codex 子任务仍用 `agstew report --status blocked` + `agstew wait`（批复通过信箱送达正在等待的子任务；停在输入提示处的子任务则像以前一样由 agstew 键入）。
+  - **Codex 沙箱与 agstew socket**：Codex 默认的 `workspace-write` 沙箱（无网络）下，无论 socket 放在哪里，连接 agstew socket 都会因 `EPERM` 失败，Codex 主任务既无法上报线程 ID，也读不了信箱。范围最小的解法（已在 0.177.4 上验证）是在 `$CODEX_HOME/rules/default.rules` 中加一行：`prefix_rule(pattern=["agstew"], decision="allow")`。此后以 `agstew` 开头的命令在沙箱外运行且无需逐次批准（`agstew` 本就能让 daemon 运行任意命令，因此没有扩大能力范围），其余命令仍在沙箱中。Codex 只对“纯”命令应用该规则：单个 `agstew ...` 调用，或用 `&&` 串起的多个调用，不带管道，引号内不含 `\"` 转义。其他写法仍在沙箱中运行，并以 `cannot reach the agstew daemon socket` 报错（绝不会删除 socket 或另起 daemon）。Codex 指南的最后一条写明了这一点。关闭沙箱或开启 `sandbox_workspace_write.network_access` 同样可行，但放开的远不止 agstew。
+  - 已知限制：最后一个客户端（TUI）离开约 60 秒后 Codex 会卸载线程，此时排队的消息要等线程再次加载才会运行（agstew 从不传 `--resume`）。空闲线程自动开启回合是 0.177.4 上观察到的行为，Codex 未在文档中说明。
 - **轻量纯文本巡检**
   - 首选结构化状态：`agstew status` 与 `agstew inbox`（几十字节级纯文本）。
   - 兜底尾部日志：`agstew logs <task-id> --tail 30`（读取剥离 ANSI 转义序列后的干净纯文本，适合不会主动调 `report` 的普通 Shell 构建/测试任务）。
@@ -132,7 +140,7 @@ id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以�
 |---|---|---|---|
 | `claude` | `claude` | `Monitor` 工具后台流式运行 `agstew watch` | 窗格 Shim 自动追加 `--append-system-prompt "<guide>"` 以及 `--settings` 钩子（SessionStart；Main 另有每轮 `UserPromptSubmit` 提醒） |
 | `agy` | `agy` | Background Task (`WaitMsBeforeAsync: 500`) 运行 `agstew wait --any` | 条件 `SessionStart` 钩子注入隐藏 `systemMessage` + 窗格 Shim 补充 `--add-dir ~/.agstew` |
-| `codex` | `codex` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 自动追加 `-c developer_instructions="<guide>"` |
+| `codex` | `codex` | 主任务：通过 `codex queue` 推送 `[agstew event]` 消息（codex-cli ≥ 0.177）；否则及子任务：`agstew wait --any` / `agstew inbox` | 窗格 Shim 自动追加 `-c developer_instructions="<guide>"` |
 | `opencode` | `opencode` | `agstew wait --any` / `agstew inbox` | 窗格 Shim 动态生成 `~/.agstew/context/<task>-opencode.md` 并无损合并至 `OPENCODE_CONFIG_CONTENT` 的 `"instructions"`（Main 另加每轮提醒 `"plugin"`） |
 
 **Main 的每轮派子任务提醒**（`delegation_reminder`，见 §1）：各 Agent 的支持情况。

@@ -609,6 +609,7 @@ impl StewardEngine {
                 info,
                 mailbox: t.mailbox.clone(),
                 mailbox_waiters: 0,
+                codex_wake_pending_ms: 0,
                 explicit_quiet_status_at_ms: now_ms(),
                 pty: Some(pty),
                 agent_pid: None,

@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod codex_wake;
 pub mod custom;
 pub mod opencode;
 pub mod submit;

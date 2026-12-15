@@ -24,6 +24,13 @@
 //!     (`<text>` is drawn as `>> <text>` so it is distinguishable from the SUBMIT echo).
 //!   - `@spam <n>`         print n numbered lines (scrollback tests).
 //!   - `@print <text>`, `@sleep <ms>`, `@exit <code>`.
+//! * **`codex queue`** – `codex queue --thread <id> --message <text>` (codex-cli >= 0.177) as a
+//!   separate process: each call is appended to `$AGSTEW_E2E_RECORD_DIR/codex-queue.jsonl` (argv,
+//!   shim guard) and, when accepted, dropped into `codex-queue/<thread>/`, where the running fake
+//!   codex with that thread id picks it up as a new turn (`WAKE via=queue: <message>`), like the
+//!   real one starting a turn for a queued message. `$AGSTEW_E2E_CODEX_QUEUE` picks the installed
+//!   codex: unset = an older codex without the subcommand (`queue --help` prints the main help),
+//!   `ok` = queue works, `fail` = `queue --help` works but every queue call exits 1.
 //!
 //! Every observable step prints a `[fake:<id>] ...` marker which tests read via `agstew logs`.
 
@@ -148,7 +155,64 @@ fn initial_prompt(args: &[String]) -> Option<String> {
     positional
 }
 
+/// `codex queue ...` (see the module docs).
+fn codex_queue(args: &[String]) -> i32 {
+    let mode = std::env::var("AGSTEW_E2E_CODEX_QUEUE").unwrap_or_default();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        if mode.is_empty() {
+            // An older codex takes `queue` for a prompt and prints its main help.
+            println!("Usage: codex [OPTIONS] [PROMPT]");
+        } else {
+            println!("Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>");
+        }
+        return 0;
+    }
+    let after = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let (thread, message) = (after("--thread").unwrap_or_default(), after("--message").unwrap_or_default());
+    let Ok(dir) = std::env::var("AGSTEW_E2E_RECORD_DIR") else {
+        return 2;
+    };
+    let rec = serde_json::json!({
+        "args": args,
+        "thread": thread,
+        "message": message,
+        "mode": mode,
+        "shim_guard": std::env::var("AGSTEW_SHIM_INJECTED_CODEX").ok(),
+        "task_id": std::env::var("AGSTEW_TASK_ID").ok(),
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::path::Path::new(&dir).join("codex-queue.jsonl"))
+    {
+        let _ = writeln!(f, "{rec}");
+    }
+    match mode.as_str() {
+        "ok" => {
+            let qdir = std::path::Path::new(&dir).join("codex-queue").join(&thread);
+            let _ = std::fs::create_dir_all(&qdir);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = qdir.join(format!(".{nanos}.tmp"));
+            let _ = std::fs::write(&tmp, &message);
+            let _ = std::fs::rename(&tmp, qdir.join(format!("{nanos:024}.msg")));
+            println!("queued");
+            0
+        }
+        "fail" => {
+            eprintln!("Error: fake codex queue failure");
+            1
+        }
+        _ => 2,
+    }
+}
+
 pub fn run(agent: &str, args: &[String]) -> i32 {
+    if agent == "codex" && args.first().map(String::as_str) == Some("queue") {
+        return codex_queue(args);
+    }
     record_invocation(agent, args);
     let tag = format!("[fake:{agent}]");
     // Like the real agent: the commands it runs (tool calls) see its session id.
@@ -214,6 +278,9 @@ pub fn run(agent: &str, args: &[String]) -> i32 {
     };
     if let Some(id) = &session {
         me.say(&format!("SESSION {id}"));
+        if agent == "codex" {
+            watch_codex_queue(id, me.tx.clone());
+        }
     }
     me.say(&format!(
         "READY task={} role={} parent={}",
@@ -226,6 +293,33 @@ pub fn run(agent: &str, args: &[String]) -> i32 {
         me.run_turn(&p);
     }
     me.event_loop(rx)
+}
+
+/// Messages `codex queue` left for thread `id` become wakeups (new turns), oldest first.
+fn watch_codex_queue(id: &str, tx: Sender<Ev>) {
+    let Ok(dir) = std::env::var("AGSTEW_E2E_RECORD_DIR") else {
+        return;
+    };
+    let qdir = std::path::Path::new(&dir).join("codex-queue").join(id);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let Ok(rd) = std::fs::read_dir(&qdir) else {
+            continue;
+        };
+        let mut files: Vec<_> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "msg"))
+            .collect();
+        files.sort();
+        for f in files {
+            let payload = std::fs::read_to_string(&f).unwrap_or_default();
+            let _ = std::fs::remove_file(&f);
+            if tx.send(Ev::Wake { via: "queue", payload }).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 impl Agent {

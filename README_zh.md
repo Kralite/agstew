@@ -47,7 +47,7 @@ Daemon（Socket：~/.agstew/agstew.sock）
 
 在本文开头的截图中，每个标签页是一个工作组，每张卡片是一个任务，`Sessions` 区中的每个窗格是一个会话；[会话与布局](#会话与布局)一节的会话页布局浮窗展示了一个工作组的各个会话页。
 
-- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。Daemon 停止后所有会话随之结束；下次启动时会询问是否恢复这些工作组（`agstew resume`，TUI 会弹出询问），除非用 `agstew stop --discard` 停止。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
+- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动：遗留的、无人监听的 socket 文件会被替换；但如果命令无权访问 socket（权限被拒，例如 Agent 外层的沙箱拦截），socket 保持不动，命令直接报错，不会另起第二个 daemon。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。Daemon 停止后所有会话随之结束；下次启动时会询问是否恢复这些工作组（`agstew resume`，TUI 会弹出询问），除非用 `agstew stop --discard` 停止。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
 - **工作组（WorkGroup）**——一个工作单元，在 TUI 中显示为一个标签页。工作组包含一个 Main 任务、任意多个子任务，拥有自己的卡片顺序和会话布局；工作组有自己的 ID（`g1`、`g2`……），其中的任务从 `t1` 开始编号。它没有固定目录，而是跟随 Main 终端的实时工作目录，新建的子任务和 Worktree 都从该目录开始。关闭 Main 任务即关闭整个工作组。
 - **任务（Task）**——工作组内的一个执行单元，显示为一张卡片。第一个任务 `t1` 是 **Main**（角色 `steward`）；其余任务都是子任务（角色 `worker`），各有一个接收其汇报的父任务。子任务可以继续派生子任务，因此任务构成一棵树；任务关闭时，它的子任务会挂到最近的仍存活的祖先任务下。任务 ID 按工作组划分（`g2.t3`，短格式 `t3`）。任务具有标题、状态（`running`、`idle`、`blocked`、`done`、`exited`）、摘要、Agent 标签、工作目录、可选的 Worktree 和一个信箱。
 - **会话（Session）**——任务的实时终端：一个运行 Shell、Agent 或命令的原生 PTY，带有屏幕内容、5000 行回滚缓冲，以及供 `agstew logs` 读取的纯文本日志环。每个任务恰好有一个会话，无论是否显示在屏幕上都持续运行。任务被 **Pin**（固定为一列或一个分屏窗格）或被**预览**（点击未 Pin 的卡片时打开的唯一临时窗格 `🔍 Preview`）时，其会话以窗格形式显示在下半区。
@@ -120,7 +120,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 ### Agent 间协同
 
 - **汇报**：`agstew report [-s working|blocked|done] "<消息>"` 写入父任务信箱；`agstew card --summary` 只更新卡片，不唤醒任何任务。
-- **唤醒**：`agstew watch` 为每个事件输出一行（供 Claude Code 的 `Monitor` 使用；被监视的子任务全部结束后自动退出）；`agstew wait --any` 阻塞到下一个事件（供 `agy` 的 Background Task 使用）。`done` 汇报会等子任务的输出停止后才送达，避免 Main 在子任务回答尚未写完时就开始总结。
+- **唤醒**：`agstew watch` 为每个事件输出一行（供 Claude Code 的 `Monitor` 使用；被监视的子任务全部结束后自动退出）；`agstew wait --any` 阻塞到下一个事件（供 `agy` 的 Background Task 使用）；Codex 主任务由 Daemon 通过 `codex queue` 向其会话推送的 `[agstew event]` 消息唤醒（需 codex-cli 0.177 或更新版本，否则使用 `agstew wait --any`）。`done` 汇报会等子任务的输出停止后才送达，避免 Main 在子任务回答尚未写完时就开始总结。
 - **答复与追加指令**：`agstew reply <id> "<消息>"` 通过信箱答复阻塞中的子任务；`agstew send <id> "<文本>"` 向运行中的任务输入文本，并按该 Agent 配置的提交键提交（从其快捷键配置中读取，例如 `cmd+enter`）。
 - **查看**：`agstew status`（每个任务的状态、`alive`、`waiting_mailbox`）、`agstew inbox`（未读消息）、`agstew logs <id> --tail N`（剥离 ANSI 的输出）。
 - **兜底机制**：子任务持续输出 10 秒以上、未汇报就安静下来时会产生 `event=status status=idle` 事件（单个字节、一小段输出或周期性刷新不会）；对 Agent 子任务执行 `agstew send` 时会附加一行“完成后汇报”的提醒。
@@ -175,7 +175,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 |---|---|---|---|
 | `claude` | `Monitor` 流式读取 `agstew watch` | 窗格 Shim 追加 `--append-system-prompt` | `--resume <会话 ID>` |
 | `agy` | Background Task 挂起 `agstew wait --any` | `SessionStart` 钩子 | `--conversation <id>` |
-| `codex` | `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` | `codex resume <id>` |
+| `codex` | Main：`codex queue` 推送（≥ 0.177），否则 `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` | `codex resume <id>` |
 | `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` 中的 instructions | 带任务上下文重新启动 |
 | 自定义 | — | `~/.agstew/agents/<id>.json` | `resume_args` + `session_id_env`，否则重新启动 |
 
