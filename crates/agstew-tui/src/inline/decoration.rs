@@ -4,7 +4,7 @@
 //! [`Placement`]s for the frame and the rectangles covered by popups, and
 //! - blanks the whole rectangle (the marker text under it never shows), then draws the picture
 //!   from its top-left corner, or a one-line notice while it loads or when it failed;
-//! - prepares each picture once per (file, mtime, cells) on a worker thread: the plugin's
+//! - prepares each picture once per (file, mtime, cells, background) on a worker thread: the plugin's
 //!   `transform` (asked for the rectangle's real pixel size: cells x the terminal's cell size,
 //!   HiDPI included) or a native decode ([`crate::image_load`]), a high-quality scale-down (never
 //!   up) to fit, padding to whole cells (so ratatui-image never rescales it), and the encoded
@@ -53,6 +53,10 @@ pub struct Placement {
     pub plugin: String,
     pub path: PathBuf,
     pub transform: Option<TransformSpec>,
+    /// Background the picture is composited over (`None`: its own transparency).
+    pub bg: Option<[u8; 3]>,
+    /// Show this one-line notice (badge) instead of the picture; `path` is not read.
+    pub notice: Option<String>,
 }
 
 impl Placement {
@@ -65,6 +69,7 @@ impl Placement {
         plugin: String,
         path: PathBuf,
         transform: Option<TransformSpec>,
+        bg: Option<[u8; 3]>,
     ) -> Self {
         let abs = |a: CellArea| Rect { x: origin.x + a.col, y: origin.y + a.row, width: a.width, height: a.height };
         Self {
@@ -73,7 +78,15 @@ impl Placement {
             plugin,
             path,
             transform,
+            bg,
+            notice: None,
         }
+    }
+
+    /// The same area showing a notice instead of a picture.
+    pub fn with_notice(mut self, text: String) -> Self {
+        self.notice = Some(text);
+        self
     }
 }
 
@@ -83,6 +96,7 @@ struct Key {
     mtime: Option<SystemTime>,
     cols: u16,
     rows: u16,
+    bg: Option<[u8; 3]>,
 }
 
 /// A picture fitted into a box of cells.
@@ -134,13 +148,14 @@ fn prepare(
     picker: &Picker,
     path: &Path,
     transform: Option<TransformSpec>,
+    bg: Option<[u8; 3]>,
     cells: (u16, u16),
     kitty_id: Option<u32>,
 ) -> Result<(Protocol, PrepareStats), String> {
     let cell_px = picker.font_size();
     let bpx = box_px(cells, cell_px);
     let transforms: Vec<TransformSpec> = transform.into_iter().collect();
-    let (img, times) = image_load::load_timed(path, &transforms, bpx).map_err(|e| format!("{e:#}"))?;
+    let (img, times) = image_load::load_timed(path, &transforms, bpx, bg).map_err(|e| format!("{e:#}"))?;
     let source_px = img.dimensions();
     let t0 = Instant::now();
     let f = fit(source_px, cells, cell_px);
@@ -306,7 +321,7 @@ impl ImageDecorator {
         let picker = self.picker.clone();
         let started = Instant::now();
         std::thread::spawn(move || {
-            let result = prepare(&picker, &key.path, transform, (key.cols, key.rows), kitty_id);
+            let result = prepare(&picker, &key.path, transform, key.bg, (key.cols, key.rows), kitty_id);
             let _ = tx.send(Done { key, result, kitty_id, started });
         });
     }
@@ -368,6 +383,11 @@ impl ImageDecorator {
             }
             // The marker and the placeholder never show through.
             f.render_widget(Clear, cover);
+            if let Some(text) = &p.notice {
+                badge(f, rect, &format!("{}: {text}", p.plugin));
+                now_noticed.insert(rect);
+                continue;
+            }
             let mtime = match std::fs::metadata(&p.path) {
                 Ok(m) if m.is_file() => m.modified().ok(),
                 _ => {
@@ -376,7 +396,7 @@ impl ImageDecorator {
                     continue;
                 }
             };
-            let key = Key { path: p.path.clone(), mtime, cols: rect.width, rows: rect.height };
+            let key = Key { path: p.path.clone(), mtime, cols: rect.width, rows: rect.height, bg: p.bg };
             let frame_no = self.frame_no;
             if !self.entries.contains_key(&key) {
                 self.request(key.clone(), p.transform.clone());
@@ -487,6 +507,8 @@ mod tests {
             plugin: "p".into(),
             path: p.clone(),
             transform: None,
+            bg: None,
+            notice: None,
         };
         settle(&mut d, &mut t, std::slice::from_ref(&place));
         assert!(d.showing());
@@ -521,7 +543,7 @@ mod tests {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Iterm2);
         let mut d = ImageDecorator::new(picker);
-        let at = |y| Placement { rect: Rect::new(0, y, 10, 3), picture: Rect::new(0, y, 10, 3), plugin: "p".into(), path: p.clone(), transform: None };
+        let at = |y| Placement { rect: Rect::new(0, y, 10, 3), picture: Rect::new(0, y, 10, 3), plugin: "p".into(), path: p.clone(), transform: None, bg: None, notice: None };
         let first = settle(&mut d, &mut t, &[at(1)]);
         assert!(!first.needs_clear, "nothing shown before");
         assert!(!draw(&mut d, &mut t, &[at(1)], &[]).needs_clear, "same place");
@@ -562,7 +584,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = png(&dir, "big.png", 2000, 1000);
         let picker = crate::image_preview::picker_with(ProtocolType::Iterm2, (17, 34));
-        let (proto, stats) = prepare(&picker, &p, None, (40, 10), None).unwrap();
+        let (proto, stats) = prepare(&picker, &p, None, None, (40, 10), None).unwrap();
         // 40x10 cells of 17x34 px = 680x340 px: the picture is scaled down to it (not to 10x20
         // px cells) and sent at that size.
         assert_eq!(stats.box_px, (680, 340));
@@ -585,7 +607,7 @@ mod tests {
         let p = png(&dir, "a.png", 20, 10);
         let mut t = Terminal::new(TestBackend::new(30, 8)).unwrap();
         let mut d = ImageDecorator::new(Picker::halfblocks());
-        let place = Placement { rect: Rect::new(0, 1, 30, 5), picture: Rect::new(0, 1, 29, 5), plugin: "p".into(), path: p.clone(), transform: None };
+        let place = Placement { rect: Rect::new(0, 1, 30, 5), picture: Rect::new(0, 1, 29, 5), plugin: "p".into(), path: p.clone(), transform: None, bg: None, notice: None };
         let text = |t: &Terminal<TestBackend>, y: u16| -> String {
             (0..30).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect()
         };
@@ -616,6 +638,32 @@ mod tests {
             assert!(!text(&t, y).contains("agstew"), "marker visible on row {y}: {}", text(&t, y));
         }
         assert!(d.take_logs().iter().any(|l| l.contains("inline image a.png")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_is_part_of_the_cache_key() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 20, 10);
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let mut d = ImageDecorator::new(Picker::halfblocks());
+        let place = |bg| Placement {
+            rect: Rect::new(0, 0, 10, 3),
+            picture: Rect::new(0, 0, 10, 3),
+            plugin: "p".into(),
+            path: p.clone(),
+            transform: None,
+            bg,
+            notice: None,
+        };
+        settle(&mut d, &mut t, &[place(None)]);
+        settle(&mut d, &mut t, &[place(Some([255, 255, 255]))]);
+        settle(&mut d, &mut t, &[place(Some([0x23, 0x21, 0x36]))]);
+        settle(&mut d, &mut t, &[place(None)]);
+        let mut bgs: Vec<_> = d.entries.keys().map(|k| k.bg).collect();
+        bgs.sort();
+        assert_eq!(bgs, vec![None, Some([0x23, 0x21, 0x36]), Some([255, 255, 255])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

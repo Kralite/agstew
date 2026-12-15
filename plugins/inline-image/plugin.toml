@@ -6,11 +6,14 @@ description = "Pictures inside agent replies: draws SVG / PNG / JPEG / GIF / Web
 
 # A marker line, then `rows` blank placeholder rows: agstew draws the file over them.
 # `\s*` around the path tolerates a marker the agent's renderer wrapped over two rows.
+# The optional `bg=` (transparent, white, black, #rgb, #rrggbb) puts the picture on that colour;
+# without it the picture keeps its own transparency.
 [[screen.match]]
-regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
+regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)(?:\s*bg=(\S+?))?\s*⟫'
 action = "image"
 path = "$1"
 rows = "$2"
+bg = "$3"
 # Claude Code shows the code fence's language as a row of its own above the marker: hidden too.
 hide_above = "agstew-img"
 # PNG and JPEG are decoded by agstew; everything else is converted by the helper.

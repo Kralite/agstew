@@ -706,14 +706,48 @@ pub struct ScreenMatchRule {
     /// (e.g. the code fence's language name an agent's renderer shows): the picture starts on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_above: Option<String>,
+    /// Template of an optional background (`$3`…): `transparent`, `white`, `black`, `#rgb` or
+    /// `#rrggbb` (see [`parse_bg`]). Empty (an optional group that did not match) or absent: the
+    /// picture keeps its own transparency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+}
+
+/// Parse a background colour: `transparent` / `none` / empty → `Ok(None)` (keep the picture's
+/// own alpha), `white`, `black`, `#rgb` or `#rrggbb` → `Ok(Some([r, g, b]))` (case ignored).
+pub fn parse_bg(s: &str) -> Result<Option<[u8; 3]>, String> {
+    let v = s.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "transparent" | "none" => return Ok(None),
+        "white" => return Ok(Some([255, 255, 255])),
+        "black" => return Ok(Some([0, 0, 0])),
+        _ => {}
+    }
+    let hex = v
+        .strip_prefix('#')
+        .filter(|h| (h.len() == 3 || h.len() == 6) && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("bg must be transparent, white, black, #rgb or #rrggbb: {s}"))?;
+    let digit = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).unwrap_or(0);
+    Ok(Some(if hex.len() == 3 {
+        [digit(0, 1) * 17, digit(1, 1) * 17, digit(2, 1) * 17]
+    } else {
+        [digit(0, 2), digit(2, 2), digit(4, 2)]
+    }))
+}
+
+/// A colour as `#rrggbb` (what a `transform` helper gets as `bg`).
+pub fn bg_hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
 /// How many pane rows a `screen.match` hit may span (a long marker wrapped by the agent).
 pub const SCREEN_MATCH_MAX_JOIN: usize = 4;
 
 /// A plugin helper that turns an image file the host cannot decode into a PNG.
-/// Called once per (file, mtime, pixel size): JSON on stdin
-/// `{"input": path, "width_px": w, "height_px": h, "cache_dir": dir}`, JSON on stdout
+/// Called once per (file, mtime, pixel size, background): JSON on stdin
+/// `{"input": path, "width_px": w, "height_px": h, "cache_dir": dir}`, plus `"bg": "#rrggbb"`
+/// when the marker asked for a background (the helper composites the picture over it; the host
+/// composites again after decoding, so a helper that ignores `bg` still works), JSON on stdout
 /// `{"output": "/abs/file.png"}` (or `{"error": "..."}`), then it exits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransformSpec {
@@ -1303,6 +1337,23 @@ pub enum RpcResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bg_values_parse() {
+        use super::{bg_hex, parse_bg};
+        assert_eq!(parse_bg(""), Ok(None));
+        assert_eq!(parse_bg("transparent"), Ok(None));
+        assert_eq!(parse_bg(" None "), Ok(None));
+        assert_eq!(parse_bg("white"), Ok(Some([255, 255, 255])));
+        assert_eq!(parse_bg("BLACK"), Ok(Some([0, 0, 0])));
+        assert_eq!(parse_bg("#232136"), Ok(Some([0x23, 0x21, 0x36])));
+        assert_eq!(parse_bg("#FfF"), Ok(Some([255, 255, 255])));
+        assert_eq!(parse_bg("#0a0"), Ok(Some([0, 0xaa, 0])));
+        for bad in ["red", "#12345", "#gggggg", "232136", "#1234567"] {
+            assert!(parse_bg(bad).is_err(), "{bad}");
+        }
+        assert_eq!(bg_hex([0x23, 0x21, 0x36]), "#232136");
+    }
+
     use super::*;
 
     #[test]

@@ -1301,10 +1301,11 @@ api = 1
 description = "e2e plugin"
 
 [[screen.match]]
-regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
+regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)(?:\s*bg=(\S+?))?\s*⟫'
 action = "image"
 path = "$1"
 rows = "$2"
+bg = "$3"
 hide_above = "agstew-img"
 transform = { exec = "bin/helper", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 5000 }
 
@@ -1351,7 +1352,7 @@ fn picture_cells(t: &HeadlessTui, x: u16, y: u16, cols: u16, rows: u16) -> usize
 
 /// A `screen.match` plugin draws pictures over marker blocks printed in a pane (half blocks in
 /// the headless TUI): PNG natively, SVG through the plugin's transform (called once per file and
-/// size, then cached), a helper error as a one-line badge; the picture follows the text when it
+/// size, then cached; a `bg=` asks it again with the colour), a helper error as a one-line badge; the picture follows the text when it
 /// scrolls, disappears with it, and is hidden under a popup. `agstew show` uses the transform too.
 pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
     let e = E2e::new("tui-inline-images");
@@ -1366,10 +1367,16 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
     let dir = crate::support::write_plugin(&e, "demo", DEMO_PLUGIN, &demo_helper(&png, &log));
     e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
     // The marker block as Claude Code shows it: a line before, the fence's language on a row of
-    // its own, the marker, N blank rows, a line after.
+    // its own, the marker (with ` bg=$3` when given), N blank rows, a line after.
     let marker = e.script(
         "marker.sh",
-        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s%s⟫\n' "$1" "$2" "${3:+ bg=$3}"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    // A block as a renderer that squeezes empty lines leaves it: `rows=$2` asked for, `$3` rows
+    // printed, each holding `$4` (U+2800 or nothing), then a line of text.
+    let squeezed = e.script(
+        "squeezed.sh",
+        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$3" ]; do printf '%s\n' "$4"; i=$((i+1)); done; echo after"#,
     );
     // The label row (top of the picture) of the block whose `before` line is on screen.
     let top = |t: &HeadlessTui| t.find("before").map(|(x, y)| (x, y + 1));
@@ -1433,6 +1440,40 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
         let (x, y) = top(&t).unwrap();
         until(&mut t, "SVG drawn again", |t| t.picture_at(x, y)).await;
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "transform not cached");
+        assert!(!req.contains("\"bg\""), "no bg asked: {req}");
+
+        // The same SVG with `bg=`: another picture (the colour is part of the cache key), the
+        // helper is asked again with the colour, and the marker stays hidden.
+        e.send(&s, &format!("clear; seq 1 80; sh {marker} {} 3 '#232136'", svg.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "SVG with bg drawn", |t| t.picture_at(x, y)).await;
+        assert!(!t.contains("⟪agstew:img") && !t.contains("bg="), "marker shown:\n{}", t.text());
+        let reqs = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(reqs.lines().count(), 2, "{reqs}");
+        assert!(reqs.lines().nth(1).unwrap().contains("\"bg\":\"#232136\""), "{reqs}");
+
+        // Placeholder rows of U+2800: a hit like empty rows, the ⠀ rows hidden under the picture.
+        e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 3 3 ⠀", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG over ⠀ rows", |t| t.picture_at(x, y)).await;
+        assert!(!t.contains("⠀") && !t.contains("⟪agstew:img"), "placeholder shown:\n{}", t.text());
+        assert_eq!(picture_cells(&t, 0, y + 5, W, 1), 0, "drawn past its placeholder");
+
+        // Squeezed to 1 of 6 rows: drawn smaller, in the rows that are there (label + marker + 1).
+        e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 6 1 ''", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = top(&t).unwrap();
+        until(&mut t, "PNG in the squeezed block", |t| t.picture_at(x, y)).await;
+        assert_eq!(picture_cells(&t, 0, y + 3, W, 1), 0, "drawn over the text after the block");
+        assert!(t.find("after").is_some_and(|(_, ay)| ay == y + 3), "{}", t.text());
+
+        // No placeholder row left: a notice instead, marker and label hidden.
+        e.send(&s, &format!("clear; seq 1 80; sh {squeezed} {} 6 0 ''", png.display()));
+        see(&mut t, "demo: 占位行被裁掉，图片未显示").await;
+        assert!(!t.contains("⟪agstew:img") && !t.contains("agstew-img"), "{}", t.text());
+        assert_eq!(picture_cells(&t, 0, 0, W, H), 0);
 
         // A helper error: a badge on the block's first row instead of the label, no picture.
         e.send(&s, &format!("clear; sh {marker} {} 3", broken.display()));

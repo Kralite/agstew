@@ -1,9 +1,14 @@
 //! Loading an image file for display: PNG and JPEG are decoded in process; any other file goes
 //! through a plugin `transform` helper that writes a PNG (see `docs/plugins.md`):
-//! JSON `{"input", "width_px", "height_px", "cache_dir"}` on its stdin, JSON `{"output": png}`
-//! (or `{"error": "..."}`) on its stdout, killed after its `timeout_ms`.
+//! JSON `{"input", "width_px", "height_px", "cache_dir"}` (plus `"bg": "#rrggbb"` when a
+//! background was asked for) on its stdin, JSON `{"output": png}` (or `{"error": "..."}`) on its
+//! stdout, killed after its `timeout_ms`.
+//!
+//! A background is composited here after decoding, whatever the source: a PNG / JPEG that no
+//! transform touches gets it the same way, and a helper that ignores `bg` still works (on a
+//! picture the helper already composited, it changes nothing: every pixel is opaque).
 
-use agstew_proto::{transform_applies, TransformSpec};
+use agstew_proto::{bg_hex, transform_applies, TransformSpec};
 use anyhow::{anyhow, bail, Context, Result};
 use image::DynamicImage;
 use std::io::{Read, Write};
@@ -42,15 +47,18 @@ fn unsupported(path: &Path) -> anyhow::Error {
     )
 }
 
-/// Run a transform helper for `input` at `px` pixels; the PNG it wrote.
-pub fn run_transform(spec: &TransformSpec, input: &Path, px: (u32, u32)) -> Result<PathBuf> {
+/// Run a transform helper for `input` at `px` pixels (over `bg`, when given); the PNG it wrote.
+pub fn run_transform(spec: &TransformSpec, input: &Path, px: (u32, u32), bg: Option<[u8; 3]>) -> Result<PathBuf> {
     let _ = std::fs::create_dir_all(&spec.cache_dir);
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "input": input,
         "width_px": px.0,
         "height_px": px.1,
         "cache_dir": spec.cache_dir,
     });
+    if let Some(c) = bg {
+        request["bg"] = serde_json::Value::String(bg_hex(c));
+    }
     let mut child = Command::new(&spec.exec)
         .args(&spec.args)
         .stdin(Stdio::piped())
@@ -119,6 +127,23 @@ pub fn decode_native(path: &Path) -> Result<DynamicImage> {
         .with_context(|| format!("cannot decode {}", path.display()))
 }
 
+/// Composite `img` over the opaque colour `bg` (straight alpha); `None`: unchanged.
+pub fn apply_bg(img: DynamicImage, bg: Option<[u8; 3]>) -> DynamicImage {
+    let Some(c) = bg else { return img };
+    if !img.color().has_alpha() {
+        return img;
+    }
+    let mut rgba = img.into_rgba8();
+    for p in rgba.pixels_mut() {
+        let a = p.0[3] as u32;
+        for i in 0..3 {
+            p.0[i] = ((p.0[i] as u32 * a + c[i] as u32 * (255 - a) + 127) / 255) as u8;
+        }
+        p.0[3] = 255;
+    }
+    DynamicImage::ImageRgba8(rgba)
+}
+
 /// How long the steps of [`load_timed`] took.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoadTimes {
@@ -128,13 +153,19 @@ pub struct LoadTimes {
 }
 
 /// Load `path` for a box of `px` pixels: through the first applicable transform, else
-/// natively. Only local files: nothing is fetched.
+/// natively, keeping its transparency. Only local files: nothing is fetched.
 pub fn load(path: &Path, transforms: &[TransformSpec], px: (u32, u32)) -> Result<DynamicImage> {
-    load_timed(path, transforms, px).map(|(img, _)| img)
+    load_timed(path, transforms, px, None).map(|(img, _)| img)
 }
 
-/// [`load`], with the time each step took.
-pub fn load_timed(path: &Path, transforms: &[TransformSpec], px: (u32, u32)) -> Result<(DynamicImage, LoadTimes)> {
+/// [`load`] over the background `bg` (`None`: the picture's own transparency), with the time
+/// each step took.
+pub fn load_timed(
+    path: &Path,
+    transforms: &[TransformSpec],
+    px: (u32, u32),
+    bg: Option<[u8; 3]>,
+) -> Result<(DynamicImage, LoadTimes)> {
     let meta = std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     if !meta.is_file() {
         bail!("{} is not a file", path.display());
@@ -142,7 +173,7 @@ pub fn load_timed(path: &Path, transforms: &[TransformSpec], px: (u32, u32)) -> 
     let mut times = LoadTimes::default();
     let file = if let Some(t) = pick_transform(path, transforms) {
         let t0 = Instant::now();
-        let png = run_transform(t, path, px)?;
+        let png = run_transform(t, path, px, bg)?;
         times.transform = Some(t0.elapsed());
         png
     } else if is_native(path) {
@@ -151,7 +182,7 @@ pub fn load_timed(path: &Path, transforms: &[TransformSpec], px: (u32, u32)) -> 
         return Err(unsupported(path));
     };
     let t0 = Instant::now();
-    let img = decode_native(&file)?;
+    let img = apply_bg(decode_native(&file)?, bg);
     times.decode = t0.elapsed();
     Ok((img, times))
 }
@@ -217,6 +248,43 @@ mod tests {
         // No transform: SVG is refused with a hint, PNG is decoded natively.
         assert!(load(&svg, &[], (1, 1)).unwrap_err().to_string().contains("plugin"));
         assert!(load(&png, &[], (1, 1)).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn background_is_composited_only_when_asked() {
+        let d = tmp("bg");
+        // Half-transparent red next to a fully transparent pixel.
+        let png = d.join("t.png");
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 128]));
+        img.put_pixel(1, 0, image::Rgba([10, 20, 30, 0]));
+        img.save(&png).unwrap();
+        // No bg: alpha kept as it is (PNG decoded natively).
+        let (kept, _) = load_timed(&png, &[], (10, 10), None).unwrap();
+        let kept = kept.to_rgba8();
+        assert_eq!(kept.get_pixel(0, 0).0, [255, 0, 0, 128]);
+        assert_eq!(kept.get_pixel(1, 0).0[3], 0);
+        // bg: composited, opaque.
+        let (on, _) = load_timed(&png, &[], (10, 10), Some([0, 0, 255])).unwrap();
+        let on = on.to_rgba8();
+        assert_eq!(on.get_pixel(0, 0).0, [128, 0, 127, 255]);
+        assert_eq!(on.get_pixel(1, 0).0, [0, 0, 255, 255]);
+        // An opaque picture is unchanged.
+        let opaque = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3])));
+        assert_eq!(apply_bg(opaque, Some([9, 9, 9])).to_rgba8().get_pixel(0, 0).0, [1, 2, 3, 255]);
+        // The helper gets `bg` as #rrggbb, and only when asked; a helper that ignores it still
+        // gets its transparent output composited.
+        let svg = d.join("a.svg");
+        std::fs::write(&svg, "<svg/>").unwrap();
+        let ok = script(&d, &format!("cat > {}/req.json; echo '{{\"output\":\"{}\"}}'", d.display(), png.display()));
+        let (img, _) = load_timed(&svg, &[spec(ok.clone(), &d, 5000)], (10, 10), Some([0x23, 0x21, 0x36])).unwrap();
+        assert_eq!(img.to_rgba8().get_pixel(1, 0).0, [0x23, 0x21, 0x36, 255]);
+        let req = std::fs::read_to_string(d.join("req.json")).unwrap();
+        assert!(req.contains("\"bg\":\"#232136\""), "{req}");
+        load_timed(&svg, &[spec(ok, &d, 5000)], (10, 10), None).unwrap();
+        let req = std::fs::read_to_string(d.join("req.json")).unwrap();
+        assert!(!req.contains("\"bg\""), "{req}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

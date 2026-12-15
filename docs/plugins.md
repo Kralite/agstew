@@ -31,10 +31,11 @@ api = 1                          # required: plugin API version (section 5)
 description = "Pictures inside agent replies"
 
 [[screen.match]]                 # any number of each mount point
-regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
+regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)(?:\s*bg=(\S+?))?\s*⟫'
 action = "image"
 path = "$1"
 rows = "$2"
+bg = "$3"
 transform = { exec = "bin/agstew-inline-image", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 15000 }
 
 [[guide]]
@@ -55,33 +56,34 @@ Top-level keys other than `name`, `version`, `api`, `description` and the mount 
 
 | Mount point | When | Fields | What agstew does |
 | --- | --- | --- | --- |
-| `[[screen.match]]` | Every frame the TUI draws (cached while a pane's visible text is unchanged) | `regex` (required, [`regex-lite`](https://docs.rs/regex-lite) syntax), `action` (required), `path` (default `$1`), `rows` (default `$2`), `transform` (optional), `hide_above` (optional) | Runs the regex over the visible rows of each pane and performs `action` on each hit |
+| `[[screen.match]]` | Every frame the TUI draws (cached while a pane's visible text is unchanged) | `regex` (required, [`regex-lite`](https://docs.rs/regex-lite) syntax), `action` (required), `path` (default `$1`), `rows` (default `$2`), `transform` (optional), `hide_above` (optional), `bg` (optional) | Runs the regex over the visible rows of each pane and performs `action` on each hit |
 | `[[guide]]` | When a guide is generated for an agent (task start, shim, SessionStart hook, `agstew context`) | `text` or `file` (one of them, at most 4 KiB), `roles`, `agents` | Appends the text, framed by `<<< plugin <name> … >>>`, after the user's preferences |
 | `[[command]]` | `agstew <name> …` | `name` (required, not a built-in command), `exec` (required), `args`, `about` | Runs the helper with `args` + the remaining arguments, stdio inherited, and exits with its status. Environment: `AGSTEW_PLUGIN_NAME`, `AGSTEW_PLUGIN_DIR`, `AGSTEW_PLUGIN_CACHE` |
 
 ### Action `image` (of `screen.match`)
 
-A **hit** is a regex match that starts on a pane row, followed by `rows` placeholder rows:
+A **hit** is a regex match that starts on a pane row, followed by up to `rows` placeholder rows:
 
 - `path` and `rows` are templates over the regex's capture groups (`$1`, `${name}`). The path must be absolute; `rows` is 1–200.
+- `bg` (optional) is a template too (inline-image: `$3`, the marker's optional `bg=`): `transparent`, `white`, `black`, `#rgb` or `#rrggbb`. Empty (an optional group that did not match), `transparent` or an unknown value: the picture keeps its own transparency, and the terminal's background shows through (an SVG without a background rectangle, a PNG with alpha). A colour: the picture is composited over it (a transform gets it as `bg`, and agstew composites again after decoding, so PNG / JPEG that no transform touches, and helpers that ignore `bg`, get it too). A literal `bg` in the manifest is checked when the plugin loads.
 - A marker the agent's renderer wrapped over up to 4 rows is joined (continuation rows without their leading blanks) before matching; the match must start on the first row.
-- The placeholder is the `rows` rows right under the marker, from the marker's column to the pane's right edge minus one column. Every one of them must be **blank** from that column on (so a marker quoted in normal text, or a placeholder the agent's renderer collapsed, never covers text) and **entirely visible**.
-- The marker never shows: its rows (wrapped continuations included) are covered too, and so is the row right above it when its text, blanks trimmed, is exactly `hide_above` (the inline-image plugin sets `hide_above = "agstew-img"`: Claude Code shows the code fence's language as a row of its own). The covered area runs from the leftmost of those rows' first columns to the pane's right edge; it is blanked, and the picture is drawn from its top-left corner, so it may use the placeholder rows plus the hidden ones.
+- The placeholder is the rows right under the marker that are **blank** from the marker's column on, up to `rows` of them, from the marker's column to the pane's right edge minus one column. Blank means whitespace or U+2800 (braille blank `⠀`): renderers squeeze runs of empty lines (Claude Code does, inside code blocks too), but keep a row holding `⠀`, so the inline-image block puts one on each placeholder row; plain empty rows still count. The first row with anything else ends the placeholder, so text is never covered. Fewer placeholder rows than `rows` (the renderer dropped some): the picture is fitted into the rows that are there (smaller). None at all: the marker stays hidden and a one-line notice `⚠ <plugin>: 占位行被裁掉，图片未显示 (no placeholder rows under the marker)` shows in its place. A placeholder that reaches the pane's bottom before `rows` rows is not drawn (it may be cut, not squeezed).
+- The marker never shows: its rows (wrapped continuations included) are covered too, like the placeholder rows (their `⠀` never shows either, also while loading or on a failure), and so is the row right above it when its text, blanks trimmed, is exactly `hide_above` (the inline-image plugin sets `hide_above = "agstew-img"`: Claude Code shows the code fence's language as a row of its own). The covered area runs from the leftmost of those rows' first columns to the pane's right edge; it is blanked, and the picture is drawn from its top-left corner, so it may use the placeholder rows plus the hidden ones.
 - The picture is fitted into that area less the pane's last column (aspect kept, never scaled up), left- and top-aligned. Its pixel box is the area's cells × the terminal's real cell size (device pixels, HiDPI / Retina included): a transform is asked for exactly that size, a bitmap is scaled down (never up) with a Catmull-Rom filter and padded to whole cells, so the terminal shows it pixel for pixel.
 - While the picture is being prepared, the area shows one dim line `⧗ loading <file>…` (the marker stays hidden).
 - It follows the text: when the pane scrolls (new output, scrollback), the marker moves and the picture is drawn at its new place. A placeholder cut by the top or bottom of the pane is not drawn at all (no partial pictures), nor is a picture under a popup, menu, drag or the `agstew show` overlay.
 - Only local files: nothing is fetched. A missing file, an unsupported format or a failing transform shows a one-line red badge `⚠ <plugin>: <reason>` on the area's first row instead (the marker stays hidden).
 
-How it is drawn (host side, `agstew-tui/src/inline/`): the matcher (`matcher.rs`) only turns pane text into `ScreenHit { area, cover, picture, action }`; the decoration layer (`decoration.rs`) blanks a screen rectangle and draws a picture in it, and knows nothing about markers. Pictures use the TUI's graphics protocol (`ratatui-image`: iTerm2 for WezTerm / iTerm, kitty or sixel when the terminal answers, otherwise unicode half blocks) and its cell size in pixels (the answer to `CSI 16 t`, else the window's pixel size, else 16×32), asked once when the TUI starts with plugins enabled, before any synchronized update (a terminal holds its answers until such an update ends). `AGSTEW_IMAGE_PROTOCOL` and `AGSTEW_IMAGE_CELL_PX=<W>x<H>` in the TUI's environment override them; the TUI log (`~/.agstew/logs/tui.log`) records what was found and, per picture, the time of each step (transform, decode, scale, encode). Each picture is prepared once per (file, mtime, cells) on a worker thread, and the encoded result is kept (least recently used dropped; a kitty image only while shown). The cells under a picture are marked *skip*, so ratatui never paints over it while it stays put; when a picture moves or disappears, the frame clears and repaints the whole screen inside one synchronized update (`CSI ? 2026 h/l`, no flicker on terminals that support it), and a kitty image is deleted explicitly.
+How it is drawn (host side, `agstew-tui/src/inline/`): the matcher (`matcher.rs`) only turns pane text into `ScreenHit { area, cover, picture, action }`; the decoration layer (`decoration.rs`) blanks a screen rectangle and draws a picture in it, and knows nothing about markers. Pictures use the TUI's graphics protocol (`ratatui-image`: iTerm2 for WezTerm / iTerm, kitty or sixel when the terminal answers, otherwise unicode half blocks) and its cell size in pixels (the answer to `CSI 16 t`, else the window's pixel size, else 16×32), asked once when the TUI starts with plugins enabled, before any synchronized update (a terminal holds its answers until such an update ends). `AGSTEW_IMAGE_PROTOCOL` and `AGSTEW_IMAGE_CELL_PX=<W>x<H>` in the TUI's environment override them; the TUI log (`~/.agstew/logs/tui.log`) records what was found and, per picture, the time of each step (transform, decode, scale, encode). Each picture is prepared once per (file, mtime, cells, background) on a worker thread, and the encoded result is kept (least recently used dropped; a kitty image only while shown). The cells under a picture are marked *skip*, so ratatui never paints over it while it stays put; when a picture moves or disappears, the frame clears and repaints the whole screen inside one synchronized update (`CSI ? 2026 h/l`, no flicker on terminals that support it), and a kitty image is deleted explicitly.
 
 ## 4. `transform`: helper call convention
 
 A transform converts a file agstew cannot decode (agstew decodes PNG and JPEG itself) into a PNG:
 
 - `when` (optional, default always): `ext == svg`, `ext != png`, `ext in [svg, svgz]`, `ext not in [png, jpg, jpeg]` (lowercase extension, without the dot), or `always`.
-- agstew runs `exec args…` with **stdin**: `{"input": "/abs/file.svg", "width_px": 1360, "height_px": 240, "cache_dir": "/home/u/.agstew/cache/plugins/inline-image"}`. The pixel box is the placeholder's size in the terminal's pixels.
+- agstew runs `exec args…` with **stdin**: `{"input": "/abs/file.svg", "width_px": 1360, "height_px": 240, "cache_dir": "/home/u/.agstew/cache/plugins/inline-image"}`, plus `"bg": "#rrggbb"` only when the marker asked for a background. The pixel box is the placeholder's size in the terminal's pixels. The helper keeps the picture's transparency (straight-alpha PNG) unless it gets `bg`, and then composites the picture over that colour. `bg` is optional in API 1: a helper that ignores it still works (agstew composites the PNG it returns), and a helper reading `bg` must accept requests without it.
 - The helper writes a PNG (normally in `cache_dir`) and prints on **stdout** `{"output": "/abs/file.png"}`, or `{"error": "why"}`, then exits.
-- agstew caches the decoded result per (input path, mtime, pixel size): the helper is called again only when the file changes or the placeholder size changes. It is killed after `timeout_ms` (default 10000). Timeouts, crashes, a missing or non-PNG output degrade to the badge; the TUI is never blocked (calls run on a worker thread; for `agstew show` the overlay waits for it).
+- agstew caches the decoded result per (input path, mtime, pixel size, background): the helper is called again only when the file, the placeholder size or the background changes (a helper caching its own outputs must key them on `bg` too). It is killed after `timeout_ms` (default 10000). Timeouts, crashes, a missing or non-PNG output degrade to the badge; the TUI is never blocked (calls run on a worker thread; for `agstew show` the overlay waits for it).
 - `agstew show` uses the same transforms: without an enabled plugin whose transform applies, `agstew show diagram.svg` is refused with a hint to install one.
 
 ## 5. API version and compatibility
@@ -117,17 +119,20 @@ agstew plugin remove <name>              # deletes it, its cache and its enabled
 
 Source: [`plugins/inline-image`](../plugins/inline-image) (workspace crate `agstew-inline-image`, the helper `agstew-inline-image`). It keeps SVG rendering (`resvg`, `usvg`, system fonts through `fontdb`, CJK included) out of the agstew binary.
 
-Marker format, as an agent writes it in its reply (a fenced code block, because Claude Code collapses runs of blank lines in normal text but keeps them inside code blocks, and draws code blocks without borders or line numbers, indented like the rest of the reply):
+Marker format, as an agent writes it in its reply (a fenced code block, which Claude Code draws without borders or line numbers, indented like the rest of the reply; each placeholder row holds one `⠀` (U+2800), because runs of empty lines get squeezed, in normal text and, as seen in practice, inside code blocks too):
 
 ````
 ```agstew-img
 ⟪agstew:img /absolute/path/diagram.svg rows=12⟫
-(12 empty lines)
+⠀
+⠀
+(12 rows of ⠀ in all)
 ```
 ````
 
+- Optional background, after `rows`: `⟪agstew:img <path> rows=N bg=transparent|white|black|#rrggbb⟫`. Without `bg` the picture follows the file: an SVG without a background rectangle is transparent (the terminal's background shows through), one with its own background keeps it, a PNG / WebP / GIF keeps its alpha. Terminals are mostly dark: a transparent picture needs light text and lines, or `bg=white`. Older agstew versions do not match a marker with `bg=` (it stays text); markers without it work everywhere.
 - The file must be an absolute path without spaces; PNG/JPEG are drawn directly, SVG/SVGZ/GIF (first frame)/WebP through `agstew-inline-image transform`.
-- `agstew inline-image block <file> [--rows N]` prints the block (default 12 rows).
+- `agstew inline-image block <file> [--rows N] [--bg COLOUR]` prints the block (default 12 rows of `⠀`, no background). Blocks with plain empty rows still work, as long as the renderer keeps the rows.
 - Its `[[guide]]` tells every agent the format (see [`guide.md`](../plugins/inline-image/guide.md)).
 
 Build and install:

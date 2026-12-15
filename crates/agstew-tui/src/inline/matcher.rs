@@ -7,14 +7,17 @@
 //!
 //! A hit is a regex match that starts on a row (a marker the agent's renderer wrapped over up
 //! to [`SCREEN_MATCH_MAX_JOIN`] rows is joined first, continuation rows without their leading
-//! blanks), followed by `rows` placeholder rows that are entirely visible and blank from the
-//! marker's column to the right edge. The area is those rows, from the marker's column to the
-//! pane's right edge minus one column. The marker rows, and a row right above them whose text
+//! blanks), followed by up to `rows` placeholder rows: rows blank from the marker's column to
+//! the right edge, where blank also counts U+2800 (braille blank `⠀`, which renderers do not
+//! squeeze away like runs of empty lines). Fewer placeholder rows than asked for (the agent's
+//! renderer dropped some) give a smaller area of the rows that are there; none at all give a
+//! [`HitAction::Notice`]. The area is those rows, from the marker's column to the pane's right
+//! edge minus one column. The marker rows, and a row right above them whose text
 //! is the rule's `hide_above`, are covered too: [`ScreenHit::cover`] is what the host draws over
-//! (the marker never shows, whether the picture is ready or not). Anything else (placeholder cut by the pane's bottom,
-//! marker scrolled off the top, text in the placeholder) is no hit.
+//! (the marker never shows, whether the picture is ready or not). A placeholder that runs into
+//! the pane's bottom before `rows` rows, or a marker scrolled off the top, is no hit.
 
-use agstew_proto::{ScreenMatchRule, ScreenSnapshot, TransformSpec, SCREEN_MATCH_MAX_JOIN};
+use agstew_proto::{parse_bg, ScreenMatchRule, ScreenSnapshot, TransformSpec, SCREEN_MATCH_MAX_JOIN};
 use crate::clipboard::char_display_width;
 use regex_lite::{Captures, Regex};
 use std::path::PathBuf;
@@ -52,8 +55,23 @@ pub struct CellArea {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitAction {
-    /// Draw the image file at `path` in the area (via `transform` when it applies).
-    Image { path: PathBuf, transform: Option<TransformSpec> },
+    /// Draw the image file at `path` in the area (via `transform` when it applies), over the
+    /// background `bg` (`None`: the picture's own transparency).
+    Image { path: PathBuf, transform: Option<TransformSpec>, bg: Option<[u8; 3]> },
+    /// Show this one-line notice instead (the marker stays hidden): e.g. no placeholder rows.
+    Notice(String),
+}
+
+/// What a marker with no placeholder rows under it shows.
+pub const NO_PLACEHOLDER_NOTICE: &str = "占位行被裁掉，图片未显示 (no placeholder rows under the marker)";
+
+/// A placeholder row may hold this (U+2800 BRAILLE PATTERN BLANK): it looks empty, but agent
+/// renderers do not collapse it like an empty line.
+pub const PLACEHOLDER_CHAR: char = '\u{2800}';
+
+/// Blank for placeholder purposes: whitespace or [`PLACEHOLDER_CHAR`].
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || c == PLACEHOLDER_CHAR
 }
 
 /// A marker found on screen: what to do, and where.
@@ -112,16 +130,16 @@ impl RowText {
     fn first_text_col(&self) -> Option<u16> {
         self.cols
             .iter()
-            .find(|(o, _)| self.text[*o..].chars().next().is_some_and(|c| !c.is_whitespace()))
+            .find(|(o, _)| self.text[*o..].chars().next().is_some_and(|c| !is_blank(c)))
             .map(|(_, c)| *c)
     }
 
-    /// Whether every char from column `col` on is blank.
+    /// Whether every char from column `col` on is blank (whitespace or [`PLACEHOLDER_CHAR`]).
     fn blank_from(&self, col: u16) -> bool {
         self.cols
             .iter()
             .filter(|(_, c)| *c >= col)
-            .all(|(o, _)| self.text[*o..].chars().next().is_some_and(char::is_whitespace))
+            .all(|(o, _)| self.text[*o..].chars().next().is_some_and(is_blank))
     }
 }
 
@@ -185,14 +203,18 @@ fn match_at(cr: &CompiledRule, rows: &[RowText], r: usize, n: usize, vis_cols: u
         if !path.is_absolute() || height == 0 || height > MAX_ROWS {
             return None;
         }
+        // An unknown colour is ignored: the picture keeps its own transparency.
+        let bg = cr.rule.bg.as_deref().and_then(|t| parse_bg(&expand(t, &caps)).ok().flatten());
         let top = r + k + 1;
-        let bottom = top + height as usize; // exclusive
-        if bottom > n {
-            return None; // not entirely visible
+        // Placeholder rows actually there: up to `height`, stopping at the first other row.
+        let mut bottom = top; // exclusive
+        while bottom < top + height as usize && bottom < n && rows[bottom].blank_from(col) {
+            bottom += 1;
         }
-        if !(top..bottom).all(|i| rows[i].blank_from(col)) {
-            return None;
+        if bottom < top + height as usize && bottom >= n {
+            return None; // runs into the pane's bottom: not entirely visible (yet)
         }
+        let found = (bottom - top) as u16;
         let width = vis_cols.saturating_sub(col).saturating_sub(1);
         if width == 0 {
             return None;
@@ -220,11 +242,12 @@ fn match_at(cr: &CompiledRule, rows: &[RowText], r: usize, n: usize, vis_cols: u
         return Some(ScreenHit {
             plugin: cr.rule.plugin.clone(),
             marker_rows: (r as u16, (r + k) as u16),
-            area: CellArea { row: top as u16, col, width, height },
+            area: CellArea { row: top as u16, col, width, height: found },
             cover,
             picture,
             action: match cr.rule.action.as_str() {
-                "image" => HitAction::Image { path, transform: cr.rule.transform.clone() },
+                _ if found == 0 => HitAction::Notice(NO_PLACEHOLDER_NOTICE.to_string()),
+                "image" => HitAction::Image { path, transform: cr.rule.transform.clone(), bg },
                 _ => return None,
             },
         });
@@ -243,6 +266,14 @@ mod tests {
         line.trim_start_matches("regex = '").trim_end_matches('\'').to_string()
     }
 
+    /// Another string field of the plugin's `[[screen.match]]`.
+    fn plugin_field(key: &str) -> String {
+        let manifest = include_str!("../../../../plugins/inline-image/plugin.toml");
+        let prefix = format!("{key} = \"");
+        let line = manifest.lines().find(|l| l.starts_with(&prefix)).unwrap();
+        line.trim_start_matches(&prefix).trim_end_matches('"').to_string()
+    }
+
     fn rule() -> Vec<CompiledRule> {
         compile(&[ScreenMatchRule {
             plugin: "inline-image".into(),
@@ -252,6 +283,7 @@ mod tests {
             rows: "$2".into(),
             transform: None,
             hide_above: Some("agstew-img".into()),
+            bg: Some(plugin_field("bg")),
         }])
         .0
     }
@@ -279,15 +311,15 @@ mod tests {
         // No label above: the cover is the marker row and the placeholder.
         assert_eq!(h.cover, CellArea { row: 2, col: 2, width: 38, height: 4 });
         assert_eq!(h.picture, CellArea { row: 2, col: 2, width: 37, height: 4 });
-        assert_eq!(h.action, HitAction::Image { path: "/tmp/a.svg".into(), transform: None });
+        assert_eq!(h.action, HitAction::Image { path: "/tmp/a.svg".into(), transform: None, bg: None });
     }
 
     #[test]
     fn partially_visible_or_filled_placeholders_are_not_hits() {
         let screen = rows(&["⟪agstew:img /tmp/a.svg rows=3⟫", "", ""]);
         assert!(scan(&rule(), &screen, 3, 40).is_empty(), "placeholder cut by the bottom");
-        let screen = rows(&["⟪agstew:img /tmp/a.svg rows=2⟫", "", "text"]);
-        assert!(scan(&rule(), &screen, 3, 40).is_empty(), "text inside the placeholder");
+        let screen = rows(&["⟪agstew:img /tmp/a.svg rows=3⟫", "⠀", "⠀"]);
+        assert!(scan(&rule(), &screen, 3, 40).is_empty(), "U+2800 placeholder cut by the bottom");
         let screen = rows(&["⟪agstew:img <path> rows=1⟫", ""]);
         assert!(scan(&rule(), &screen, 2, 40).is_empty(), "not an absolute path");
         // Only the visible rows count.
@@ -311,7 +343,7 @@ mod tests {
         assert_eq!(hits[0].cover, CellArea { row: 0, col: 2, width: 28, height: 4 });
         assert_eq!(
             hits[0].action,
-            HitAction::Image { path: "/very/long/path/demo.svg".into(), transform: None }
+            HitAction::Image { path: "/very/long/path/demo.svg".into(), transform: None, bg: None }
         );
     }
 
@@ -358,5 +390,83 @@ mod tests {
         let hits = scan(&rule(), &screen, 4, 20);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].area.row, 3);
+    }
+
+    #[test]
+    fn bg_parameter_is_optional_and_parsed() {
+        let bg_of = |marker: &str| {
+            let hits = scan(&rule(), &rows(&[marker, ""]), 10, 80);
+            assert_eq!(hits.len(), 1, "{marker}");
+            match &hits[0].action {
+                HitAction::Image { path, bg, .. } => {
+                    assert_eq!(path, &PathBuf::from("/a.svg"));
+                    *bg
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(bg_of("⟪agstew:img /a.svg rows=1⟫"), None);
+        assert_eq!(bg_of("⟪agstew:img /a.svg rows=1 bg=transparent⟫"), None);
+        assert_eq!(bg_of("⟪agstew:img /a.svg rows=1 bg=white⟫"), Some([255, 255, 255]));
+        assert_eq!(bg_of("⟪agstew:img /a.svg rows=1 bg=#232136⟫"), Some([0x23, 0x21, 0x36]));
+        // Unknown colour: ignored, the marker still shows the picture.
+        assert_eq!(bg_of("⟪agstew:img /a.svg rows=1 bg=pink⟫"), None);
+        // Wrapped between `rows=` and `bg=`.
+        let screen = rows(&["⟪agstew:img /a.svg rows=1", "  bg=#fff⟫", ""]);
+        let hits = scan(&rule(), &screen, 10, 80);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].marker_rows, (0, 1));
+        assert!(matches!(hits[0].action, HitAction::Image { bg: Some([255, 255, 255]), .. }));
+    }
+
+    #[test]
+    fn rules_and_markers_without_bg_still_work() {
+        // A rule from a daemon / manifest that predates `bg` reads, and its markers match.
+        let old = r#"{"plugin":"p","regex":"⟪agstew:img\\s*(/\\S+?)\\s*rows=(\\d+)\\s*⟫","action":"image","path":"$1","rows":"$2","transform":null}"#;
+        let rule: ScreenMatchRule = serde_json::from_str(old).unwrap();
+        assert_eq!(rule.bg, None);
+        assert!(!serde_json::to_string(&rule).unwrap().contains("\"bg\""));
+        let hits = scan(&compile(&[rule]).0, &rows(&["⟪agstew:img /a.png rows=1⟫", ""]), 10, 80);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].action, HitAction::Image { path: "/a.png".into(), transform: None, bg: None });
+    }
+
+    #[test]
+    fn braille_blank_rows_are_placeholders_and_are_covered() {
+        // Claude Code keeps rows holding U+2800 (it squeezes runs of empty rows).
+        let screen = rows(&["  agstew-img", "  ⟪agstew:img /a.svg rows=3⟫", "  ⠀", "  ⠀ ", "  ⠀", "after"]);
+        let hits = scan(&rule(), &screen, 6, 40);
+        assert_eq!(hits.len(), 1);
+        let h = &hits[0];
+        assert_eq!(h.area, CellArea { row: 2, col: 2, width: 37, height: 3 });
+        // Label, marker and the three ⠀ rows are all blanked under the picture.
+        assert_eq!(h.cover, CellArea { row: 0, col: 2, width: 38, height: 5 });
+        assert!(matches!(h.action, HitAction::Image { .. }));
+        // Mixed with plain blank rows.
+        let screen = rows(&["⟪agstew:img /a.svg rows=2⟫", "", "⠀", "x"]);
+        assert_eq!(scan(&rule(), &screen, 4, 40)[0].area.height, 2);
+        // ⠀ next to text is text.
+        let screen = rows(&["⟪agstew:img /a.svg rows=1⟫", "⠀x", "y"]);
+        assert!(matches!(scan(&rule(), &screen, 3, 40)[0].action, HitAction::Notice(_)));
+    }
+
+    #[test]
+    fn fewer_placeholder_rows_than_asked_use_what_is_there() {
+        // The renderer kept 1 of 12 rows: a 1-row area (the picture is fitted into it).
+        let screen = rows(&["agstew-img", "⟪agstew:img /a.svg rows=12⟫", "", "the reply goes on"]);
+        let hits = scan(&rule(), &screen, 4, 40);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].area.height, 1);
+        assert_eq!(hits[0].cover, CellArea { row: 0, col: 0, width: 40, height: 3 });
+        assert!(matches!(hits[0].action, HitAction::Image { .. }));
+        // None at all: the marker and label are still hidden, and a notice says why.
+        let screen = rows(&["agstew-img", "⟪agstew:img /a.svg rows=12⟫", "the reply goes on"]);
+        let hits = scan(&rule(), &screen, 3, 40);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].action, HitAction::Notice(NO_PLACEHOLDER_NOTICE.to_string()));
+        assert_eq!(hits[0].cover, CellArea { row: 0, col: 0, width: 40, height: 2 });
+        // A marker on the last visible row: nothing known yet, no hit.
+        let screen = rows(&["⟪agstew:img /a.svg rows=12⟫"]);
+        assert!(scan(&rule(), &screen, 1, 40).is_empty());
     }
 }

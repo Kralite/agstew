@@ -13,6 +13,7 @@ use matcher::{CompiledRule, HitAction, ScreenHit};
 use ratatui::{layout::Rect, Frame};
 use ratatui_image::picker::Picker;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
@@ -108,14 +109,19 @@ impl InlineImages {
             let rows = inner.height.min(screen.lines.len() as u16);
             for hit in self.hits(&pane.task_id, screen, rows, inner.width) {
                 match &hit.action {
-                    HitAction::Image { path, transform } => out.push(Placement::in_pane(
+                    HitAction::Image { path, transform, bg } => out.push(Placement::in_pane(
                         inner,
                         hit.cover,
                         hit.picture,
                         hit.plugin.clone(),
                         path.clone(),
                         transform.clone(),
+                        *bg,
                     )),
+                    HitAction::Notice(text) => out.push(
+                        Placement::in_pane(inner, hit.cover, hit.picture, hit.plugin.clone(), PathBuf::new(), None, None)
+                            .with_notice(text.clone()),
+                    ),
                 }
             }
         }

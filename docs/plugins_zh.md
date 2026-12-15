@@ -31,10 +31,11 @@ api = 1                          # 必填：插件接口版本（第 5 节）
 description = "在 agent 回复里显示图片"
 
 [[screen.match]]                 # 每个挂载点都可以写任意多个
-regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
+regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)(?:\s*bg=(\S+?))?\s*⟫'
 action = "image"
 path = "$1"
 rows = "$2"
+bg = "$3"
 transform = { exec = "bin/agstew-inline-image", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 15000 }
 
 [[guide]]
@@ -55,33 +56,34 @@ about = "打印标记块"
 
 | 挂载点 | 触发时机 | 字段 | agstew 的行为 |
 | --- | --- | --- | --- |
-| `[[screen.match]]` | TUI 每画一帧（窗格可见文字不变时使用缓存） | `regex`（必填，[`regex-lite`](https://docs.rs/regex-lite) 语法）、`action`（必填）、`path`（默认 `$1`）、`rows`（默认 `$2`）、`transform`（可选）、`hide_above`（可选） | 对每个窗格的可见行做正则匹配，每个命中执行 `action` |
+| `[[screen.match]]` | TUI 每画一帧（窗格可见文字不变时使用缓存） | `regex`（必填，[`regex-lite`](https://docs.rs/regex-lite) 语法）、`action`（必填）、`path`（默认 `$1`）、`rows`（默认 `$2`）、`transform`（可选）、`hide_above`（可选）、`bg`（可选） | 对每个窗格的可见行做正则匹配，每个命中执行 `action` |
 | `[[guide]]` | 为 agent 生成指南时（任务启动、shim、SessionStart hook、`agstew context`） | `text` 或 `file`（二选一，最多 4 KiB）、`roles`、`agents` | 把文本用 `<<< plugin <name> … >>>` 包起来，追加在用户偏好之后 |
 | `[[command]]` | `agstew <name> …` | `name`（必填，不能与内置命令重名）、`exec`（必填）、`args`、`about` | 用 `args` + 剩余参数运行 helper，继承标准输入输出，以 helper 的退出码退出。环境变量：`AGSTEW_PLUGIN_NAME`、`AGSTEW_PLUGIN_DIR`、`AGSTEW_PLUGIN_CACHE` |
 
 ### 动作 `image`（属于 `screen.match`）
 
-一个**命中**是：从某个窗格行开始的正则匹配，后面紧跟 `rows` 行占位：
+一个**命中**是：从某个窗格行开始的正则匹配，后面紧跟至多 `rows` 行占位：
 
 - `path` 和 `rows` 是基于正则捕获组（`$1`、`${name}`）的模板。路径必须是绝对路径；`rows` 取 1–200。
+- `bg`（可选）也是模板（inline-image 用 `$3`，即标记里可选的 `bg=`）：`transparent`、`white`、`black`、`#rgb` 或 `#rrggbb`。为空（可选捕获组没匹配上）、`transparent` 或无法识别的值：图片保留自身透明度，透出终端背景（没有背景矩形的 SVG、带 alpha 的 PNG）。是颜色时：图片合成到该颜色上（transform 以 `bg` 字段收到它，agstew 解码后还会再合成一次，所以不经 transform 的 PNG / JPEG、以及忽略 `bg` 的 helper 也一样生效）。清单里写死的 `bg` 在加载插件时校验。
 - 如果 agent 的渲染器把标记折到了最多 4 行，先把这几行拼起来再匹配（后续行去掉行首空白）；匹配必须从第一行开始。
-- 占位区域是标记正下方的 `rows` 行，从标记所在列到窗格右边缘减一列。这些行从该列起必须**全部是空白**（这样正文里引用的标记、或被 agent 渲染器合并掉的占位，都不会盖住文字），并且**完全可见**。
-- 标记本身不显示：标记所占的行（含折行的续行）一并盖住；标记正上方紧邻的一行，若去掉首尾空白后正好等于 `hide_above`，也一并盖住（inline-image 插件设置了 `hide_above = "agstew-img"`：Claude Code 会把代码块的语言名单独显示成一行）。覆盖区域从这些行首字符中最靠左的列开始，到窗格右边缘为止；该区域先被清空，图片从它的左上角开始画，所以可用高度是占位行数加上被隐藏的行数。
+- 占位区域是标记正下方、从标记所在列起**全是空白**的行，至多 `rows` 行，范围从标记所在列到窗格右边缘减一列。空白指空白字符或 U+2800（盲文空白 `⠀`）：渲染器会压缩连续空行（Claude Code 在代码块里也会），但不会裁掉含 `⠀` 的行，所以 inline-image 的块在每个占位行写一个 `⠀`；纯空行依然算占位行。遇到第一行有其他内容的行，占位就结束，因此不会盖住文字。占位行少于 `rows`（被渲染器裁掉了一部分）时，图片按实际存在的行数缩小画进去；一行都没有时，标记仍然隐藏，原处显示一行提示 `⚠ <plugin>: 占位行被裁掉，图片未显示 (no placeholder rows under the marker)`。占位行一直延伸到窗格底部、还不满 `rows` 行时不画（可能是被截断，而不是被裁掉）。
+- 标记本身不显示：标记所占的行（含折行的续行）和占位行一样被盖住（占位行里的 `⠀` 在加载中、失败时也不显示）；标记正上方紧邻的一行，若去掉首尾空白后正好等于 `hide_above`，也一并盖住（inline-image 插件设置了 `hide_above = "agstew-img"`：Claude Code 会把代码块的语言名单独显示成一行）。覆盖区域从这些行首字符中最靠左的列开始，到窗格右边缘为止；该区域先被清空，图片从它的左上角开始画，所以可用高度是占位行数加上被隐藏的行数。
 - 图片按比例缩放放进该区域（去掉窗格最后一列；不放大），左对齐、顶部对齐。像素尺寸 = 区域的格数 × 终端真实的字符格像素尺寸（设备像素，含 HiDPI / Retina）：transform 按这个尺寸生成，位图用 Catmull-Rom 滤波缩小（不放大）并补齐到整格，终端按像素原样显示。
 - 图片准备期间，区域里只显示一行暗色提示 `⧗ loading <file>…`（标记依然隐藏）。
 - 图片跟随文字：窗格滚动（新输出、回看历史）时，标记移动，图片画到新位置。占位区域被窗格上沿或下沿截断时整张不画（不画半张），被弹窗、菜单、拖拽或 `agstew show` 预览层遮住时也不画。
 - 只显示本地文件，不发任何网络请求。文件不存在、格式不支持或 transform 失败时，在区域第一行显示一行红色角标 `⚠ <plugin>: <原因>`，不画图（标记依然隐藏）。
 
-绘制方式（本体侧，`agstew-tui/src/inline/`）：匹配器（`matcher.rs`）只负责把窗格文字变成 `ScreenHit { area, cover, picture, action }`；装饰层（`decoration.rs`）负责清空屏幕矩形并在里面画图，对标记一无所知。图片使用 TUI 的图形协议（`ratatui-image`：WezTerm / iTerm 用 iTerm2，终端有应答时用 kitty 或 sixel，否则用 unicode 半块字符）和字符格像素尺寸（`CSI 16 t` 的应答，否则窗口像素尺寸，否则 16×32），在启用了插件的 TUI 启动时、任何同步更新之前探测一次（终端会把应答压到同步更新结束后才发）。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 和 `AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可覆盖探测结果；TUI 日志（`~/.agstew/logs/tui.log`）记录探测结果，以及每张图各步骤的耗时（transform、解码、缩放、编码）。每张图按（文件、mtime、格数）在工作线程上准备一次，编码结果会缓存（按最近最少使用淘汰；kitty 图片只在显示期间保留）。图片下方的单元格标记为 *skip*，图片不动时 ratatui 不会覆盖它；图片移动或消失时，这一帧在一次同步更新（`CSI ? 2026 h/l`，支持的终端不会闪烁）里清屏并整屏重画，kitty 图片会被显式删除。
+绘制方式（本体侧，`agstew-tui/src/inline/`）：匹配器（`matcher.rs`）只负责把窗格文字变成 `ScreenHit { area, cover, picture, action }`；装饰层（`decoration.rs`）负责清空屏幕矩形并在里面画图，对标记一无所知。图片使用 TUI 的图形协议（`ratatui-image`：WezTerm / iTerm 用 iTerm2，终端有应答时用 kitty 或 sixel，否则用 unicode 半块字符）和字符格像素尺寸（`CSI 16 t` 的应答，否则窗口像素尺寸，否则 16×32），在启用了插件的 TUI 启动时、任何同步更新之前探测一次（终端会把应答压到同步更新结束后才发）。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 和 `AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可覆盖探测结果；TUI 日志（`~/.agstew/logs/tui.log`）记录探测结果，以及每张图各步骤的耗时（transform、解码、缩放、编码）。每张图按（文件、mtime、格数、底色）在工作线程上准备一次，编码结果会缓存（按最近最少使用淘汰；kitty 图片只在显示期间保留）。图片下方的单元格标记为 *skip*，图片不动时 ratatui 不会覆盖它；图片移动或消失时，这一帧在一次同步更新（`CSI ? 2026 h/l`，支持的终端不会闪烁）里清屏并整屏重画，kitty 图片会被显式删除。
 
 ## 4. `transform`：helper 调用约定
 
 transform 把 agstew 不能解码的文件（agstew 自己只解码 PNG 和 JPEG）转成 PNG：
 
 - `when`（可选，默认总是）：`ext == svg`、`ext != png`、`ext in [svg, svgz]`、`ext not in [png, jpg, jpeg]`（小写扩展名，不带点），或 `always`。
-- agstew 运行 `exec args…`，**标准输入**是：`{"input": "/abs/file.svg", "width_px": 1360, "height_px": 240, "cache_dir": "/home/u/.agstew/cache/plugins/inline-image"}`。像素框就是占位区域在终端像素下的大小。
+- agstew 运行 `exec args…`，**标准输入**是：`{"input": "/abs/file.svg", "width_px": 1360, "height_px": 240, "cache_dir": "/home/u/.agstew/cache/plugins/inline-image"}`，只有标记要求了底色时才多一个 `"bg": "#rrggbb"`。像素框就是占位区域在终端像素下的大小。helper 默认保留图片自身的透明度（非预乘 alpha 的 PNG），收到 `bg` 时把图片合成到该颜色上。`bg` 在 API 1 中是可选字段：忽略它的 helper 照常可用（agstew 会对返回的 PNG 再合成一次），读取 `bg` 的 helper 必须接受不带它的请求。
 - helper 写出一个 PNG（通常放在 `cache_dir`），在**标准输出**打印 `{"output": "/abs/file.png"}` 或 `{"error": "原因"}`，然后退出。
-- agstew 按（输入路径、mtime、像素尺寸）缓存解码结果：只有文件改动或占位尺寸变化时才再次调用 helper。超过 `timeout_ms`（默认 10000）会被杀掉。超时、崩溃、输出缺失或不是 PNG，都降级为角标；TUI 不会被卡住（调用在工作线程上进行；`agstew show` 的预览层会等它完成）。
+- agstew 按（输入路径、mtime、像素尺寸、底色）缓存解码结果：只有文件、占位尺寸或底色变化时才再次调用 helper（helper 自己缓存输出时，缓存键也要包含 `bg`）。超过 `timeout_ms`（默认 10000）会被杀掉。超时、崩溃、输出缺失或不是 PNG，都降级为角标；TUI 不会被卡住（调用在工作线程上进行；`agstew show` 的预览层会等它完成）。
 - `agstew show` 使用同样的 transform：没有启用适用的插件时，`agstew show diagram.svg` 会被拒绝，并提示安装插件。
 
 ## 5. API 版本与兼容规则
@@ -117,17 +119,20 @@ agstew plugin remove <name>              # 删除插件、它的缓存和启用�
 
 源码：[`plugins/inline-image`](../plugins/inline-image)（workspace crate `agstew-inline-image`，helper 为 `agstew-inline-image`）。它让 SVG 渲染（`resvg`、`usvg`、通过 `fontdb` 加载的系统字体，含中文）不进入 agstew 本体。
 
-标记格式（agent 在回复里这样写）：用 markdown 代码块包起来，因为 Claude Code 会合并正文里的连续空行，但保留代码块里的空行；它画代码块时没有边框和行号，缩进与回复的其他部分相同：
+标记格式（agent 在回复里这样写）：用 markdown 代码块包起来（Claude Code 画代码块时没有边框和行号，缩进与回复的其他部分相同）；每个占位行写一个 `⠀`（U+2800），因为连续空行会被压缩，正文里如此，实际使用中发现代码块里也会：
 
 ````
 ```agstew-img
 ⟪agstew:img /absolute/path/diagram.svg rows=12⟫
-（12 个空行）
+⠀
+⠀
+（共 12 行 ⠀）
 ```
 ````
 
+- 可选底色，写在 `rows` 之后：`⟪agstew:img <路径> rows=N bg=transparent|white|black|#rrggbb⟫`。不写 `bg` 时跟随文件本身：没有背景矩形的 SVG 是透明的（透出终端背景），自带背景的 SVG 保留背景，PNG / WebP / GIF 保留 alpha。终端多为深色背景：透明图要用浅色文字和线条，或者写 `bg=white`。旧版 agstew 不匹配带 `bg=` 的标记（会显示为文字）；不带 `bg` 的标记在各版本都可用。
 - 文件必须是不含空格的绝对路径；PNG/JPEG 直接绘制，SVG/SVGZ/GIF（第一帧）/WebP 经过 `agstew-inline-image transform` 转换。
-- `agstew inline-image block <file> [--rows N]` 会打印这个块（默认 12 行）。
+- `agstew inline-image block <file> [--rows N] [--bg 颜色]` 会打印这个块（默认 12 行 `⠀`，不加底色）。只要渲染器保留这些行，用纯空行的块依然可用。
 - 它的 `[[guide]]` 会把格式告诉每个 agent（见 [`guide.md`](../plugins/inline-image/guide.md)）。
 
 构建与安装：

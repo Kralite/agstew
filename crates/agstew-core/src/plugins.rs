@@ -17,7 +17,7 @@
 //! start disabled). The daemon loads the registry when it starts and on `ReloadPlugins`; the
 //! guide and `agstew <command>` read it when they run.
 
-use agstew_proto::{parse_when, ScreenMatchRule, TaskRole, TransformSpec, PLUGIN_API_VERSION};
+use agstew_proto::{parse_bg, parse_when, ScreenMatchRule, TaskRole, TransformSpec, PLUGIN_API_VERSION};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -91,6 +91,9 @@ impl Plugin {
             out.push(format!("screen.match  /{}/ -> {} (path {}, rows {})", r.regex, r.action, r.path, r.rows));
             if let Some(h) = &r.hide_above {
                 out.push(format!("  hide_above  a row `{h}` right above the marker"));
+            }
+            if let Some(b) = &r.bg {
+                out.push(format!("  bg          {b} (empty: the picture's own transparency)"));
             }
             if let Some(t) = &r.transform {
                 out.push(format!(
@@ -360,7 +363,14 @@ fn parse_screen_match(home: &Path, p: &Plugin, t: &toml::Table) -> Result<Screen
         Some(_) => bail!("`transform` must be a table: transform = {{ exec = \"bin/…\", when = \"…\" }}"),
     };
     let hide_above = str_field(t, "hide_above")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    Ok(ScreenMatchRule { plugin: p.name.clone(), regex, action, path, rows, transform, hide_above })
+    let bg = str_field(t, "bg")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(b) = &bg {
+        // A literal colour is checked now; a template (`$3`) when a marker matches.
+        if !b.contains('$') {
+            parse_bg(b).map_err(|e| anyhow!(e))?;
+        }
+    }
+    Ok(ScreenMatchRule { plugin: p.name.clone(), regex, action, path, rows, transform, hide_above, bg })
 }
 
 fn parse_guide(t: &toml::Table, dir: &Path) -> Result<GuideDecl> {
@@ -632,6 +642,12 @@ path = "$1"
 rows = "$2"
 transform = { exec = "bin/helper", args = ["transform"], when = "ext != png" }
 hide_above = " agstew-img "
+bg = "$3"
+
+[[screen.match]]
+regex = 'y'
+action = "image"
+bg = "pink"
 
 [[screen.match]]
 regex = 'x'
@@ -668,10 +684,12 @@ label = "x"
         assert_eq!(t.args, vec!["transform"]);
         assert_eq!(t.timeout_ms, DEFAULT_TRANSFORM_TIMEOUT_MS);
         assert_eq!(p.screen_match[0].hide_above.as_deref(), Some("agstew-img"));
+        assert_eq!(p.screen_match[0].bg.as_deref(), Some("$3"));
         assert_eq!(p.guide.len(), 1);
         assert_eq!(p.commands.len(), 1);
         let w = p.warnings.join("\n");
         assert!(w.contains("unknown action `explode`"), "{w}");
+        assert!(w.contains("bg must be"), "{w}");
         assert!(w.contains("`status` is a built-in"), "{w}");
         assert!(w.contains("unknown mount point `toolbar`"), "{w}");
         // Disabled: nothing is used.
