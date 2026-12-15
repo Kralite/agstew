@@ -17,6 +17,7 @@ pub fn tests() -> Vec<crate::support::runner::Test> {
         reboot_stop_discard_archives_without_asking,
         reboot_new_daemon_never_overwrites_the_previous_snapshot,
         reboot_snapshot_coexists_with_reload_and_survives_bad_files,
+        reload_right_after_output_keeps_it_in_the_screen_history,
         reboot_tui_asks_before_creating_a_group,
     )
 }
@@ -405,6 +406,33 @@ pub fn reboot_decline_archives_and_closed_work_is_not_offered() {
     let g_now = e.group(&g);
     assert!(!g_now.card_grid.rows.iter().flatten().any(|t| t == &a.id), "no card left for {}", a.id);
     assert!(!g_now.session_columns.iter().any(|c| format!("{c:?}").contains(&format!("\"{}\"", a.id))));
+}
+
+/// Output printed right before a hot reload stays in the screen history: the new image seeds
+/// its history from the saved scrollback, so the old one saves it before the `exec` (it used to
+/// lose whatever came after the last periodic save, up to 2 s of output).
+pub fn reload_right_after_output_keeps_it_in_the_screen_history() {
+    let e = E2e::new("reboot-reload-history");
+    let (_g, st) = e.group_new("live", None, &["/bin/sh"]);
+    let scroll = e.runtime_dir().join(format!("state/current/scrollback/{st}.bin"));
+    let saved = |marks: &[&str]| {
+        let s = std::fs::read(&scroll).unwrap_or_default();
+        marks.iter().all(|m| s.windows(m.len()).any(|w| w == m.as_bytes()))
+    };
+    e.send(&st, "echo FIRST_MARK");
+    e.wait_log(&st, "FIRST_MARK");
+    assert!(poll(Duration::from_secs(10), || saved(&["FIRST_MARK"])), "first output saved");
+    // Just after a periodic save: the next one is up to 2 s away.
+    e.send(&st, "echo LAST_MARK");
+    e.wait_log(&st, "LAST_MARK");
+    e.ok(&["reload"]);
+    e.send(&st, "echo AFTER_MARK");
+    e.wait_log(&st, "AFTER_MARK");
+    assert!(
+        poll(Duration::from_secs(10), || saved(&["FIRST_MARK", "LAST_MARK", "AFTER_MARK"])),
+        "output from right before the reload kept: {:?}",
+        String::from_utf8_lossy(&std::fs::read(&scroll).unwrap_or_default())
+    );
 }
 
 /// A hot reload keeps its sessions and offers nothing; a corrupt or newer snapshot never

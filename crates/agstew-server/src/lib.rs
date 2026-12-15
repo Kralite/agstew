@@ -565,6 +565,10 @@ pub async fn run_uds_daemon_with_resume(
                     .and_then(|g| g.clone())
                     .or_else(|| std::env::current_exe().ok());
                 let Some(exe) = exe else { continue };
+                // The new image seeds each session's screen history from the saved scrollback
+                // files: save now, or the output of the last moments (up to one snapshot period)
+                // would be missing from it for good.
+                save_snapshot(None);
                 let lock_fd = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(DaemonLock::raw_fd);
                 let err = live_restart_exec(&engine, &socket_path, &exe, lock_fd, listener.as_raw_fd(), socket_id);
                 append_log(
