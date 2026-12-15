@@ -2,7 +2,9 @@
 
 [English](./CHANGELOG.md) | 中文
 
-## Unreleased
+## 0.1.9
+
+_2026-12-16_
 
 - **通过插件在 Agent 回复中显示图片**：agstew 现在从 `~/.agstew/plugins/<name>/` 加载可选插件（一个 `plugin.toml` 清单，插件 API 1，加上按需运行的辅助程序；从不常驻）。清单只声明固定的挂载点：`[[screen.match]]`（对窗格可见文字做正则匹配；动作 `image` 在命中处下方的占位行中绘制图片，可选的 `transform` 辅助程序负责把文件转换为 PNG）、`[[guide]]`（按角色和 Agent 追加到 Agent 指南中的文字）和 `[[command]]`（`agstew <name> ...`）。用 `agstew plugin list|install <dir>|enable|disable|remove` 管理插件；安装后默认禁用，`enable` 会列出它将运行的每个辅助程序（插件以你的身份运行，没有沙箱），每次变更后运行中的 Daemon 会重新扫描。第一个插件 [`plugins/inline-image`](./plugins/inline-image) 让 Agent 在回复中写出 `⟪agstew:img /绝对路径 rows=N [bg=...]⟫` 并跟上占位行：已连接的 TUI 隐藏标记并在该处绘制图片（iTerm2 / kitty / sixel，无法识别时退回半块字符），按终端真实的单元格像素尺寸渲染，随文字滚动；其辅助程序负责渲染 SVG（使用系统字体，含中日韩文字）、GIF 和 WebP。它不包含在发布包中：用 `plugins/inline-image/package.sh` 构建，再执行 `agstew plugin install target/plugins/inline-image --enable` 安装。详见 [docs/plugins_zh.md](./docs/plugins_zh.md)。
 - **`agstew show <file>`**：在每个已连接的 TUI 中打开居中的图片预览浮层（Esc 或 q 关闭）。PNG 与 JPEG 由 agstew 自行解码；其他格式需要启用带 `transform` 的插件（inline-image：SVG、GIF、WebP）。它从不启动 Daemon。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 与 `AGSTEW_IMAGE_CELL_PX` 可强制指定图形协议与单元格尺寸。

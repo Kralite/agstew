@@ -2,7 +2,9 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
-## Unreleased
+## 0.1.9
+
+_2026-12-16_
 
 - **Pictures in agent replies, through plugins**: agstew now loads optional plugins from `~/.agstew/plugins/<name>/` (a `plugin.toml` manifest, plugin API 1, plus helper programs run on demand; never a resident process). A manifest declares fixed mount points: `[[screen.match]]` (a regex over the visible text of panes; action `image` draws a picture in the placeholder rows under the hit, with an optional `transform` helper that converts a file to PNG), `[[guide]]` (text added to the agent guides, by role and agent) and `[[command]]` (`agstew <name> ...`). Manage them with `agstew plugin list|install <dir>|enable|disable|remove`; installed plugins start disabled, `enable` prints every helper they run (plugins run as you, without a sandbox), and the running daemon rescans after each change. The first plugin, [`plugins/inline-image`](./plugins/inline-image), lets an agent put `⟪agstew:img /abs/path rows=N [bg=...]⟫` followed by placeholder rows in its reply: the attached TUI hides the marker and draws the picture there (iTerm2 / kitty / sixel, half blocks as fallback), at the terminal's real cell size, following the text as it scrolls; its helper renders SVG (system fonts, CJK included), GIF and WebP. It is not part of the release archives: build and install it with `plugins/inline-image/package.sh` and `agstew plugin install target/plugins/inline-image --enable`. Details in [docs/plugins.md](./docs/plugins.md).
 - **`agstew show <file>`**: opens a centered preview overlay of an image in every attached TUI (Esc or q closes it). PNG and JPEG are decoded by agstew itself; other formats need an enabled plugin with a `transform` (inline-image: SVG, GIF, WebP). It never starts a daemon. `AGSTEW_IMAGE_PROTOCOL` and `AGSTEW_IMAGE_CELL_PX` in the TUI's environment force the graphics protocol and the cell size.
