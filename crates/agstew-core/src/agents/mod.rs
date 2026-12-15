@@ -425,11 +425,18 @@ pub fn worker_long_wait_rule(how: &str) -> String {
     )
 }
 
-/// Append the user's preferences section (`crate::prefs`) to a role guide.
+/// Shared by every guide (added after the role guide by [`with_prefs`]): an agent whose agstew
+/// calls cannot reach the daemon must not "repair" it. The pane's daemon runs (it holds the
+/// pane); the error almost always means a sandbox, and agstew already refuses to start a
+/// second daemon from a pane.
+pub const DAEMON_UNREACHABLE_RULE: &str = "If an agstew command fails with `cannot reach the agstew daemon socket`, do not try to repair it: never run `agstew start`, `agstew restart`, `agstew stop` or `agstew daemon run` for it, and never delete the socket or `daemon.lock`. Your pane's daemon is still running; something around you (usually your sandbox) blocks the socket. Tell the user, quoting the error, so they can let `agstew` run outside the sandbox.";
+
+/// Append the shared [`DAEMON_UNREACHABLE_RULE`] and the user's preferences section
+/// (`crate::prefs`) to a role guide.
 pub fn with_prefs(guide: String, ctx: &TaskSessionEnv) -> String {
     let home = submit::default_home_dir();
     format!(
-        "{guide}\n{}",
+        "{guide}\n- {DAEMON_UNREACHABLE_RULE}\n{}",
         crate::prefs::guide_section(&home, ctx.cwd.as_deref(), ctx.role)
     )
 }
@@ -466,6 +473,31 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
                 ctx.group_id, ctx.task_id, worker_long_wait_rule(LONG_WAIT_HOW_AGSTEW)
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_rule_tests {
+    use super::*;
+
+    #[test]
+    fn every_guide_says_not_to_repair_an_unreachable_daemon() {
+        for role in [TaskRole::Steward, TaskRole::Worker] {
+            let ctx = TaskSessionEnv {
+                group_id: "g1".into(),
+                task_id: "g1.t2".into(),
+                parent_id: Some("g1.t1".into()),
+                role,
+                socket_path: Some(PathBuf::from("/tmp/agstew-test.sock")),
+                cwd: None,
+            };
+            let reg = AgentRegistry::default();
+            for a in reg.adapters() {
+                assert!(a.render_guide(&ctx).contains(DAEMON_UNREACHABLE_RULE), "{} {role:?}", a.id());
+            }
+            assert!(generic_coordination_guide(&ctx).contains(DAEMON_UNREACHABLE_RULE));
+        }
+        assert!(DAEMON_UNREACHABLE_RULE.contains("cannot reach the agstew daemon socket"));
     }
 }
 

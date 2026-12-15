@@ -18,10 +18,20 @@
 `agstew reload` 让正在运行的守护进程在**同一个进程**内重新 `exec` 为你刚执行的 agstew 二进制（例如重新运行安装脚本之后的新版本）：
 
 1. 守护进程把全部状态（工作组、任务、布局、信箱、设置、每个窗格的 `vt100` 屏幕与日志环形缓冲）序列化到 `~/.agstew/handoff-<pid>.json`，并清除自己持有的所有 PTY 主端描述符上的 `FD_CLOEXEC`。
-2. 执行 `agstew daemon run --resume <文件>`。进程号不变，因此所有窗格进程仍是它的子进程（退出码仍可通过 `waitpid` 回收），所有 PTY 主端描述符都被继承下来。
-3. 新二进制从文件重建引擎、重新接管 PTY（并让全屏程序重绘一次），重新提供 Socket 服务。
+2. 执行 `agstew daemon run --resume <文件>`。进程号不变，因此所有窗格进程仍是它的子进程（退出码仍可通过 `waitpid` 回收），所有 PTY 主端描述符都被继承下来。`daemon.lock` 的描述符同样被继承；若新二进制的 `daemon run --help` 中含有 `takes over the daemon lock and listening socket`，监听 Socket 也一并继承：在 `exec` 之前清除它们的 `FD_CLOEXEC`（`exec` 失败则恢复），并把描述符编号写入文件（`daemon_lock_fd`、`listener_fd`，以及 Socket 的设备号和 inode；均为可选字段，任一方是旧版本都能工作）。
+3. 新二进制先读取交接文件，接管锁和监听 Socket（核对描述符确实是该锁文件 / 在该路径上监听的 Socket，再重新设置 `FD_CLOEXEC`），然后重建引擎、重新接管 PTY（并让全屏程序重绘一次），继续提供 Socket 服务。整个热重载期间锁从不释放，Socket 也从不拒绝连接：期间运行的命令在监听队列中等待，而不会看到失效的 Socket 并启动第二个守护进程。目标是旧版二进制时只交接锁（旧版忽略它，进程继续持有），Socket 由它重新 bind；来自旧版守护进程的交接文件两者都没有，新进程像全新启动一样获取锁并 bind。
 
 窗格里的 Shell 和 Agent 完全无感。`agstew watch` 流与阻塞中的 `agstew wait` 会自动重连（正常结束的 watch 会发送显式的 `WatchEnded` 帧，从而能识别出连接是被中断的），TUI 会在下一次请求时自动重连。早于此功能的旧守护进程无法交接，需要先执行一次 `agstew restart`。`start` / `stop` / `restart` 是常规的生命周期三件套：`stop`（以及 `restart` = stop + start）会关闭全部会话。
+
+### 单实例（`daemon.lock`）
+
+每个 Socket 目录只有一个守护进程：`<socket 目录>/daemon.lock`（`0600`，从不删除：新文件是另一个 inode，第二个守护进程就能锁住它）在守护进程整个生命周期内以排他 `flock` 持有，热重载期间也不释放；进程死亡（包括 `kill -9`）时由内核释放。持有者把 `pid`、`version`、`started_at_ms`、`socket` 写入其中。
+
+- **启动**（`daemon run`）：先获取锁，最多重试 10 秒（正在停止的守护进程可能还在保存最终快照）；Socket 已能连通或无法访问时提前放弃。锁被其他进程持有时：其 Socket 能应答就静默退出，否则报错并给出其 pid，不动任何东西。只有持锁者才会删除失效的 Socket（connect 返回 `ENOENT` / `ECONNREFUSED`；能应答的 Socket 属于旧版无锁守护进程，留给它）并 bind；bind 后立即记录 Socket 文件的设备号和 inode，然后轮转重启快照。不支持 `flock` 的文件系统（NFS、SMB）直接拒绝，错误信息建议使用本地磁盘上的 Socket。
+- **退出**（`SIGTERM`、`SIGHUP`、`agstew stop` / `restart`）：最终快照 → 仅当该路径仍是本守护进程 bind 的文件（`lstat` 设备号 + inode）时删除 Socket → 释放锁 → 退出。
+- **被取代的守护进程**：锁文件被替换（描述符的 `fstat` 与路径的 `stat` 不同）的守护进程不再写重启快照、设置、`--discard` 归档，也不再推送 `codex queue` 唤醒。
+- **客户端**：`agstew stop` 等待锁释放（最多 30 秒），锁被持有时绝不删除 Socket；`agstew daemon status` 输出 `running`、`running but unreachable`（pid 取自锁文件，退出码 1）或 `stopped`；`agstew stop --force` 在核对之后（仍是持锁者、在加锁之前就已启动、`ps` 显示为 `agstew … --socket <socket> daemon run`）向无法连接的持锁进程发送 SIGTERM。需要守护进程的命令只在无人持锁且 Socket 缺失或被拒绝时才启动新的，并且在 `$AGSTEW_SOCKET` 就是目标 Socket 的 agstew 窗格中绝不启动（该守护进程必定在运行：那里连接失败就是错误，通常是沙箱所致）。这样启动的守护进程运行在独立会话中（`setsid`），不带调用者的 `AGSTEW_*` 窗格变量、窗格 Shim 目录、Agent 会话 ID 和 `CODEX_SANDBOX*`。不做沙箱自检，`daemon run` 也从不按环境变量拒绝：守护进程继承启动者的环境，而 `daemon run --resume` 必须在上一个镜像运行过的任何环境中都能工作。
+- **设置**：只有 `~/.agstew/agstew.sock` 上的守护进程读写 `~/.agstew/settings.json`；其他 Socket 上的守护进程使用其 Socket 旁边的 `settings.json`（若是 `~/.agstew` 内的其他 Socket，则为 `settings-<socket 文件名>.json`），从默认值开始。
 
 ### 重启后恢复（reboot snapshot）
 
@@ -45,8 +55,10 @@
 ### 后台生命周期与日志命令
 ```bash
 agstew start            # 按需启动守护进程并打开 TUI（--no-tui 仅启动）
-agstew stop             # 停止守护进程（关闭全部会话，下次启动可恢复）并移除 Socket 文件
+agstew stop             # 停止守护进程（关闭全部会话，下次启动可恢复），等待它释放 daemon.lock
 agstew stop --discard   # 同上，但不保留恢复（快照归档为 <时间>-discarded）
+agstew stop --force     # 守护进程持有 daemon.lock 但 Socket 无法连接：核对后发送 SIGTERM
+agstew daemon status    # running / running but unreachable（pid）/ stopped
 agstew restart          # stop + start：关闭全部会话（下次询问恢复，不会自动恢复）后重新启动并打开 TUI（--no-tui 仅重启；--discard）
 agstew reload           # 热重载到当前二进制，保留全部会话，并打开 TUI（--no-tui 仅重载）
 agstew resume           # 重启后：恢复上一个 Daemon 留下的会话（--list、--yes、-g、--task、--discard）

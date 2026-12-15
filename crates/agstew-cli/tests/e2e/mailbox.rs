@@ -167,26 +167,44 @@ pub fn watch_from_and_persistent_lifecycles() {
 
     let mut only_a = e.spawn_bg(Some(st), &["watch", "--from", &a.id, "--json"]);
     let mut forever = e.spawn_bg(Some(st), &["watch", "--persistent"]);
+    let mut plain = e.spawn_bg(Some(st), &["watch"]);
     e.wait_task(&s, "watchers registered", |t| t.waiting_on_mailbox);
 
+    // `waiting_on_mailbox` turns true with the first watcher to attach, so it does not prove
+    // all three are attached. Reports keep being sent until every watcher has printed one: a
+    // watcher prints only events broadcast after it attached.
+    let mut n = 0;
+    let mut last_report: Option<std::time::Instant> = None;
+    e.wait_until("every watcher attached", || {
+        let attached = only_a.lines().iter().any(|l| l.contains("from-a"))
+            && plain.lines().iter().any(|l| l.contains("from-a"))
+            && forever.lines().iter().any(|l| l.contains("from-a"));
+        if !attached && last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            n += 1;
+            last_report = Some(std::time::Instant::now());
+            e.ok_as(Some(as_task(&g, &a.id, Some(&s))), &["report", &format!("from-a {n}")]);
+        }
+        attached
+    });
     e.ok_as(Some(as_task(&g, &b.id, Some(&s))), &["report", "from-b"]);
-    e.ok_as(Some(as_task(&g, &a.id, Some(&s))), &["report", "from-a"]);
+    forever.wait_line("from-b");
+    plain.wait_line("from-b");
     let first: MailboxMessage = serde_json::from_str(&only_a.wait_line("from-a")).unwrap();
     assert_eq!(first.from_task_id, a.id);
     assert!(!only_a.lines().iter().any(|l| l.contains("from-b")));
-    forever.wait_line("from-b");
 
-    // `--from a` ends as soon as `a` exits even though `b` is still alive.
+    // `--from a` ends as soon as `a` exits even though `b` is still alive; the plain watch
+    // keeps running while `b` is alive.
     e.send(&a.id, "exit 0");
     assert_eq!(only_a.wait_exit(), Some(0));
+    plain.assert_running_for(Duration::from_millis(300));
 
     // A non-persistent watch ends (EOF, exit 0) once its last watched subtask is closed, even
     // though a user-initiated close produces no mailbox event; `--persistent` keeps streaming.
-    let mut plain = e.spawn_bg(Some(st), &["watch"]);
-    e.wait_until("plain watcher attached", || e.task(&s).waiting_on_mailbox);
     e.ok(&["kill", &b.id]);
     assert_eq!(plain.wait_exit(), Some(0));
-    assert!(!plain.lines().iter().any(|l| l.contains("event=exited")), "{:#?}", plain.lines());
+    let b_exited = format!("event=exited from={}", b.id);
+    assert!(!plain.lines().iter().any(|l| l.contains(&b_exited)), "{:#?}", plain.lines());
     forever.assert_running_for(Duration::from_millis(500));
     assert!(!forever.lines().iter().any(|l| l.contains("Subtask closed")));
 }
