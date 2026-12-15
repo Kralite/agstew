@@ -146,8 +146,12 @@ add-zsh-hook precmd _mouse_reporting_off
 
 ### 图片预览（`agstew show`）
 
-子窗格无法显示图片：它们的输出经虚拟屏幕再由 TUI 重绘，内联图片转义序列（iTerm2、kitty、sixel）会被丢弃，且子窗格 PTY 不报告像素尺寸（`wezterm imgcat` 会提示 "no size information"）。在任意子窗格运行 `agstew show <文件>`，daemon 会让每个已连接的 TUI 弹出预览：居中覆盖层（约占屏幕 80%），标题为文件名，图片按比例缩放适配（不会放大，SVG 例外：按覆盖层像素尺寸渲染），底部显示 `Esc/q close · <协议>`。打开期间 `Esc`、`q` 或 `Ctrl-C` 关闭，其余按键和点击都被忽略；关闭时显式删除 kitty 图片并整屏重绘（同时清掉 iTerm2 / sixel 的像素）。终端窗口尺寸变化时重新适配。
+子窗格无法显示图片：它们的输出经虚拟屏幕再由 TUI 重绘，内联图片转义序列（iTerm2、kitty、sixel）会被丢弃，且子窗格 PTY 不报告像素尺寸（`wezterm imgcat` 会提示 "no size information"）。在任意子窗格运行 `agstew show <文件>`，daemon 会让每个已连接的 TUI 弹出预览：居中覆盖层（约占屏幕 80%），标题为文件名，图片按比例缩放适配（不会放大，经插件转换的文件例外，例如 SVG：按覆盖层像素尺寸渲染），底部显示 `Esc/q close · <协议>`。打开期间 `Esc`、`q` 或 `Ctrl-C` 关闭，其余按键和点击都被忽略；关闭时显式删除 kitty 图片并整屏重绘（同时清掉 iTerm2 / sixel 的像素）。终端窗口尺寸变化时重新适配。
 
-- 格式：`.png`、`.jpg`/`.jpeg`、`.gif`、`.webp`、`.svg`/`.svgz`。SVG 在进程内用 `resvg` 渲染到白底上，字体来自系统（`fontdb`），`sans-serif` / `serif` 优先映射到中文字体，中文可正常显示。
+- 格式：agstew 自己解码 `.png` 和 `.jpg`/`.jpeg`。其他格式要经过已启用插件的 `transform` helper（[插件](./plugins_zh.md)）：inline-image 插件把 `.svg`/`.svgz`（系统字体，含中文）、`.gif`、`.webp` 渲染成 PNG。没有这样的插件时，命令行会拒绝该文件并给出提示。
 - 图形协议（`ratatui-image`）在第一次显示图片时确定：`TERM_PROGRAM` 为 WezTerm / iTerm.app 等 → iTerm2；否则查询终端（kitty 图形协议、DA1 回复中的 sixel）以及字符格像素尺寸（`CSI 16 t`）；1 秒内无应答则回退为 unicode 半块字符。在 TUI 的环境中设置 `AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks` 可强制指定。
 - 之后才连接的 TUI 不会重放先前的请求；请求不会跨 daemon 重启保存。
+
+### 窗格内嵌图片（插件）
+
+装了声明 `[[screen.match]]`、动作为 `image` 的插件（例如 inline-image）后，TUI 会扫描每个窗格的可见文字寻找标记，把图片画在每个标记下方的空白占位行上，并跟随文字滚动；占位区域被窗格边缘截断，或被弹窗、菜单、拖拽、预览层遮住时不画；图片移动或消失时，这一帧在一次同步更新中整屏重画。终端的图形协议在第一个标记出现时探测。规则、标记格式和局限见 [插件](./plugins_zh.md#动作-image属于-screenmatch)。

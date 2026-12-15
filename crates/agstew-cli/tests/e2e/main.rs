@@ -18,6 +18,8 @@
 //! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
 //! - `reboot`: restore after a reboot (SIGKILL of the daemon and every session), `agstew resume`.
 //! - `prefs`: `agstew prefs` files (global + per project) and their injection into every guide.
+//! - `plugins`: `agstew plugin …`, plugin guide text, plugin commands, refused manifests (the
+//!   pictures plugins draw in panes are in `tui`).
 //!
 //! See `docs/testing.md` for the design.
 //!
@@ -33,6 +35,7 @@ mod lifecycle;
 mod mailbox;
 mod nested;
 mod notify;
+mod plugins;
 mod prefs;
 mod reboot;
 mod screenshot;
@@ -56,6 +59,7 @@ fn main() {
     tests.extend(agents::tests());
     tests.extend(guides::tests());
     tests.extend(prefs::tests());
+    tests.extend(plugins::tests());
     tests.extend(wakeup::tests());
     tests.extend(codex_queue::tests());
     tests.extend(nested::tests());

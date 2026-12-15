@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::image_preview::{self, make_picker, ImageOverlay, PickerSource};
+use crate::inline::{decoration::DrawOutcome, InlineImages};
 use crate::term;
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
@@ -94,6 +95,8 @@ pub struct TuiApp {
     needs_full_redraw: bool,
     /// Screen size of the last frame.
     last_screen: Option<Rect>,
+    /// Plugin `screen.match` rules and the pictures they put in panes (see [`crate::inline`]).
+    inline: InlineImages,
 }
 
 impl TuiApp {
@@ -199,6 +202,7 @@ impl TuiApp {
             pending_raw_output: String::new(),
             needs_full_redraw: false,
             last_screen: None,
+            inline: InlineImages::default(),
         })
     }
 
@@ -701,12 +705,15 @@ impl TuiApp {
     }
 
     async fn refresh_state_and_screens(&mut self) -> Result<()> {
-        if let Some(RpcResponse::State { groups, notifications_enabled, image_show }) =
+        if let Some(RpcResponse::State { groups, notifications_enabled, image_show, plugins_rev }) =
             self.rpc(&RpcRequest::GetState { group_id: None }).await
         {
             self.groups = groups;
             // Follows a change made elsewhere (`agstew notify on|off`, another TUI).
             self.prefs.notifications_enabled = notifications_enabled;
+            if self.inline.rev != Some(plugins_rev) {
+                self.load_plugin_rules().await;
+            }
             self.take_image_show(image_show);
         }
         if self.groups.is_empty() {
@@ -3049,6 +3056,21 @@ impl TuiApp {
         }
     }
 
+    /// Fetch the enabled plugins' `screen.match` rules from the daemon.
+    async fn load_plugin_rules(&mut self) {
+        if let Some(RpcResponse::Plugins { rev, screen_match, problems }) = self.rpc(&RpcRequest::GetPlugins).await {
+            for p in &problems {
+                append_log(&self.socket_path, LogFileKind::Tui, "WARN", &format!("plugin {p}"));
+            }
+            self.inline.set_rules(rev, &screen_match, problems);
+        }
+    }
+
+    /// Whether frames draw plugin pictures (the caller wraps them in a synchronized update).
+    fn decorations_active(&self) -> bool {
+        self.inline.active()
+    }
+
     /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
     fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
         if std::mem::take(&mut self.needs_full_redraw) {
@@ -3060,25 +3082,64 @@ impl TuiApp {
         if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
             overlay.refit(picker, screen);
         }
+        // Inline pictures need the terminal's protocol and cell size: asked once, when the first
+        // marker shows up (the frame that found it drew nothing).
+        if self.picker.is_none() && std::mem::take(&mut self.inline.needs_picker) {
+            let picker = make_picker(self.picker_source);
+            append_log(
+                &self.socket_path,
+                LogFileKind::Tui,
+                "INFO",
+                &format!("inline images via {}", image_preview::protocol_name(picker.protocol_type())),
+            );
+            self.picker = Some(picker);
+        }
+        if self.draw_once(terminal, screen)?.needs_clear {
+            // A picture moved or went away: the terminal still shows it under cells ratatui
+            // thinks are unchanged, so repaint everything.
+            terminal.clear()?;
+            self.draw_once(terminal, screen)?;
+        }
+        Ok(())
+    }
+
+    fn draw_once<B: Backend>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
         let mut new_hit = HitMap::default();
+        let mut outcome = DrawOutcome::default();
         // Taken out for the frame: the workspace view borrows `self` while the overlay's
-        // image state is updated by rendering.
+        // image state and the inline pictures are updated by rendering.
         let mut overlay = self.image_overlay.take();
+        let mut inline = std::mem::take(&mut self.inline);
+        let picker = self.picker.clone();
         let drawn = terminal.draw(|f| {
-            new_hit = draw_workspace(f, &self.render_view());
+            let view = self.render_view();
+            new_hit = draw_workspace(f, &view);
+            // Pictures are hidden under anything drawn over the panes.
+            let mut occluders: Vec<Rect> = Vec::new();
+            if overlay.is_some() || view.modal.is_some() || view.drag_source.is_some() {
+                occluders.push(screen);
+            }
+            occluders.extend(new_hit.context_menu_rect);
+            if let Some(ind) = view.drop_preview.and_then(|d| d.indicator()) {
+                occluders.push(ind.rect);
+            }
+            outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref());
             if let Some(o) = overlay.as_mut() {
                 o.draw(f);
             }
         });
         self.image_overlay = overlay;
+        self.inline = inline;
         drawn?;
         self.last_hit = new_hit;
-        Ok(())
+        Ok(outcome)
     }
 
     /// Escape sequences to write to the real terminal before the next frame.
     fn take_raw_output(&mut self) -> String {
-        std::mem::take(&mut self.pending_raw_output)
+        let mut out = std::mem::take(&mut self.pending_raw_output);
+        out.push_str(&self.inline.take_raw_output());
+        out
     }
 
     /// Open the overlay for a new `agstew show` request (see `image_seen_seq`).
@@ -3100,7 +3161,8 @@ impl TuiApp {
         let picker = self.picker.get_or_insert_with(|| make_picker(source));
         let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
         let screen = self.last_screen.unwrap_or(Rect::new(0, 0, w, h));
-        let overlay = ImageOverlay::open(picker, path, screen);
+        let transforms = self.inline.transforms();
+        let overlay = ImageOverlay::open(picker, path, screen, &transforms);
         append_log(
             &self.socket_path,
             LogFileKind::Tui,
@@ -3304,13 +3366,28 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
             last_refresh = Instant::now();
         }
 
-        let raw = app.take_raw_output();
+        // With plugin pictures on screen the frame (and a repaint it may need) is one
+        // synchronized update, so a picture that moves never flickers through a cleared screen.
+        let sync = app.decorations_active();
+        let mut raw = app.take_raw_output();
+        if sync {
+            raw.insert_str(0, SYNC_BEGIN);
+        }
         if !raw.is_empty() {
             use std::io::Write as _;
             terminal.backend_mut().write_all(raw.as_bytes())?;
             std::io::Write::flush(terminal.backend_mut())?;
         }
         app.draw_frame(&mut terminal)?;
+        let raw = app.take_raw_output();
+        if sync || !raw.is_empty() {
+            use std::io::Write as _;
+            terminal.backend_mut().write_all(raw.as_bytes())?;
+            if sync {
+                terminal.backend_mut().write_all(SYNC_END.as_bytes())?;
+            }
+            std::io::Write::flush(terminal.backend_mut())?;
+        }
 
         if event::poll(Duration::from_millis(16))? && app.dispatch_event(event::read()?).await {
             last_refresh = Instant::now() - tick_rate;
@@ -3332,6 +3409,10 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
     append_log(socket_path, LogFileKind::Tui, "INFO", "detached TUI cleanly");
     Ok(())
 }
+
+/// Synchronized output (DEC mode 2026): terminals that know it show the frame at once.
+const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
 
 /// Minimum column width / pane height (cells) a border drag can shrink a session area to.
 const SESSION_MIN_RESIZE_WIDTH: u16 = crate::render::SESSION_MIN_BOX_WIDTH;

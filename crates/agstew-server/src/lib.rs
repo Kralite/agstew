@@ -573,7 +573,16 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 groups: engine.get_state(group_id.as_deref()),
                 notifications_enabled: engine.notifications_enabled(),
                 image_show: engine.image_show(),
+                plugins_rev: engine.plugins_rev(),
             }),
+            RpcRequest::GetPlugins => {
+                let (rev, screen_match, problems) = engine.plugin_rules();
+                Ok(RpcResponse::Plugins { rev, screen_match, problems })
+            }
+            RpcRequest::ReloadPlugins => {
+                let (rev, screen_match, problems) = engine.reload_plugins();
+                Ok(RpcResponse::Plugins { rev, screen_match, problems })
+            }
             RpcRequest::ShowImage { path, from_task_id } => {
                 engine.show_image(&path, from_task_id.as_deref())?;
                 Ok(RpcResponse::Ok)

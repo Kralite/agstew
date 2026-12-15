@@ -1,3 +1,4 @@
+mod plugin_cmd;
 mod prefs_cmd;
 
 use agstew_core::{
@@ -45,6 +46,11 @@ Steward / Worker Coordination & Diagnostics:
   agstew logs --crash                     Inspect crash backtraces (~/.agstew/logs/crash.log)
   agstew logs --daemon                    Inspect background daemon log (~/.agstew/logs/daemon.log)
   agstew screenshot -f svg -o shot.svg    Capture what the TUI shows, headless and read-only
+
+Plugins (optional, ~/.agstew/plugins/<name>/plugin.toml; see `agstew plugin --help`):
+  agstew plugin install <dir> --enable    Install a local plugin directory and enable it
+  agstew plugin list                      Installed plugins, what they declare, why one is not loaded
+  agstew <command> ...                    A command an enabled plugin adds (`[[command]]`)
 
 Task IDs:
   Group-scoped: every WorkGroup numbers tasks from t1, full id is <group>.t<n> (e.g. g2.t3).
@@ -105,8 +111,9 @@ TUI draws the picture on the outer terminal: a centered overlay (about 80% of th
 with the file name, the image scaled to fit. Esc or q closes it; the screen is restored.
 
 Run it in any pane (or any shell that reaches the daemon through $AGSTEW_SOCKET): every attached
-TUI opens the preview. Supported: .png .jpg .jpeg .gif .webp .svg .svgz (SVG is rendered in
-process with the system fonts, CJK included).
+TUI opens the preview. PNG and JPEG are decoded by agstew itself; any other format needs an
+enabled plugin with a `transform` for it (the inline-image plugin renders .svg .svgz .gif .webp
+to PNG, SVG with the system fonts, CJK included); without one the file is refused.
 
 Graphics protocol: detected by the TUI when the first image is shown: iTerm2 for
 TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak it), otherwise the terminal
@@ -496,7 +503,7 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         json: bool,
     },
 
-    /// Show an image (PNG / JPEG / GIF / WebP / SVG) in a preview overlay of the attached agstew TUI
+    /// Show an image (PNG / JPEG; SVG and others with a plugin) in a preview overlay of the attached agstew TUI
     #[command(after_help = SHOW_AFTER_HELP)]
     Show {
         /// Image file (relative paths are resolved against the current directory)
@@ -657,6 +664,17 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         #[command(subcommand)]
         event: HookEvent,
     },
+
+    /// Optional plugins in ~/.agstew/plugins: list, install (local directory), enable, disable, remove
+    #[command(after_help = plugin_cmd::PLUGIN_AFTER_HELP)]
+    Plugin {
+        #[command(subcommand)]
+        action: plugin_cmd::PluginAction,
+    },
+
+    /// A command added by an enabled plugin (`[[command]]` in its plugin.toml)
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1348,6 +1366,8 @@ async fn async_main() -> Result<()> {
             }
         },
         Some(Commands::Prefs { action }) => prefs_cmd::run(action)?,
+        Some(Commands::Plugin { action }) => plugin_cmd::run(action, &socket_path).await?,
+        Some(Commands::External(args)) => plugin_cmd::run_external(args)?,
         Some(Commands::Notify { action }) => {
             ensure_daemon(&socket_path).await?;
             let mut client = UdsClient::connect(&socket_path).await?;
@@ -1772,7 +1792,21 @@ async fn async_main() -> Result<()> {
         Some(Commands::Show { file }) => {
             let path = std::path::absolute(&file)
                 .with_context(|| format!("cannot resolve {}", file.display()))?;
-            agstew_tui::image_preview::check_supported(&path)?;
+            let meta = std::fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("{} is not a file", path.display());
+            }
+            let transforms: Vec<_> = agstew_core::plugins::Registry::load(&agstew_core::agents::submit::default_home_dir())
+                .screen_match()
+                .into_iter()
+                .filter_map(|r| r.transform)
+                .collect();
+            if !agstew_tui::image_load::can_load(&path, &transforms) {
+                bail!(
+                    "cannot show .{} files: agstew decodes PNG and JPEG itself; other formats need an enabled plugin that converts them (e.g. inline-image for SVG, GIF, WebP: see `agstew plugin --help`)",
+                    agstew_tui::image_load::extension(&path)
+                );
+            }
             let mut client = UdsClient::connect(&socket_path).await.map_err(|_| {
                 anyhow!(
                     "no agstew daemon at {}: start the TUI (`agstew`) first",

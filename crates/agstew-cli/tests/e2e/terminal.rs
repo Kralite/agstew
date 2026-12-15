@@ -24,6 +24,7 @@ pub fn tests() -> Vec<Test> {
         sigtstp_restores_then_sigcont_reenters,
         show_draws_the_image_with_iterm2_under_wezterm_and_clears_it,
         show_draws_the_image_with_kitty_and_deletes_it,
+        inline_image_is_sent_once_and_repainted_when_it_moves,
     ]
 }
 
@@ -267,16 +268,11 @@ fn sigtstp_restores_then_sigcont_reenters() {
 /// Esc removes it (kitty: an explicit delete) and repaints the whole screen.
 fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], kitty: bool) {
     let e = E2e::new(name);
-    let svg = e.project.join("diagram.svg");
-    std::fs::write(
-        &svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#16a34a"/></svg>"##,
-    )
-    .unwrap();
+    crate::support::write_png(&e.project.join("diagram.png"), 200, 100);
     let mut t = PtyTui::start_with(&e, env);
     let mark = t.len();
-    let out = e.ok(&["show", "diagram.svg"]);
-    assert!(out.contains("diagram.svg"), "{out}");
+    let out = e.ok(&["show", "diagram.png"]);
+    assert!(out.contains("diagram.png"), "{out}");
     t.wait_for("cell size query", |o| contains(&o[mark..], "\x1b[16t") && contains(&o[mark..], "\x1b[5n"));
     let mut answer = String::from("\x1b[6;20;10t");
     if kitty {
@@ -288,7 +284,7 @@ fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], kitty: bool) {
     t.wait_for("image sent", |o| contains(&o[mark..], image));
     let proto = if kitty { "kitty" } else { "iterm2" };
     t.wait_for("overlay drawn", |o| {
-        contains(&o[mark..], "diagram.svg") && contains(&o[mark..], &format!("Esc/q close · {proto}"))
+        contains(&o[mark..], "diagram.png") && contains(&o[mark..], &format!("Esc/q close · {proto}"))
     });
     // Sent once, not on every frame.
     std::thread::sleep(Duration::from_millis(500));
@@ -320,4 +316,54 @@ fn show_draws_the_image_with_iterm2_under_wezterm_and_clears_it() {
 
 fn show_draws_the_image_with_kitty_and_deletes_it() {
     show_on_a_real_terminal("term-show-kitty", &[], true);
+}
+
+/// A plugin marker in a pane on the real TUI (iTerm2 protocol under WezTerm): the picture goes
+/// out once while it stays in place; when the text scrolls, the frame clears the screen and sends
+/// it again at its new place, all inside one synchronized update (`?2026h` … `?2026l`).
+fn inline_image_is_sent_once_and_repainted_when_it_moves() {
+    let e = E2e::new("term-inline-image");
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 120, 60);
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(&e, "demo", crate::tui::DEMO_PLUGIN, &crate::tui::demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    let (_g, s) = e.group_new("pics", None, &["sh"]);
+    let marker = e.script(
+        "marker.sh",
+        r#"printf '⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    let mut t = PtyTui::start_with(&e, &[("TERM_PROGRAM", "WezTerm")]);
+    let mark = t.len();
+    e.send(&s, &format!("seq 1 60; sh {marker} {} 4", png.display()));
+    // The first marker on screen makes the TUI ask the terminal for its cell size.
+    t.wait_for("cell size query", |o| contains(&o[mark..], "\x1b[16t") && contains(&o[mark..], "\x1b[5n"));
+    t.write(b"\x1b[6;20;10t\x1b[0n");
+    let image = "\x1b]1337;File=";
+    t.wait_for("picture sent", |o| contains(&o[mark..], image));
+    std::thread::sleep(Duration::from_millis(500));
+    let count = |o: &[u8]| o.windows(image.len()).filter(|w| *w == image.as_bytes()).count();
+    assert_eq!(count(&t.output()[mark..]), 1, "sent again while in place");
+    assert!(contains(&t.output()[mark..], "\x1b[?2026h") && contains(&t.output()[mark..], "\x1b[?2026l"));
+
+    let moved = t.len();
+    e.send(&s, "echo one");
+    t.wait_for("picture sent again after scrolling", |o| contains(&o[moved..], image));
+    let o = t.output();
+    let after = &o[moved..];
+    let find = |n: &str| after.windows(n.len()).position(|w| w == n.as_bytes());
+    let clear = find("\x1b[2J").expect("screen cleared");
+    let img = clear
+        + after[clear..].windows(image.len()).position(|w| w == image.as_bytes()).expect("picture sent after the clear");
+    // The frame that found the move, the clear and the repaint are one synchronized update.
+    let sync = after[..clear].windows(8).rposition(|w| w == b"\x1b[?2026h").expect("inside a synchronized update");
+    assert!(!after[sync..img].windows(8).any(|w| w == b"\x1b[?2026l"), "update ended before the repaint");
+    assert!(after[img..].windows(8).any(|w| w == b"\x1b[?2026l"), "update never ended");
+
+    let mark = t.len();
+    t.write(b"\x02");
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    assert_eq!(t.wait_exit().code(), Some(0));
+    assert_restored(&t.output(), mark, "Ctrl-b q after inline images");
 }

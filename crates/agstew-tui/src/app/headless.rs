@@ -308,6 +308,12 @@ impl HeadlessTui {
         self.terminal.backend().buffer()[(x, y)].fg
     }
 
+    /// Whether the cell at (x, y) is part of a picture (half blocks paint RGB backgrounds,
+    /// which pane text drawn from a vt100 screen of the fake agents never uses).
+    pub fn picture_at(&self, x: u16, y: u16) -> bool {
+        matches!(self.terminal.backend().buffer()[(x, y)].bg, Color::Rgb(..))
+    }
+
     pub fn hit_map(&self) -> &HitMap {
         &self.app.last_hit
     }

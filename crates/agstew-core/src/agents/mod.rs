@@ -172,9 +172,10 @@ pub trait AgentAdapter: Send + Sync {
     fn render_role_guide(&self, ctx: &TaskSessionEnv) -> String;
 
     /// The full guide injected into the agent: its role guide, then the user's local
-    /// preferences that apply to the task (`crate::prefs`).
+    /// preferences that apply to the task (`crate::prefs`), then the guide fragments of the
+    /// enabled plugins (`crate::plugins`).
     fn render_guide(&self, ctx: &TaskSessionEnv) -> String {
-        with_prefs(self.render_role_guide(ctx), ctx)
+        with_prefs(self.render_role_guide(ctx), ctx, Some(self.id()))
     }
 
     /// Build command + extra env vars when `agstew` directly spawns this agent (`--agent <id>`).
@@ -425,18 +426,20 @@ pub fn worker_long_wait_rule(how: &str) -> String {
     )
 }
 
-/// Append the user's preferences section (`crate::prefs`) to a role guide.
-pub fn with_prefs(guide: String, ctx: &TaskSessionEnv) -> String {
+/// Append the user's preferences section (`crate::prefs`) and the enabled plugins' guide
+/// fragments for `agent` (`crate::plugins`) to a role guide.
+pub fn with_prefs(guide: String, ctx: &TaskSessionEnv, agent: Option<&str>) -> String {
     let home = submit::default_home_dir();
     format!(
-        "{guide}\n{}",
-        crate::prefs::guide_section(&home, ctx.cwd.as_deref(), ctx.role)
+        "{guide}\n{}{}",
+        crate::prefs::guide_section(&home, ctx.cwd.as_deref(), ctx.role),
+        crate::plugins::guide_section(&home, ctx.role, agent)
     )
 }
 
 /// The guide for a task without a (known) agent adapter, including the user's preferences.
 pub fn generic_coordination_guide(ctx: &TaskSessionEnv) -> String {
-    with_prefs(generic_role_guide(ctx), ctx)
+    with_prefs(generic_role_guide(ctx), ctx, None)
 }
 
 /// The agent-neutral role guide (used by custom adapters and plain tasks).

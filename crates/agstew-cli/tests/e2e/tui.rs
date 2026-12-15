@@ -33,6 +33,7 @@ pub fn tests() -> Vec<Test> {
         notifications_switch_in_settings_and_the_center,
         status_bar_path_keeps_clear_of_the_hint,
         show_opens_an_image_overlay_and_esc_closes_it,
+        plugin_markers_draw_inline_images_that_follow_the_text,
     ]
 }
 
@@ -1234,16 +1235,15 @@ pub fn status_bar_path_keeps_clear_of_the_hint() {
 /// `agstew show <file>` (run from a pane, like an agent would) opens a centered preview overlay
 /// in the attached TUI (half blocks in the headless terminal); Esc / q close it and the workspace
 /// is drawn again; a TUI that attaches later does not replay the old request; bad files are
-/// refused by the CLI, and an undecodable one shows its error in the overlay.
+/// refused by the CLI (SVG without a plugin that converts it too), and an undecodable one shows
+/// its error in the overlay.
 pub fn show_opens_an_image_overlay_and_esc_closes_it() {
     let e = E2e::new("tui-show");
     let (g, s) = e.group_new("pics", None, &["sh"]);
+    let png = e.project.join("diagram.png");
+    crate::support::write_png(&png, 200, 100);
     let svg = e.project.join("diagram.svg");
-    std::fs::write(
-        &svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#2563eb"/><text x="20" y="60" font-size="30">架构</text></svg>"##,
-    )
-    .unwrap();
+    std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"/>").unwrap();
     let broken = e.project.join("broken.png");
     std::fs::write(&broken, b"not a png").unwrap();
     let notes = e.project.join("notes.txt");
@@ -1251,7 +1251,9 @@ pub fn show_opens_an_image_overlay_and_esc_closes_it() {
 
     // Refused before reaching the daemon.
     assert!(e.fails(&["show", "missing.png"]).contains("cannot read"));
-    assert!(e.fails(&["show", "notes.txt"]).contains("unsupported image type"));
+    assert!(e.fails(&["show", "notes.txt"]).contains("cannot show .txt files"));
+    let no_plugin = e.fails(&["show", "diagram.svg"]);
+    assert!(no_plugin.contains("cannot show .svg files") && no_plugin.contains("plugin"), "{no_plugin}");
 
     block_on(async {
         let mut t = attach(&e).await;
@@ -1259,20 +1261,20 @@ pub fn show_opens_an_image_overlay_and_esc_closes_it() {
         let before = t.text();
 
         // Relative path, resolved against the caller's directory; sent from Main's pane.
-        let out = e.ok_as(Some(as_task(&g, &s, None)), &["show", "diagram.svg"]);
-        assert!(out.contains(&svg.display().to_string()), "{out}");
-        see(&mut t, " diagram.svg ").await;
+        let out = e.ok_as(Some(as_task(&g, &s, None)), &["show", "diagram.png"]);
+        assert!(out.contains(&png.display().to_string()), "{out}");
+        see(&mut t, " diagram.png ").await;
         assert!(t.contains("Esc/q close · halfblocks"), "{}", t.text());
         assert!(t.contains("▀") || t.contains("▄"), "no half-block pixels:\n{}", t.text());
 
         // Mouse and other keys do nothing while it is open.
         t.key(KeyCode::Char('x')).await.unwrap();
         t.click(1, 1).await.unwrap();
-        assert!(t.contains(" diagram.svg "), "{}", t.text());
+        assert!(t.contains(" diagram.png "), "{}", t.text());
 
         t.key(KeyCode::Esc).await.unwrap();
         until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
-        assert!(t.contains(" 1:pics ") && !t.contains("diagram.svg"), "{}", t.text());
+        assert!(t.contains(" 1:pics ") && !t.contains("diagram.png"), "{}", t.text());
         assert_eq!(t.lines().len(), before.lines().count());
 
         // A TUI attaching now does not replay it.
@@ -1287,5 +1289,156 @@ pub fn show_opens_an_image_overlay_and_esc_closes_it() {
         assert!(t.contains("Cannot show"), "{}", t.text());
         t.key(KeyCode::Char('q')).await.unwrap();
         until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
+    });
+}
+
+/// Manifest of the e2e plugin `demo`: the inline-image marker rule with a transform for
+/// everything but PNG / JPEG, run by `bin/helper transform`.
+pub const DEMO_PLUGIN: &str = r#"
+name = "demo"
+version = "0.2.0"
+api = 1
+description = "e2e plugin"
+
+[[screen.match]]
+regex = '⟪agstew:img\s*(/\S+?)\s*rows=(\d+)\s*⟫'
+action = "image"
+path = "$1"
+rows = "$2"
+transform = { exec = "bin/helper", args = ["transform"], when = "ext not in [png, jpg, jpeg]", timeout_ms = 5000 }
+
+[[guide]]
+roles = ["worker"]
+agents = ["claude"]
+text = "DEMO-GUIDE: put a marker block in your reply."
+
+[[command]]
+name = "demo-cmd"
+exec = "bin/helper"
+args = ["cmd"]
+
+[[sidebar.panel]]
+title = "not a mount point"
+"#;
+
+/// The `demo` plugin's helper: `transform` records each request in `log` and answers with
+/// `png` (or an error for a file named `broken*`); `cmd` echoes its arguments and exits 7.
+pub fn demo_helper(png: &std::path::Path, log: &std::path::Path) -> String {
+    format!(
+        r#"case "$1" in
+transform)
+  req=$(cat)
+  printf '%s\n' "$req" >> '{log}'
+  case "$req" in *broken*) echo '{{"error":"cannot render broken"}}'; exit 0;; esac
+  echo '{{"output":"{png}"}}'
+  ;;
+cmd)
+  shift
+  echo "demo-cmd args: $* plugin=$AGSTEW_PLUGIN_NAME"
+  exit 7
+  ;;
+esac"#,
+        log = log.display(),
+        png = png.display()
+    )
+}
+
+/// Cells of a picture in the `rows` x `cols` box whose top-left is (x, y).
+fn picture_cells(t: &HeadlessTui, x: u16, y: u16, cols: u16, rows: u16) -> usize {
+    (y..y + rows).flat_map(|yy| (x..x + cols).map(move |xx| (xx, yy))).filter(|(xx, yy)| t.picture_at(*xx, *yy)).count()
+}
+
+/// A `screen.match` plugin draws pictures over marker blocks printed in a pane (half blocks in
+/// the headless TUI): PNG natively, SVG through the plugin's transform (called once per file and
+/// size, then cached), a helper error as a one-line badge; the picture follows the text when it
+/// scrolls, disappears with it, and is hidden under a popup. `agstew show` uses the transform too.
+pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
+    let e = E2e::new("tui-inline-images");
+    let (g, s) = e.group_new("pics", None, &["sh"]);
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 120, 60);
+    let svg = e.project.join("pic.svg");
+    std::fs::write(&svg, "<svg/>").unwrap();
+    let broken = e.project.join("broken.svg");
+    std::fs::write(&broken, "<svg/>").unwrap();
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(&e, "demo", DEMO_PLUGIN, &demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    // The marker block: a line before, the marker, N blank rows, a line after.
+    let marker = e.script(
+        "marker.sh",
+        r#"printf 'before\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    let _ = &g;
+
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 1:pics ").await;
+
+        // Fill the pane so that more output scrolls it.
+        e.send(&s, "seq 1 80");
+        see(&mut t, "79").await;
+        // PNG: decoded by agstew, drawn under the marker, left-aligned, within the 4 rows.
+        e.send(&s, &format!("sh {marker} {} 4", png.display()));
+        see(&mut t, "rows=4⟫").await;
+        let (x, y) = t.find("⟪agstew:img").unwrap();
+        until(&mut t, "PNG drawn", |t| t.picture_at(x, y + 1)).await;
+        assert_eq!(picture_cells(&t, 0, y + 5, W, 1), 0, "drawn past its placeholder");
+        assert_eq!(picture_cells(&t, 0, y, W, 1), 0, "drawn over the marker");
+        assert!(!t.picture_at(x.saturating_sub(1), y + 1), "not left-aligned on the marker");
+        let before = picture_cells(&t, x, y + 1, W - x, 4);
+
+        // More output scrolls the block up: the picture moves with it.
+        e.send(&s, "echo one; echo two");
+        until(&mut t, "text scrolled", |t| t.find("⟪agstew:img").is_some_and(|(_, ny)| ny < y)).await;
+        let (x2, y2) = t.find("⟪agstew:img").unwrap();
+        until(&mut t, "picture moved", |t| t.picture_at(x2, y2 + 1)).await;
+        assert_eq!(picture_cells(&t, x2, y2 + 1, W - x2, 4), before);
+        assert_eq!(picture_cells(&t, 0, y2 + 5, W, 1), 0);
+
+        // A popup over the screen hides it; closing it brings it back.
+        t.key(KeyCode::Char('?')).await.unwrap();
+        until(&mut t, "picture hidden under the popup", |t| picture_cells(t, 0, 0, W, H) == 0).await;
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "picture back", |t| t.picture_at(x2, y2 + 1)).await;
+
+        // Cleared away: no picture left.
+        e.send(&s, "clear");
+        until(&mut t, "marker gone", |t| !t.contains("⟪agstew:img")).await;
+        until(&mut t, "picture gone", |t| picture_cells(t, 0, 0, W, H) == 0).await;
+
+        // SVG: through the transform helper (JSON request with the pixel box), cached.
+        e.send(&s, &format!("seq 1 80; sh {marker} {} 3", svg.display()));
+        see(&mut t, "rows=3⟫").await;
+        let (x, y) = t.find("⟪agstew:img").unwrap();
+        until(&mut t, "SVG drawn", |t| t.picture_at(x, y + 1)).await;
+        let req = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(req.lines().count(), 1, "{req}");
+        assert!(req.contains("pic.svg") && req.contains("\"height_px\":60") && req.contains("cache_dir"), "{req}");
+        e.send(&s, "echo three");
+        until(&mut t, "SVG moved", |t| t.find("⟪agstew:img").is_some_and(|(_, ny)| ny < y)).await;
+        let (x, y) = t.find("⟪agstew:img").unwrap();
+        until(&mut t, "SVG drawn again", |t| t.picture_at(x, y + 1)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1, "transform not cached");
+
+        // A helper error: a badge in the placeholder, no picture.
+        e.send(&s, &format!("clear; sh {marker} {} 3", broken.display()));
+        see(&mut t, "demo: cannot render broken").await;
+        assert_eq!(picture_cells(&t, 0, 0, W, H), 0);
+
+        // `agstew show` converts an SVG with the same transform.
+        e.ok(&["show", svg.to_str().unwrap()]);
+        see(&mut t, " pic.svg ").await;
+        until(&mut t, "overlay picture", |t| picture_cells(t, 0, 0, W, H) > 0).await;
+        t.key(KeyCode::Esc).await.unwrap();
+        until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
+
+        // Disabled: no rule, no picture (the TUI follows the daemon's reload).
+        e.send(&s, &format!("clear; sh {marker} {} 3", png.display()));
+        see(&mut t, "rows=3⟫").await;
+        let (x, y) = t.find("⟪agstew:img").unwrap();
+        until(&mut t, "PNG drawn", |t| t.picture_at(x, y + 1)).await;
+        e.ok(&["plugin", "disable", "demo"]);
+        until(&mut t, "picture gone after disable", |t| picture_cells(t, 0, 0, W, H) == 0).await;
     });
 }

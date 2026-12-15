@@ -130,6 +130,8 @@ id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以�
    agstew prefs list                                              # 列出所有偏好文件
    ```
 
+5. **插件指南文本**：偏好之后是已启用插件（[插件](./plugins_zh.md)）中面向该任务角色和 agent 的 `[[guide]]` 片段，每段用 `<<< plugin <name> … >>>` 包起来。与偏好一样，在生成指南时读取；inline-image 插件用它把标记格式告诉 agent。
+
 ---
 
 ## 3. 内置 4 家主流 Agent 适配矩阵

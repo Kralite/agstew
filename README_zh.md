@@ -207,6 +207,8 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew notify list` / `raise [-k decision] "<标题>" ["<详情>"]` / `ack <id> [--reason …]` / `reopen <id>` / `on` / `off` / `status` | 列出、发起、处理和重新打开给用户的通知；打开或关闭通知 |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | 会话与布局控制、关闭子任务 |
 | `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | 你给 Agent 的偏好（全局 / 当前项目），注入每个新任务的指南 |
+| `agstew plugin list` / `install <dir> [--enable]` / `enable` / `disable` / `remove` | `~/.agstew/plugins` 中的可选插件（例如 inline-image：在 agent 回复里显示图片）；见 [docs/plugins_zh.md](./docs/plugins_zh.md) |
+| `agstew show <file>` | 在已连接 TUI 的预览层里显示图片（PNG / JPEG；SVG 等需插件） |
 | `agstew agents` / `context` / `install` | 列出适配器、输出注入的指南、可选的手动安装 |
 | `agstew logs --daemon` / `--crash` / `--tui` | `~/.agstew/logs/` 下的诊断日志 |
 

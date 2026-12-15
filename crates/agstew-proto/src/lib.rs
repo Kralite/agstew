@@ -680,6 +680,97 @@ pub struct ImageShow {
     pub at_ms: u64,
 }
 
+/// Plugin interface version this build of agstew implements (`api = …` in `plugin.toml`).
+/// See `docs/plugins.md`.
+pub const PLUGIN_API_VERSION: u32 = 1;
+
+/// A `[[screen.match]]` declaration of an enabled plugin, resolved by the daemon (paths made
+/// absolute) and handed to TUIs: a regex run over each visible pane row, and the action taken
+/// on a hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenMatchRule {
+    /// The plugin that declared it.
+    pub plugin: String,
+    /// Regex (`regex-lite` syntax) matched against a pane row (a marker wrapped over up to
+    /// [`SCREEN_MATCH_MAX_JOIN`] rows is joined first).
+    pub regex: String,
+    /// Built-in action: `image` (draw a picture in the placeholder area under the hit).
+    pub action: String,
+    /// Template of the image path (`$1`… are the regex's capture groups).
+    pub path: String,
+    /// Template of the placeholder height in rows, under the hit.
+    pub rows: String,
+    #[serde(default)]
+    pub transform: Option<TransformSpec>,
+}
+
+/// How many pane rows a `screen.match` hit may span (a long marker wrapped by the agent).
+pub const SCREEN_MATCH_MAX_JOIN: usize = 4;
+
+/// A plugin helper that turns an image file the host cannot decode into a PNG.
+/// Called once per (file, mtime, pixel size): JSON on stdin
+/// `{"input": path, "width_px": w, "height_px": h, "cache_dir": dir}`, JSON on stdout
+/// `{"output": "/abs/file.png"}` (or `{"error": "..."}`), then it exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransformSpec {
+    /// Absolute path of the helper executable.
+    pub exec: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// When to call it (see [`transform_applies`]); `None`: always.
+    #[serde(default)]
+    pub when: Option<String>,
+    /// The helper is killed after this long (and the image is not drawn).
+    pub timeout_ms: u64,
+    /// A directory the helper may write its output to (`~/.agstew/cache/plugins/<name>`).
+    pub cache_dir: String,
+}
+
+/// Parse a `when` condition on the file extension (lowercase, without the dot):
+/// `ext == svg`, `ext != png`, `ext in [svg, svgz]`, `ext not in [png, jpg]`, or `always`.
+/// Returns the condition as `(negated, extensions)`.
+pub fn parse_when(expr: &str) -> Result<(bool, Vec<String>), String> {
+    let e = expr.trim();
+    if e == "always" {
+        return Ok((true, Vec::new()));
+    }
+    let rest = e
+        .strip_prefix("ext")
+        .ok_or_else(|| format!("`when` must start with `ext` (or be `always`): {expr}"))?
+        .trim_start();
+    let (negated, list) = if let Some(r) = rest.strip_prefix("==") {
+        (false, r)
+    } else if let Some(r) = rest.strip_prefix("!=") {
+        (true, r)
+    } else if let Some(r) = rest.strip_prefix("not in") {
+        (true, r)
+    } else if let Some(r) = rest.strip_prefix("in") {
+        (false, r)
+    } else {
+        return Err(format!("`when` operator must be ==, !=, in or not in: {expr}"));
+    };
+    let list = list.trim().trim_start_matches('[').trim_end_matches(']');
+    let exts: Vec<String> = list
+        .split(',')
+        .map(|x| x.trim().trim_matches('"').trim_start_matches('.').to_ascii_lowercase())
+        .filter(|x| !x.is_empty())
+        .collect();
+    if exts.is_empty() {
+        return Err(format!("`when` names no extension: {expr}"));
+    }
+    Ok((negated, exts))
+}
+
+/// Whether a transform with condition `when` applies to a file with extension `ext`.
+/// A condition that does not parse never applies.
+pub fn transform_applies(when: Option<&str>, ext: &str) -> bool {
+    let Some(w) = when else { return true };
+    match parse_when(w) {
+        Ok((negated, exts)) => exts.iter().any(|x| x.eq_ignore_ascii_case(ext)) != negated,
+        Err(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateGroupParams {
     pub name: String,
@@ -792,6 +883,11 @@ pub enum RpcRequest {
         #[serde(default)]
         from_task_id: Option<TaskId>,
     },
+    /// The `screen.match` rules of the enabled plugins (answered with `Plugins`).
+    GetPlugins,
+    /// Scan `~/.agstew/plugins` again (after `agstew plugin enable|disable|install|remove`);
+    /// answered with `Plugins`.
+    ReloadPlugins,
     /// Mark notifications handled. `reason` is required when `by` is the steward.
     ResolveNotifications {
         ids: Vec<u64>,
@@ -958,6 +1054,7 @@ impl RpcRequest {
             | RpcRequest::GetSettings
             | RpcRequest::ListNotifications { .. }
             | RpcRequest::ListRestorable
+            | RpcRequest::GetPlugins
             | RpcRequest::WorktreeStatus { .. } => true,
             RpcRequest::GetInbox { mark_read, .. } => !mark_read,
             RpcRequest::CreateGroup(_)
@@ -984,6 +1081,8 @@ impl RpcRequest {
             | RpcRequest::RaiseNotification { .. }
             // Opens an overlay in every attached TUI.
             | RpcRequest::ShowImage { .. }
+            // Changes the plugin rules every attached TUI applies.
+            | RpcRequest::ReloadPlugins
             // Handling a notification changes what every attached TUI shows.
             | RpcRequest::ResolveNotifications { .. }
             | RpcRequest::ReopenNotifications { .. }
@@ -1088,6 +1187,8 @@ impl RpcRequest {
             }
             Self::Ping
             | Self::GetState { .. }
+            | Self::GetPlugins
+            | Self::ReloadPlugins
             | Self::CreateGroup(_)
             | Self::RenameGroup { .. }
             | Self::CloseGroup { .. }
@@ -1122,6 +1223,18 @@ pub enum RpcResponse {
         /// The latest `agstew show` request (see [`ImageShow`]); absent from older daemons.
         #[serde(default)]
         image_show: Option<ImageShow>,
+        /// Changes whenever the daemon loads its plugins (start, `ReloadPlugins`): a TUI that
+        /// saw another value asks `GetPlugins` again. Absent from older daemons: 0.
+        #[serde(default)]
+        plugins_rev: u64,
+    },
+    /// Answer to `GetPlugins` / `ReloadPlugins`.
+    Plugins {
+        rev: u64,
+        screen_match: Vec<ScreenMatchRule>,
+        /// One line per plugin that was not loaded, or per declaration that was ignored.
+        #[serde(default)]
+        problems: Vec<String>,
     },
     GroupCreated {
         group: WorkGroupInfo,
