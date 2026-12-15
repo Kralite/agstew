@@ -33,6 +33,7 @@ pub fn tests() -> Vec<Test> {
         notifications_switch_in_settings_and_the_center,
         status_bar_path_keeps_clear_of_the_hint,
         show_opens_an_image_overlay_and_esc_closes_it,
+        tui_on_a_daemon_without_plugins_never_asks_for_plugin_rules,
         plugin_markers_draw_inline_images_that_follow_the_text,
     ]
 }
@@ -1290,6 +1291,84 @@ pub fn show_opens_an_image_overlay_and_esc_closes_it() {
         t.key(KeyCode::Char('q')).await.unwrap();
         until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
     });
+}
+
+/// A socket in front of the real daemon that answers like a daemon older than plugins: `State`
+/// without `plugins_rev` / `image_show`, and `GetPlugins` refused as an unknown request (what an
+/// older daemon's parser says). Returns how many `GetPlugins` requests reached it.
+fn old_daemon_proxy(real: &std::path::Path, at: &std::path::Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::Ordering;
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = UnixListener::bind(at).unwrap();
+    let (real, counter) = (real.to_path_buf(), asked.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            let (real, counter) = (real.clone(), counter.clone());
+            std::thread::spawn(move || {
+                let Ok(daemon) = UnixStream::connect(&real) else { return };
+                let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
+                let mut to_daemon = daemon;
+                let mut to_client = client.try_clone().unwrap();
+                for line in BufReader::new(client).lines() {
+                    let Ok(line) = line else { return };
+                    let reply = if serde_json::from_str::<serde_json::Value>(&line)
+                        .is_ok_and(|v| v == serde_json::to_value(RpcRequest::GetPlugins).unwrap())
+                    {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        serde_json::to_string(&RpcResponse::Error {
+                            message: "invalid JSON request: unknown variant `GetPlugins`".into(),
+                        })
+                        .unwrap()
+                    } else {
+                        if writeln!(to_daemon, "{line}").is_err() {
+                            return;
+                        }
+                        let mut resp = String::new();
+                        if from_daemon.read_line(&mut resp).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                        if v["type"] == "state" {
+                            if let Some(state) = v.get_mut("data").and_then(|s| s.as_object_mut()) {
+                                assert!(state.remove("plugins_rev").is_some(), "{resp}");
+                                state.remove("image_show");
+                            }
+                        }
+                        v.to_string()
+                    };
+                    if writeln!(to_client, "{reply}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    asked
+}
+
+/// A TUI of this build attached to a daemon older than plugins (no `plugins_rev`, `GetPlugins`
+/// unknown) asks it nothing about plugins and shows no error: it used to send `GetPlugins` on
+/// every refresh and put the refusal in the status bar.
+pub fn tui_on_a_daemon_without_plugins_never_asks_for_plugin_rules() {
+    let e = E2e::new("tui-old-daemon");
+    e.group_new("old", None, &["sh"]);
+    let proxy = e.sock.with_file_name("old.sock");
+    let asked = old_daemon_proxy(&e.sock, &proxy);
+    block_on(async {
+        let mut t = HeadlessTui::attach(&proxy, &e.project.display().to_string(), W, H)
+            .await
+            .expect("attach headless TUI through the proxy");
+        t.disable_auto_copy();
+        see(&mut t, " 1:old ").await;
+        for _ in 0..5 {
+            t.tick().await.unwrap();
+        }
+        assert!(!t.contains("unknown variant"), "{}", t.text());
+    });
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "GetPlugins sent to an old daemon");
 }
 
 /// Manifest of the e2e plugin `demo`: the inline-image marker rule with a transform for

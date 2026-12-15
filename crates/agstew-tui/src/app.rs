@@ -716,7 +716,13 @@ impl TuiApp {
             self.groups = groups;
             // Follows a change made elsewhere (`agstew notify on|off`, another TUI).
             self.prefs.notifications_enabled = notifications_enabled;
-            if self.inline.rev != Some(plugins_rev) {
+            if plugins_rev == 0 {
+                // A daemon older than plugins (no `plugins_rev`, no `GetPlugins`): no rules, and
+                // no request it would answer with an error on every refresh.
+                if self.inline.rev != Some(0) {
+                    self.inline.set_rules(0, &[], Vec::new());
+                }
+            } else if self.inline.rev != Some(plugins_rev) {
                 self.load_plugin_rules().await;
             }
             self.take_image_show(image_show);

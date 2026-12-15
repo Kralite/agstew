@@ -22,6 +22,7 @@ pub fn tests() -> Vec<crate::support::runner::Test> {
         auto_started_daemon_runs_in_its_own_session_without_pane_env,
         restart_waits_for_a_slow_final_snapshot,
         superseded_daemon_neither_removes_the_new_socket_nor_writes_state,
+        show_never_starts_a_daemon_and_says_why_it_cannot_reach_one,
     )
 }
 
@@ -392,4 +393,41 @@ pub fn superseded_daemon_neither_removes_the_new_socket_nor_writes_state() {
     assert!(e.ok(&["daemon", "status"]).starts_with("running"), "B still answers");
     assert!(e.ok(&["stop"]).contains("stopped"));
     let _ = b_proc.wait();
+}
+
+/// `agstew show` never starts a daemon, and when it cannot reach one it says why the way every
+/// other command does: none running (start the TUI), a pane of this socket (`cannot reach the
+/// agstew daemon socket`, never a new daemon), or a socket the caller may not reach while a
+/// daemon holds `daemon.lock` (its pid named).
+pub fn show_never_starts_a_daemon_and_says_why_it_cannot_reach_one() {
+    let e = E2e::new("show-unreachable");
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 4, 4);
+
+    let none = e.fails(&["show", "pic.png"]);
+    assert!(none.contains("no agstew daemon") && none.contains("start the TUI"), "{none}");
+    let out = e
+        .cmd()
+        .env("AGSTEW_TASK_ID", "g1.t2")
+        .env("AGSTEW_SOCKET", e.sock.display().to_string())
+        .args(["show", "pic.png"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("cannot reach the agstew daemon socket") && err.contains("agstew pane g1.t2"), "{err}");
+    assert!(!e.sock.exists() && daemon_pids(&e.sock).is_empty(), "nothing started");
+
+    e.group_new("keep", None, &["/bin/sh"]);
+    let pid = lock_pid(&e);
+    let mode = std::fs::metadata(&e.sock).unwrap().permissions().mode();
+    set_mode(&e.sock, 0o000);
+    let blocked = e.fails(&["show", "pic.png"]);
+    set_mode(&e.sock, mode);
+    assert!(
+        blocked.contains("cannot reach the agstew daemon socket") && blocked.contains(&format!("pid {pid}")),
+        "{blocked}"
+    );
+    assert_eq!(daemon_pids(&e.sock), vec![pid], "still the one daemon");
+    assert!(e.ok(&["show", "pic.png"]).contains("pic.png"));
 }

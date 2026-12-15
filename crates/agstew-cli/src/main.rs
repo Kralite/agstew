@@ -127,7 +127,8 @@ TUI draws the picture on the outer terminal: a centered overlay (about 80% of th
 with the file name, the image scaled to fit. Esc or q closes it; the screen is restored.
 
 Run it in any pane (or any shell that reaches the daemon through $AGSTEW_SOCKET): every attached
-TUI opens the preview. PNG and JPEG are decoded by agstew itself; any other format needs an
+TUI opens the preview. It never starts a daemon: without one it says so, and a daemon it may not
+reach (a sandbox around the caller) fails with `cannot reach the agstew daemon socket`. PNG and JPEG are decoded by agstew itself; any other format needs an
 enabled plugin with a `transform` for it (the inline-image plugin renders .svg .svgz .gif .webp
 to PNG, SVG with the system fonts, CJK included); without one the file is refused.
 
@@ -1860,12 +1861,13 @@ async fn async_main() -> Result<()> {
                     agstew_tui::image_load::extension(&path)
                 );
             }
-            let mut client = UdsClient::connect(&socket_path).await.map_err(|_| {
+            let mut client = connect_running_daemon(&socket_path, || {
                 anyhow!(
                     "no agstew daemon at {}: start the TUI (`agstew`) first",
                     socket_path.display()
                 )
-            })?;
+            })
+            .await?;
             match client
                 .request(&RpcRequest::ShowImage {
                     path: path.to_string_lossy().to_string(),
@@ -3656,6 +3658,31 @@ async fn daemon_answers(socket_path: &Path) -> bool {
     match UdsClient::connect(socket_path).await {
         Ok(mut client) => client.request(&RpcRequest::Ping).await.is_ok(),
         Err(_) => false,
+    }
+}
+
+/// Connect to the daemon serving `socket_path` without ever starting one. When it cannot be
+/// reached, the error says why like [`ensure_daemon`] does (an agstew pane of this socket, a
+/// socket the caller may not reach, a daemon holding `daemon.lock`), so an agent sees
+/// `cannot reach the agstew daemon socket`; `none` is the error for "no daemon runs".
+async fn connect_running_daemon(socket_path: &Path, none: impl FnOnce() -> anyhow::Error) -> Result<UdsClient> {
+    use agstew_server::lock::{lock_state, LockState};
+    use agstew_server::SocketProbe;
+    if let Ok(client) = UdsClient::connect(socket_path).await {
+        return Ok(client);
+    }
+    let probe = agstew_server::probe_socket(socket_path);
+    if let Some(task) = pane_task_for_socket(socket_path) {
+        return Err(agstew_server::pane_daemon_unreachable_error(socket_path, &task, &probe_reason(&probe)));
+    }
+    match (lock_state(socket_path), &probe) {
+        (LockState::Held(holder), _) => Err(agstew_server::lock_held_error(
+            socket_path,
+            holder.as_ref(),
+            &probe_reason(&probe),
+        )),
+        (_, SocketProbe::Blocked(err)) => Err(agstew_server::blocked_socket_error(socket_path, err)),
+        _ => Err(none()),
     }
 }
 
