@@ -16,7 +16,7 @@ use agstew_proto::{
     Notification, NotificationHandler, NotificationKind,
     ENV_GROUP_ID, ENV_TASK_ID,
 };
-use agstew_server::{default_settings_path, default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
+use agstew_server::{default_socket_path, run_uds_daemon_with_resume, UdsClient, WATCH_INTERRUPTED};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
@@ -69,10 +69,22 @@ Codex Steward Wakeup:
   AGSTEW_CODEX_QUEUE_WAKE=0 to turn the push (and its guide text) off.
 
 Daemon Socket:
-  Commands that need the daemon start it when its socket is missing or nobody listens on it
-  (a leftover file is replaced). If the socket exists but may not be reached (permission
-  denied, e.g. a sandbox around the calling agent), the command fails with an error and never
-  removes the socket or starts a second daemon; `stop` / `daemon status` report it the same way.
+  One daemon per socket directory: it holds <socket dir>/daemon.lock (pid, version, start time)
+  as long as it runs, also across `agstew reload`. Commands that need the daemon start it when
+  its socket is missing or nobody listens on it and no daemon holds the lock (a leftover file
+  is replaced). Nothing is started, and the socket is left alone, when:
+    - the socket exists but may not be reached (permission denied, e.g. a sandbox around the
+      calling agent): the command fails with an error;
+    - a daemon holds the lock: the command waits for it (up to 15s), else fails naming its pid;
+    - the command runs in an agstew pane ($AGSTEW_TASK_ID set) and $AGSTEW_SOCKET is this
+      socket: that pane's daemon must be running, so failing to reach it is an error (often a
+      sandbox), never a reason to start another.
+  `agstew daemon status` says running / running but unreachable (pid) / stopped; `agstew stop`
+  waits for the lock to be released, and `agstew stop --force` stops a daemon that holds the
+  lock but cannot be reached. A daemon started this way runs in its own session (setsid),
+  without the calling pane's AGSTEW_* variables, agent session ids or CODEX_SANDBOX*.
+  Settings: only the daemon on ~/.agstew/agstew.sock keeps ~/.agstew/settings.json; a daemon
+  on another socket keeps settings.json next to its socket.
 
 Session Environment (auto-injected into every agstew PTY):
   AGSTEW_SOCKET, AGSTEW_GROUP_ID, AGSTEW_TASK_ID (e.g. g1.t2), AGSTEW_PARENT_ID, AGSTEW_ROLE";
@@ -171,6 +183,9 @@ enum Commands {
         /// Keep nothing to restore: archive the final snapshot (~/.agstew/state/archive/<time>-discarded)
         #[arg(long)]
         discard: bool,
+        /// The daemon holds its daemon.lock but its socket cannot be reached: SIGTERM the pid the lock file names (checked first)
+        #[arg(long)]
+        force: bool,
     },
 
     /// Restart the daemon: stop it (CLOSING all sessions), start a fresh one, open the TUI
@@ -185,7 +200,7 @@ enum Commands {
     },
 
     /// Hot-reload the daemon onto this agstew binary, KEEPING all sessions, then open the TUI
-    #[command(after_help = "The running daemon re-executes itself as this (e.g. freshly installed) agstew binary in the same process: every pane process, screen, layout, mailbox and setting survives, and `agstew watch` / `wait` clients reconnect on their own. Use it after updating agstew.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.")]
+    #[command(after_help = "The running daemon re-executes itself as this (e.g. freshly installed) agstew binary in the same process: every pane process, screen, layout, mailbox and setting survives, and `agstew watch` / `wait` clients reconnect on their own. Use it after updating agstew.\n\nThe daemon keeps its <socket dir>/daemon.lock and, when the new binary takes it over, its listening socket across the exec: commands run meanwhile wait for it and never start a second daemon.\n\nThe TUI opens only when stdin and stdout are terminals; in scripts, or with --no-tui, it just prints the result.")]
     Reload {
         /// Only reload the daemon; don't open the TUI afterwards
         #[arg(long)]
@@ -663,11 +678,14 @@ enum HookEvent {
 enum DaemonAction {
     /// Ensure background daemon is running
     Start,
-    /// Gracefully stop background daemon, terminate managed PTYs, and remove socket
+    /// Gracefully stop background daemon, terminate managed PTYs, and remove its socket
     Stop {
         /// Keep nothing to restore (archive the final snapshot)
         #[arg(long)]
         discard: bool,
+        /// Signal an unreachable daemon that holds daemon.lock (see `agstew stop --help`)
+        #[arg(long)]
+        force: bool,
     },
     /// Stop any running daemon and start a clean background daemon instance
     Restart {
@@ -675,12 +693,12 @@ enum DaemonAction {
         #[arg(long)]
         discard: bool,
     },
-    /// Check daemon socket connection, active WorkGroup count, and task count
+    /// Daemon state: `running` (with WorkGroup and task counts), `running but unreachable` (pid from daemon.lock; exits 1), or `stopped`
     Status,
     /// Internal foreground server loop (spawned automatically)
-    #[command(hide = true)]
+    #[command(hide = true, after_help = DAEMON_RUN_AFTER_HELP)]
     Run {
-        /// Restore state from a live-restart hand-off file (internal)
+        /// Restore state from a live-restart hand-off file (internal; takes over the daemon lock and listening socket it names)
         #[arg(long)]
         resume: Option<PathBuf>,
     },
@@ -785,9 +803,21 @@ Nothing is restored by itself. WorkGroups and tasks you closed yourself are not 
 --discard: keep nothing to offer. The final snapshot is moved to \
 ~/.agstew/state/archive/<time>-discarded/ (kept, never deleted) and the next start does not ask.
 
+It returns once the daemon has saved its final snapshot and released <socket dir>/daemon.lock (at most 30s; it never removes a socket while a daemon holds the lock).
+
+--force: only for a daemon that holds daemon.lock but whose socket cannot be reached (`agstew daemon status` says `running but unreachable`). agstew first checks that the pid named in the lock file still holds the lock, is not reused (it started before the lock was taken), and runs `agstew … --socket <this socket> daemon run`; then it sends SIGTERM (the daemon saves its final snapshot and removes its own socket) and waits for the lock. A reachable daemon is stopped normally. Run it outside any sandbox; from inside one, use `agstew daemon status` and ask the user instead.
+
 Examples:
   agstew stop                # restorable next time (`agstew resume`, the TUI asks)
-  agstew stop --discard      # nothing to restore next time";
+  agstew stop --discard      # nothing to restore next time
+  agstew stop --force        # the daemon runs but its socket is unreachable";
+
+const DAEMON_RUN_AFTER_HELP: &str = "\
+Runs the daemon in the foreground (`agstew` starts it in the background on its own). It first \
+takes <socket dir>/daemon.lock, waiting up to 10s for a stopping daemon to release it. If \
+another daemon holds it, it exits quietly when that daemon's socket answers, and otherwise \
+fails naming its pid, leaving the socket alone. A filesystem without file locks (flock) is \
+refused: use a socket on a local disk.";
 
 const NOTIFY_AFTER_HELP: &str = "\
 Notifications are what the TUI's notification center (🔔, key `m`) shows the user. The daemon \
@@ -1060,7 +1090,10 @@ fn delegation_reminder_enabled(socket_path: &Path) -> bool {
             }
         }
     }
-    let file = agstew_core::agents::submit::default_home_dir().join(".agstew").join("settings.json");
+    let sock = env_non_empty(agstew_proto::ENV_SOCKET)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| socket_path.to_path_buf());
+    let file = agstew_server::settings_path_for(&sock);
     std::fs::read(file)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -1218,11 +1251,11 @@ async fn async_main() -> Result<()> {
                 .to_string();
             agstew_tui::run_tui(&socket_path, cwd).await?;
         }
-        Some(Commands::Stop { discard }) => {
-            stop_daemon(&socket_path, false, discard).await;
+        Some(Commands::Stop { discard, force }) => {
+            stop_daemon(&socket_path, false, discard, force).await?;
         }
         Some(Commands::Restart { no_tui, discard }) => {
-            stop_daemon(&socket_path, true, discard).await;
+            stop_daemon(&socket_path, true, discard, false).await?;
             ensure_daemon(&socket_path).await?;
             use std::io::IsTerminal;
             if no_tui || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -1288,17 +1321,18 @@ async fn async_main() -> Result<()> {
         }
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Run { resume } => {
-                run_uds_daemon_with_resume(socket_path, resume, Some(default_settings_path())).await?;
+                let settings = agstew_server::settings_path_for(&socket_path);
+                run_uds_daemon_with_resume(socket_path, resume, Some(settings)).await?;
             }
             DaemonAction::Start => {
                 ensure_daemon(&socket_path).await?;
                 println!("agstew daemon running at {}", socket_path.display());
             }
-            DaemonAction::Stop { discard } => {
-                stop_daemon(&socket_path, false, discard).await;
+            DaemonAction::Stop { discard, force } => {
+                stop_daemon(&socket_path, false, discard, force).await?;
             }
             DaemonAction::Restart { discard } => {
-                stop_daemon(&socket_path, true, discard).await;
+                stop_daemon(&socket_path, true, discard, false).await?;
                 ensure_daemon(&socket_path).await?;
                 println!("agstew daemon restarted at {}", socket_path.display());
             }
@@ -1317,12 +1351,25 @@ async fn async_main() -> Result<()> {
                             tasks
                         );
                     }
-                } else if let agstew_server::SocketProbe::Blocked(err) =
-                    agstew_server::probe_socket(&socket_path)
-                {
-                    return Err(agstew_server::blocked_socket_error(&socket_path, &err));
                 } else {
-                    println!("stopped socket={}", socket_path.display());
+                    use agstew_server::lock::{lock_state, LockState};
+                    let probe = agstew_server::probe_socket(&socket_path);
+                    match lock_state(&socket_path) {
+                        LockState::Held(holder) => {
+                            println!(
+                                "running but unreachable socket={} pid={}",
+                                socket_path.display(),
+                                holder.as_ref().map(|h| h.pid.to_string()).unwrap_or_else(|| "unknown".into())
+                            );
+                            return Err(agstew_server::lock_held_error(&socket_path, holder.as_ref(), &probe_reason(&probe)));
+                        }
+                        _ => {
+                            if let agstew_server::SocketProbe::Blocked(err) = probe {
+                                return Err(agstew_server::blocked_socket_error(&socket_path, &err));
+                            }
+                            println!("stopped socket={}", socket_path.display());
+                        }
+                    }
                 }
             }
         },
@@ -3251,60 +3298,6 @@ async fn print_restorable_hint(socket_path: &Path) {
     }
 }
 
-/// `agstew stop` / `restart` (`restart`: how the snapshot is labelled). The final snapshot
-/// stays restorable unless `discard`.
-async fn stop_daemon(socket_path: &Path, restart: bool, discard: bool) {
-    if let Ok(mut client) = UdsClient::connect(socket_path).await {
-        let groups = match client.request(&RpcRequest::GetState { group_id: None }).await {
-            Ok(RpcResponse::State { groups, .. }) => groups.len(),
-            _ => 0,
-        };
-        // A daemon older than `StopDaemon` refuses it: stop it the old way (it then saves a
-        // clean snapshot, offered as an `agstew stop`), and archive that ourselves on --discard.
-        let mut legacy = false;
-        if !matches!(client.request(&RpcRequest::StopDaemon { restart, discard }).await, Ok(RpcResponse::Ok)) {
-            legacy = true;
-            if let Ok(mut c) = UdsClient::connect(socket_path).await {
-                let _ = c.request(&RpcRequest::Shutdown).await;
-            }
-        }
-        for _ in 0..30 {
-            if UdsClient::connect(socket_path).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let _ = std::fs::remove_file(socket_path);
-        if legacy && discard {
-            if let Some(rt) = socket_path.parent() {
-                let _ = agstew_core::reboot::discard_current(rt);
-            }
-        }
-        println!("agstew daemon stopped.");
-        if groups > 0 {
-            if discard {
-                println!("Its {groups} WorkGroup(s) were archived under ~/.agstew/state/archive/ (--discard): nothing will be offered.");
-            } else {
-                println!(
-                    "Its {groups} WorkGroup(s) can be restored at the next start (the TUI asks; `agstew resume`). `{} --discard` keeps nothing.",
-                    if restart { "agstew restart" } else { "agstew stop" }
-                );
-            }
-        }
-    } else {
-        match agstew_server::probe_socket(socket_path) {
-            agstew_server::SocketProbe::Blocked(err) => {
-                eprintln!("agstew: {:#}", agstew_server::blocked_socket_error(socket_path, &err));
-                std::process::exit(1);
-            }
-            _ => {
-                let _ = std::fs::remove_file(socket_path);
-                println!("agstew daemon is not running.");
-            }
-        }
-    }
-}
-
 struct ScreenshotArgs {
     actions: Vec<String>,
     group: Option<String>,
@@ -3445,49 +3438,370 @@ async fn run_screenshot(socket_path: &Path, a: ScreenshotArgs) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_daemon(socket_path: &Path) -> Result<()> {
-    if let Ok(mut client) = UdsClient::connect(socket_path).await {
-        if client.request(&RpcRequest::Ping).await.is_ok() {
-            return Ok(());
-        }
-    }
-    // Only a missing or refused socket is stale. Anything else (EPERM / EACCES, typically a
-    // sandbox around this process) may hide a live daemon: never remove its socket or start a
-    // second daemon beside it.
-    if let agstew_server::SocketProbe::Blocked(err) = agstew_server::probe_socket(socket_path) {
-        return Err(agstew_server::blocked_socket_error(socket_path, &err));
-    }
+/// How long `ensure_daemon` waits for a daemon to answer: covers a new daemon's wait for the
+/// lock ([`agstew_server::lock::LOCK_WAIT`]) plus its start.
+const DAEMON_START_WAIT: Duration = Duration::from_secs(15);
+/// How long `stop` / `restart` wait for the daemon to save its final snapshot and let go of
+/// its `daemon.lock`.
+const DAEMON_STOP_WAIT: Duration = Duration::from_secs(30);
 
-    auto_host_setup();
+/// In an agstew pane whose own daemon serves `socket_path` ($AGSTEW_TASK_ID and
+/// $AGSTEW_SOCKET set, naming this socket): that pane's task id.
+fn pane_task_for_socket(socket_path: &Path) -> Option<String> {
+    let task = env_non_empty(ENV_TASK_ID)?;
+    let sock = env_non_empty(agstew_proto::ENV_SOCKET)?;
+    agstew_server::same_socket_path(Path::new(&sock), socket_path).then_some(task)
+}
+
+/// Variables a daemon started from a pane or an agent session must not inherit: the pane's
+/// identity (it would leak into the new daemon's panes), agent session ids and sandbox markers.
+fn daemon_env_removals() -> Vec<String> {
+    let mut keys: Vec<String> = [
+        agstew_proto::ENV_SOCKET,
+        ENV_GROUP_ID,
+        ENV_TASK_ID,
+        agstew_proto::ENV_PARENT_ID,
+        agstew_proto::ENV_ROLE,
+        "AGSTEW_GUIDE",
+        "AGSTEW_SHIMS_DIR",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    keys.extend(agstew_core::agents::AGENT_SESSION_ENV_VARS.iter().map(|s| s.to_string()));
+    keys.extend(std::env::vars_os().filter_map(|(k, _)| {
+        let k = k.to_str()?;
+        k.starts_with("CODEX_SANDBOX").then(|| k.to_string())
+    }));
+    keys
+}
+
+/// `$PATH` without the calling pane's shim directory (`$AGSTEW_SHIMS_DIR`), if it has one.
+fn path_without_pane_shims() -> Option<String> {
+    let shims = env_non_empty("AGSTEW_SHIMS_DIR")?;
+    let path = std::env::var("PATH").ok()?;
+    Some(path.split(':').filter(|p| *p != shims).collect::<Vec<_>>().join(":"))
+}
+
+/// Start `agstew daemon run` in the background: its own session (`setsid`: no controlling
+/// terminal, no hang-up when the calling pane closes), without the pane / agent variables.
+fn spawn_daemon(socket_path: &Path) -> Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
     let stderr_target = open_daemon_stderr_file(socket_path)
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
     let exe = agstew_core::shims::stable_agstew_exe(
         &std::env::current_exe().context("failed to locate current agstew executable")?,
     );
-    std::process::Command::new(exe)
-        .arg("--socket")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--socket")
         .arg(socket_path)
         .args(["daemon", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr_target)
-        .spawn()
-        .context("failed to spawn background agstew daemon")?;
+        .stderr(stderr_target);
+    for key in daemon_env_removals() {
+        cmd.env_remove(key);
+    }
+    if let Some(path) = path_without_pane_shims() {
+        cmd.env("PATH", path);
+    }
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().context("failed to spawn background agstew daemon")
+}
 
-    for _ in 0..40 {
+async fn daemon_answers(socket_path: &Path) -> bool {
+    match UdsClient::connect(socket_path).await {
+        Ok(mut client) => client.request(&RpcRequest::Ping).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// What the last connect attempt said, for error messages.
+fn probe_reason(probe: &agstew_server::SocketProbe) -> String {
+    match probe {
+        agstew_server::SocketProbe::Live => "the daemon did not answer".to_string(),
+        agstew_server::SocketProbe::Stale(kind) => std::io::Error::from(*kind).to_string(),
+        agstew_server::SocketProbe::Blocked(err) => err.to_string(),
+    }
+}
+
+/// Make sure a daemon serves `socket_path`, starting one when none runs.
+///
+/// Never starts one when (1) this runs in an agstew pane of the daemon on this very socket
+/// (it must be running; failing to reach it means a sandbox), (2) the socket exists but may
+/// not be reached, or (3) a daemon holds the directory's `daemon.lock` (it is starting, or its
+/// socket is unreachable): then it waits for that daemon or fails, leaving everything alone.
+async fn ensure_daemon(socket_path: &Path) -> Result<()> {
+    use agstew_server::lock::{lock_state, LockState};
+    use agstew_server::SocketProbe;
+    if daemon_answers(socket_path).await {
+        return Ok(());
+    }
+    let probe = agstew_server::probe_socket(socket_path);
+    if let Some(task) = pane_task_for_socket(socket_path) {
+        return Err(agstew_server::pane_daemon_unreachable_error(socket_path, &task, &probe_reason(&probe)));
+    }
+    let lock = lock_state(socket_path);
+    if let SocketProbe::Blocked(err) = &probe {
+        return Err(match lock {
+            LockState::Held(holder) => agstew_server::lock_held_error(socket_path, holder.as_ref(), err),
+            _ => agstew_server::blocked_socket_error(socket_path, err),
+        });
+    }
+    // A daemon that holds the lock (still starting) or accepts connections is waited for.
+    let mut child = None;
+    if !matches!(lock, LockState::Held(_)) && !matches!(probe, SocketProbe::Live) {
+        auto_host_setup();
+        child = Some(spawn_daemon(socket_path)?);
+    }
+    let deadline = std::time::Instant::now() + DAEMON_START_WAIT;
+    while std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(mut client) = UdsClient::connect(socket_path).await {
-            if client.request(&RpcRequest::Ping).await.is_ok() {
-                return Ok(());
+        if daemon_answers(socket_path).await {
+            return Ok(());
+        }
+        if let Some(c) = child.as_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                child = None;
+                // Exit 0: another daemon won the start; it is waited for like any other.
+                if !status.success() {
+                    let why = read_log_tail(socket_path, LogFileKind::Daemon, 40)
+                        .into_iter()
+                        .rev()
+                        .find_map(|l| l.strip_prefix("Error: ").map(str::to_string))
+                        .unwrap_or_default();
+                    bail!(
+                        "the agstew daemon for {} exited ({status}) instead of starting{}{why}",
+                        socket_path.display(),
+                        if why.is_empty() { "; see `agstew logs --daemon`" } else { ": " }
+                    );
+                }
             }
         }
     }
+    match lock_state(socket_path) {
+        LockState::Held(holder) => Err(agstew_server::lock_held_error(
+            socket_path,
+            holder.as_ref(),
+            &probe_reason(&agstew_server::probe_socket(socket_path)),
+        )),
+        _ => bail!("timed out waiting for agstew daemon to start at {}", socket_path.display()),
+    }
+}
 
-    bail!(
-        "timed out waiting for agstew daemon to start at {}",
-        socket_path.display()
-    )
+/// Wait until no daemon holds the lock (`Unknown`: cannot be checked, not waited on).
+async fn wait_lock_released(socket_path: &Path, timeout: Duration) -> bool {
+    use agstew_server::lock::{lock_state, LockState};
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !matches!(lock_state(socket_path), LockState::Held(_)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Remove a socket file only when it is provably stale: no daemon holds the lock and nobody
+/// listens on it.
+fn remove_stale_socket(socket_path: &Path) {
+    use agstew_server::lock::{lock_state, LockState};
+    if std::fs::symlink_metadata(socket_path).is_ok()
+        && matches!(lock_state(socket_path), LockState::Free)
+        && matches!(agstew_server::probe_socket(socket_path), agstew_server::SocketProbe::Stale(_))
+    {
+        let _ = std::fs::remove_file(socket_path);
+    }
+}
+
+/// `ps` elapsed time `[[DD-]HH:]MM:SS` in seconds.
+fn parse_etime(s: &str) -> Option<u64> {
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let (h, m, sec) = match parts.as_slice() {
+        [m, s] => (0, *m, *s),
+        [h, m, s] => (*h, *m, *s),
+        _ => return None,
+    };
+    Some(days * 86_400 + h * 3_600 + m * 60 + sec)
+}
+
+/// Before `stop --force` signals the pid named in `daemon.lock`, check that it is the lock
+/// holder and an agstew daemon for this socket:
+/// - the lock is held right now and the file still names this pid (not our own, not 1);
+/// - `ps` shows the process, its command is `<…agstew…> --socket <the socket the lock file
+///   names> daemon run …`, and that socket is the one asked for;
+/// - the process started before the lock was taken (a reused pid would be younger).
+fn verify_force_target(socket_path: &Path, holder: &agstew_server::lock::LockInfo) -> Result<()> {
+    use agstew_server::lock::{lock_state, read_lock_info, LockState};
+    let pid = holder.pid;
+    let refuse = |why: String| anyhow!("refusing to signal pid {pid}: {why}. Nothing was stopped or removed.");
+    if pid <= 1 || pid == std::process::id() {
+        return Err(refuse("not a daemon pid".into()));
+    }
+    if !matches!(lock_state(socket_path), LockState::Held(_)) || read_lock_info(socket_path).map(|i| i.pid) != Some(pid) {
+        return Err(refuse("it no longer holds daemon.lock".into()));
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "etime=", "-o", "args=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| refuse(format!("cannot run ps: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || text.is_empty() {
+        return Err(refuse("no such process".into()));
+    }
+    let (etime, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
+    let args = args.trim();
+    let program = args.split_whitespace().next().unwrap_or("");
+    let is_agstew = Path::new(program).file_name().is_some_and(|n| n.to_string_lossy().starts_with("agstew"));
+    let socket_arg = format!("--socket {}", holder.socket);
+    if !is_agstew || !args.contains(" daemon run") {
+        return Err(refuse(format!("it is not an agstew daemon (`{args}`)")));
+    }
+    if !args.contains(&socket_arg) || !agstew_server::same_socket_path(Path::new(&holder.socket), socket_path) {
+        return Err(refuse(format!("it does not serve {} (`{args}`)", socket_path.display())));
+    }
+    let now_ms = agstew_server::lock::LockInfo::current(socket_path).started_at_ms;
+    let started_ms = parse_etime(etime).map(|s| now_ms.saturating_sub(s * 1000));
+    if holder.started_at_ms > 0 && started_ms.is_some_and(|st| st > holder.started_at_ms + 2_000) {
+        return Err(refuse("the process started after the lock was taken (a reused pid)".into()));
+    }
+    Ok(())
+}
+
+/// `stop --force` on a daemon that holds the lock but cannot be reached: SIGTERM (it saves
+/// its final snapshot and removes its own socket), then wait for the lock.
+async fn force_stop(socket_path: &Path, holder: Option<agstew_server::lock::LockInfo>) -> Result<()> {
+    let holder = holder.ok_or_else(|| {
+        anyhow!("daemon.lock is held but names no pid; nothing was stopped or removed (see `agstew logs --daemon`)")
+    })?;
+    verify_force_target(socket_path, &holder)?;
+    // SAFETY: plain kill(2).
+    if unsafe { libc::kill(holder.pid as libc::pid_t, libc::SIGTERM) } != 0 {
+        bail!("could not signal pid {}: {}", holder.pid, std::io::Error::last_os_error());
+    }
+    println!("agstew: sent SIGTERM to the agstew daemon ({}).", holder.describe());
+    if !wait_lock_released(socket_path, DAEMON_STOP_WAIT).await {
+        bail!(
+            "the agstew daemon (pid {}) still holds daemon.lock {}s after SIGTERM; its socket was left alone. Check `agstew daemon status`; `kill -9 {}` only if it hangs.",
+            holder.pid,
+            DAEMON_STOP_WAIT.as_secs(),
+            holder.pid
+        );
+    }
+    remove_stale_socket(socket_path);
+    println!("agstew daemon stopped (--force). Its WorkGroups can be restored at the next start (`agstew resume`).");
+    Ok(())
+}
+
+/// `agstew stop` / `restart` (`restart`: how the snapshot is labelled). The final snapshot
+/// stays restorable unless `discard`. Returns once the daemon let go of its `daemon.lock`; a
+/// socket file is only removed when no daemon holds the lock and nobody listens on it.
+async fn stop_daemon(socket_path: &Path, restart: bool, discard: bool, force: bool) -> Result<()> {
+    use agstew_server::lock::{lock_state, LockState};
+    use agstew_server::SocketProbe;
+    if let Ok(mut client) = UdsClient::connect(socket_path).await {
+        let groups = match client.request(&RpcRequest::GetState { group_id: None }).await {
+            Ok(RpcResponse::State { groups, .. }) => groups.len(),
+            _ => 0,
+        };
+        // A daemon older than `StopDaemon` refuses it: stop it the old way (it then saves a
+        // clean snapshot, offered as an `agstew stop`), and archive that ourselves on --discard.
+        let mut legacy = false;
+        if !matches!(client.request(&RpcRequest::StopDaemon { restart, discard }).await, Ok(RpcResponse::Ok)) {
+            legacy = true;
+            if let Ok(mut c) = UdsClient::connect(socket_path).await {
+                let _ = c.request(&RpcRequest::Shutdown).await;
+            }
+        }
+        // The final snapshot can take a while: wait for the lock, never remove what it holds.
+        if !wait_lock_released(socket_path, DAEMON_STOP_WAIT).await {
+            let who = match lock_state(socket_path) {
+                LockState::Held(Some(h)) => h.describe(),
+                _ => "pid unknown".into(),
+            };
+            bail!(
+                "the agstew daemon ({who}) still holds daemon.lock {}s after being asked to stop (it may still be saving its final snapshot); its socket was left alone. Check again with `agstew daemon status`.",
+                DAEMON_STOP_WAIT.as_secs()
+            );
+        }
+        // A daemon without daemon.lock (older agstew): wait until it stops accepting.
+        for _ in 0..30 {
+            if UdsClient::connect(socket_path).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        remove_stale_socket(socket_path);
+        if legacy && discard {
+            if let Some(rt) = socket_path.parent() {
+                let _ = agstew_core::reboot::discard_current(rt);
+            }
+        }
+        println!("agstew daemon stopped.");
+        if groups > 0 {
+            if discard {
+                println!("Its {groups} WorkGroup(s) were archived under ~/.agstew/state/archive/ (--discard): nothing will be offered.");
+            } else {
+                println!(
+                    "Its {groups} WorkGroup(s) can be restored at the next start (the TUI asks; `agstew resume`). `{} --discard` keeps nothing.",
+                    if restart { "agstew restart" } else { "agstew stop" }
+                );
+            }
+        }
+        return Ok(());
+    }
+    let probe = agstew_server::probe_socket(socket_path);
+    match lock_state(socket_path) {
+        LockState::Held(holder) if force => force_stop(socket_path, holder).await,
+        LockState::Held(holder) => Err(agstew_server::lock_held_error(socket_path, holder.as_ref(), &probe_reason(&probe))),
+        _ if matches!(probe, SocketProbe::Blocked(_)) => {
+            let SocketProbe::Blocked(err) = probe else { unreachable!() };
+            Err(agstew_server::blocked_socket_error(socket_path, &err))
+        }
+        _ => {
+            remove_stale_socket(socket_path);
+            println!("agstew daemon is not running.");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod daemon_cli_tests {
+    use super::*;
+
+    #[test]
+    fn ps_elapsed_times_parse() {
+        assert_eq!(parse_etime("00:05"), Some(5));
+        assert_eq!(parse_etime("12:34"), Some(754));
+        assert_eq!(parse_etime("01:00:00"), Some(3600));
+        assert_eq!(parse_etime("2-03:04:05"), Some(2 * 86_400 + 3 * 3600 + 4 * 60 + 5));
+        assert_eq!(parse_etime("x"), None);
+    }
+
+    #[test]
+    fn auto_started_daemons_drop_pane_and_sandbox_variables() {
+        let keys = daemon_env_removals();
+        for k in ["AGSTEW_TASK_ID", "AGSTEW_GROUP_ID", "AGSTEW_PARENT_ID", "AGSTEW_ROLE", "AGSTEW_GUIDE", "AGSTEW_SHIMS_DIR", "AGSTEW_SOCKET", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"] {
+            assert!(keys.iter().any(|x| x == k), "{k}");
+        }
+    }
 }
 
 #[cfg(test)]

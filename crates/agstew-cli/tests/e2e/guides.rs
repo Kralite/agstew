@@ -352,12 +352,16 @@ pub fn claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not() {
     let file: Value =
         serde_json::from_slice(&std::fs::read(e.home.join(".agstew/settings.json")).unwrap()).unwrap();
     assert_eq!(file["delegation_reminder"], false, "[settings.json] off persisted: {file}");
-    // Without a reachable daemon the hook reads settings.json (off here), else defaults to on.
+    // Without a reachable daemon the hook reads that socket's settings file: settings.json next
+    // to a socket outside ~/.agstew (never ~/.agstew/settings.json, the default socket's own),
+    // else defaults to on.
     let gone = e.root.join("no-daemon.sock");
-    assert_eq!(hook(Some((&s, None)), &gone), "", "[hook/no-daemon] settings.json says off");
+    assert_eq!(hook(Some((&s, None)), &gone), out, "[hook/no-daemon] ~/.agstew/settings.json is not this socket's");
+    std::fs::write(e.root.join("settings.json"), r#"{"delegation_reminder":false}"#).unwrap();
+    assert_eq!(hook(Some((&s, None)), &gone), "", "[hook/no-daemon] its settings.json says off");
     set(true);
     assert_eq!(hook(Some((&s, None)), &sock), out, "[hook/on again]");
-    std::fs::remove_file(e.home.join(".agstew/settings.json")).unwrap();
+    std::fs::remove_file(e.root.join("settings.json")).unwrap();
     assert_eq!(hook(Some((&s, None)), &gone), out, "[hook/no-daemon] default on");
 }
 

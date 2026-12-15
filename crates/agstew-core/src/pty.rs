@@ -125,7 +125,8 @@ fn dup_cloexec(fd: RawFd) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(new) })
 }
 
-fn set_cloexec(fd: RawFd, on: bool) {
+/// Set or clear `FD_CLOEXEC` on `fd` (live restart hands descriptors across `exec`).
+pub fn set_cloexec(fd: RawFd, on: bool) {
     // SAFETY: plain flag update on a descriptor we own.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
