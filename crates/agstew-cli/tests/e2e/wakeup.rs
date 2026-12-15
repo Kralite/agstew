@@ -145,7 +145,7 @@ pub fn opencode_steward_blocking_wait_loop_drives_claude_worker() {
 }
 
 /// Every agent sends a direct message (`agstew send`) to every other agent's PTY from inside its
-/// own turn. Each delivery must use the *receiver's* submit key (cmd+enter, meta+enter,
+/// own turn. Each delivery must use the *receiver's* submit key (cmd+enter, alt+enter,
 /// ctrl+enter, `ctrl+x ctrl+s` chord, plain Enter) — a wrong key would leave it unsubmitted.
 pub fn direct_send_full_mesh_between_all_agents() {
     let e = E2e::new("send-mesh");

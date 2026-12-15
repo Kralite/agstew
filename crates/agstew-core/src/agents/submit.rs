@@ -282,10 +282,14 @@ pub fn inspect_agy_submit_key(home_dir: &Path) -> String {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&strip_jsonc_line_comments(&raw))
         {
             if let Some(obj) = val.as_object() {
+                // `cli.enter` is the action the real agy binds its submit key to ("Submits your
+                // prompt"; Enter by default). A user who moves it (e.g. to `alt+enter` / `ctrl+s`,
+                // with Enter rebound to `prompt.insert_newline`) only gets a newline from a bare
+                // Enter. The other names are kept for older or hand-written files.
                 let candidate_actions: &[&str] = if vim_mode {
-                    &["vim.insert.submit", "chat.submit", "cli.submit", "submit"]
+                    &["vim.insert.submit", "cli.enter", "chat.submit", "cli.submit", "submit"]
                 } else {
-                    &["chat.submit", "cli.submit", "submit"]
+                    &["cli.enter", "chat.submit", "cli.submit", "submit"]
                 };
                 for act in candidate_actions {
                     if let Some(entry) = obj.get(*act) {
@@ -542,6 +546,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inspect_agy_submit_key(&tmp), "ctrl+enter");
+
+        // 5. `agy` with Enter rebound to newline: the submit key is whatever `cli.enter` holds.
+        std::fs::write(tmp.join(".gemini/antigravity-cli/settings.json"), "{}").unwrap();
+        std::fs::write(
+            tmp.join(".gemini/antigravity-cli/keybindings.json"),
+            r#"{"cli.enter":["alt+enter","ctrl+s"],"prompt.insert_newline":["enter","shift+enter","ctrl+j"],"vim.insert.submit":["alt+enter"]}"#,
+        )
+        .unwrap();
+        assert_eq!(inspect_agy_submit_key(&tmp), "ctrl+s");
+        assert_eq!(encode_key_spec_to_frames("ctrl+s"), vec![vec![0x13]]);
+        // Only alt+enter bound: sent as CSI-u.
+        std::fs::write(
+            tmp.join(".gemini/antigravity-cli/keybindings.json"),
+            r#"{"cli.enter":["alt+enter"],"prompt.insert_newline":["enter"]}"#,
+        )
+        .unwrap();
+        assert_eq!(inspect_agy_submit_key(&tmp), "alt+enter");
+        assert_eq!(
+            encode_key_spec_to_frames(&inspect_agy_submit_key(&tmp)),
+            vec![b"\x1b[13;3u".to_vec()]
+        );
+        // agy's own default file keeps Enter on `cli.enter`.
+        std::fs::write(
+            tmp.join(".gemini/antigravity-cli/keybindings.json"),
+            r#"{"cli.enter":["enter"],"prompt.insert_newline":["shift+enter","ctrl+j"]}"#,
+        )
+        .unwrap();
+        assert_eq!(inspect_agy_submit_key(&tmp), "enter");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

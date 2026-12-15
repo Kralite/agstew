@@ -55,6 +55,10 @@ First-run Setup:
   No setup command is needed after the shell installer. On first launch agstew registers the agy
   SessionStart hook in ~/.gemini/config/hooks.json when ~/.gemini exists.
   Set AGSTEW_NO_AUTO_SETUP=1 to disable that (then run `agstew install` yourself if you want it).
+  agy's terminal sandbox blocks the daemon socket, so agy runs every `agstew` command outside it
+  (BypassSandbox: true) and asks you to approve each one. Run `agstew install` once to add the
+  `command(agstew)` allow rule to ~/.gemini/antigravity-cli/settings.json and stop the prompts
+  (first launch never writes that file).
 
 Codex Steward Wakeup:
   A Codex steward is woken on its subtask events by a one-line `[agstew event] ...` message the
@@ -396,7 +400,7 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
     },
 
     /// Block until new mailbox event(s) arrive, print plain text, and exit 0 (designed for `agy` Background Task wakeup)
-    #[command(after_help = "Examples:\n  agstew wait --any                 Wake on next unread/incoming event (use WaitMsBeforeAsync: 500 in agy)\n  agstew wait --all --timeout 300   Wait until all subtasks finish or any hits `blocked`")]
+    #[command(after_help = "Examples:\n  agstew wait --any                 Wake on next unread/incoming event (in agy: WaitMsBeforeAsync: 500, BypassSandbox: true)\n  agstew wait --all --timeout 300   Wait until all subtasks finish or any hits `blocked`")]
     Wait {
         /// Recipient task ID to wait on (defaults to $AGSTEW_TASK_ID or group steward)
         #[arg(long)]
@@ -595,8 +599,8 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         cleanup_worktree: bool,
     },
 
-    /// Optional: copy `agstew` into ~/.local/bin (or --bin-dir) and register host hooks (agy SessionStart)
-    #[command(after_help = "Not needed after the shell installer: it already puts agstew in ~/.local/bin and on PATH, the daemon creates pane shims on demand, and the agy hook is registered automatically on first launch when ~/.gemini exists (unless AGSTEW_NO_AUTO_SETUP=1). Use this for a custom --bin-dir, a source build, or to re-register hooks explicitly.\n\nWhen agstew itself was installed by Homebrew, the binary is left to Homebrew (no copy into ~/.local/bin); only pane shims and host hooks are set up.")]
+    /// Optional: copy `agstew` into ~/.local/bin (or --bin-dir) and register host hooks (agy SessionStart) and the agy sandbox allow rule
+    #[command(after_help = "Not needed after the shell installer: it already puts agstew in ~/.local/bin and on PATH, the daemon creates pane shims on demand, and the agy hook is registered automatically on first launch when ~/.gemini exists (unless AGSTEW_NO_AUTO_SETUP=1). Use this for a custom --bin-dir, a source build, or to re-register hooks explicitly.\n\nagy's terminal sandbox: only this command (never first launch) adds the `command(agstew)` allow rule to permissions.allow in ~/.gemini/antigravity-cli/settings.json (when that directory exists; the rest of the file is kept). agy has to run `agstew` outside its sandbox to reach the daemon socket (BypassSandbox: true); without the rule it asks you to approve each such command. --skip-agy-hook leaves the file alone; delete the rule to get the prompts back.\n\nWhen agstew itself was installed by Homebrew, the binary is left to Homebrew (no copy into ~/.local/bin); only pane shims and host hooks are set up.")]
     Install {
         /// Target bin directory in global PATH (defaults to ~/.local/bin)
         #[arg(long)]
@@ -606,7 +610,7 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
         #[arg(long)]
         agy_hooks_path: Option<PathBuf>,
 
-        /// Skip configuring host hooks (such as ~/.gemini/config/hooks.json)
+        /// Skip configuring host hooks (such as ~/.gemini/config/hooks.json) and agy's sandbox allow rule (~/.gemini/antigravity-cli/settings.json)
         #[arg(long)]
         skip_agy_hook: bool,
     },
@@ -2172,6 +2176,21 @@ fn run_install(
                 );
             }
         }
+        // agy's terminal sandbox: let it run `agstew` outside without asking each time.
+        let agy_settings = agstew_core::agents::agy::AgyAdapter::settings_json_path(&home);
+        match agstew_core::agents::agy::AgyAdapter::merge_command_allow_rule(&agy_settings) {
+            Ok(true) => println!(
+                "allowed `agstew` in agy's terminal sandbox ({}): {}",
+                agstew_core::agents::agy::AGY_COMMAND_ALLOW_RULE,
+                agy_settings.display()
+            ),
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "warning: {} was not changed ({e:#}); add \"{}\" to its permissions.allow yourself, or agy asks before each `agstew report`",
+                agy_settings.display(),
+                agstew_core::agents::agy::AGY_COMMAND_ALLOW_RULE
+            ),
+        }
     }
 
     Ok(())
@@ -2203,6 +2222,8 @@ fn auto_host_setup() {
         return;
     }
     let _ = agstew_core::agents::agy::AgyAdapter::merge_hooks_json(&hooks, &exe);
+    // agy's permission rule (`command(agstew)` in its settings.json) is never written here:
+    // only an explicit `agstew install` changes agy's permissions.
 }
 
 const UPDATE_API_DEFAULT: &str = "https://api.github.com/repos/Kralite/agstew/releases/latest";

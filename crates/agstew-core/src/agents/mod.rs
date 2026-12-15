@@ -446,7 +446,7 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
             "[agstew steward] group={} task={}\n\
              - {STEWARD_DELEGATION_RULE}\n\
              - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
-             - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
+             - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`, `BypassSandbox: true`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
              - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`\n\
              - Dispatching to an existing subtask (check `agstew status` first):\n\
                * `waiting_mailbox=true` (blocked inside `agstew wait`): use `agstew reply <id> \"...\"` (mailbox delivery).\n\

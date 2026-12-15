@@ -497,7 +497,14 @@ pub fn worker_guides_keep_long_waits_in_the_background() {
                 &["Background Task", "agstew spawn --title"],
             ),
             "agy" => (
-                &["Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500`)", "Reactive Wakeup"],
+                &[
+                    "Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500`)",
+                    "Reactive Wakeup",
+                    // agy's terminal sandbox blocks the daemon socket.
+                    "0. Antigravity's terminal sandbox blocks agstew's daemon socket",
+                    "run EVERY `agstew` command with `run_command` and `BypassSandbox: true`, from the first try",
+                    "(`WaitMsBeforeAsync: 500`, `BypassSandbox: true`)",
+                ],
                 &["run_in_background", "agstew spawn --title"],
             ),
             _ => (
