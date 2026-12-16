@@ -33,6 +33,9 @@ pub fn tests() -> Vec<Test> {
         popup_over_a_scrolling_pane_falls_back_and_leaves_a_correct_screen,
         other_terminals_keep_holding_and_sending_moved_pictures,
         wheel_scroll_without_terminal_scrolling_sends_once_soon_after,
+        picture_cut_at_the_top_then_scrolled_back_is_whole_again,
+        random_scroll_sequences_leave_what_a_full_redraw_draws,
+        random_streaming_under_a_fixed_input_box_leaves_what_a_full_redraw_draws,
     ]
 }
 
@@ -917,8 +920,6 @@ fn wheel_scroll_moves_the_picture_with_the_terminal_and_back() {
         if let Some(p) = sc.pictures().into_iter().next().filter(|p| p.cells < p.cols as usize * p.rows as usize) {
             break p;
         }
-        // (No further: agstew-core lets the offset pass the screen height, which a debug build
-        // of vt100 0.15 does not survive.)
         assert!(ticks < 5, "the picture never reached the pane's bottom: {:?}", sc.pictures());
     };
     let o = t.output();
@@ -937,6 +938,38 @@ fn wheel_scroll_moves_the_picture_with_the_terminal_and_back() {
     let p = pic(&a);
     assert_eq!((p.x, p.y, p.cells), (start.x, start.y, start.cols as usize * start.rows as usize), "whole again: {p:?}");
     assert_margins_reset(&t.output(), "wheel");
+
+    // Far back: more than one screen (12 ticks, 60 lines), then past the end of the scrollback
+    // (30 ticks, 150 lines; the offset once overflowed in vt100 past the screen's height), each
+    // tick 30 ms apart (some land in the same frame); the picture leaves the pane entirely.
+    let far = t.len();
+    let pane_rows = {
+        let sc = screen_of(&t.output());
+        let (top, bottom) = pane_rows(&sc, start.x as u16, start.y as u16);
+        (bottom - top) as usize
+    };
+    wheel(&mut t, true, 12);
+    quiet(&t);
+    let sc = screen_of(&t.output());
+    assert!(60 > pane_rows && sc.text().iter().any(|l| l.contains("[↑60]")), "60 lines back ({pane_rows}-row pane): {:?}", sc.text());
+    assert!(sc.pictures().is_empty(), "the picture left the pane: {:?}", sc.pictures());
+    wheel(&mut t, true, 30);
+    quiet(&t);
+    let sc = screen_of(&t.output());
+    let back = sc.text().iter().find_map(|l| l.split("[↑").nth(1).and_then(|r| r.split(']').next()).and_then(|n| n.parse::<usize>().ok()));
+    assert!(back.is_some_and(|n| n > 60 && n < 60 + 150), "stopped at the scrollback's end: {back:?}");
+    // Back to the live screen, the same way: the picture whole at its first place, sent once.
+    wheel(&mut t, false, 42);
+    quiet(&t);
+    let o = t.output();
+    let sends = count_of(&o[far..], IMAGE);
+    eprintln!("[bytes] {back:?} lines back and to the live screen: {} bytes, {sends} picture send(s)", o.len() - far);
+    assert_eq!(sends, 1, "sent once when it came back whole");
+    let a = assert_screen_matches_a_full_redraw(&t, "far back and back");
+    let p = pic(&a);
+    assert_eq!((p.x, p.y, p.cells), (start.x, start.y, start.cols as usize * start.rows as usize), "whole again: {p:?}");
+    assert!(!a.text().iter().any(|l| l.contains("[↑")), "back on the live screen");
+    assert_margins_reset(&t.output(), "wheel far");
 }
 
 /// A context menu over a pane that streams under a picture: nothing over the region may move
@@ -1039,4 +1072,313 @@ fn wheel_scroll_without_terminal_scrolling_sends_once_soon_after() {
     assert_eq!(count_of(&o[step..], IMAGE), 1, "sent once after the wheel scroll");
     assert_eq!(count_of(&o, "\x1b[?69h"), 0);
     assert!(delay < Duration::from_millis(1000), "sent {} ms after the wheel event", delay.as_millis());
+}
+
+/// The text of `n` cells from `(x, y)` (a wide glyph is one char).
+fn text_at(sc: &crate::support::vt::Screen, x: u16, y: u16, n: u16) -> String {
+    (x..(x + n).min(sc.w)).map(|x| sc.cell(x, y).ch.clone()).collect()
+}
+
+/// The rows `[top, bottom)` inside the pane whose left border is the column left of `x`, seen
+/// from its row `y`.
+fn pane_rows(sc: &crate::support::vt::Screen, x: u16, y: u16) -> (u16, u16) {
+    let border = |r: u16| sc.cell(x - 1, r).ch == "│";
+    let mut top = y;
+    while top > 0 && border(top - 1) {
+        top -= 1;
+    }
+    let mut bottom = y + 1;
+    while bottom < sc.h && border(bottom) {
+        bottom += 1;
+    }
+    (top, bottom)
+}
+
+/// Where a marker block's `after` line is, in rows below its picture's top row (taken from a
+/// whole picture).
+fn after_offset(sc: &crate::support::vt::Screen, p: &crate::support::vt::Picture) -> i32 {
+    let row = (p.y.max(0) as u16..sc.h).find(|&y| text_at(sc, p.x as u16, y, 5) == "after").expect("the block's after line");
+    row as i32 - p.y
+}
+
+/// A picture of a test scene: its id in the terminal model, its size, and where its block's
+/// last line (`trailer`, e.g. `after A`) is, in rows below the picture's top row.
+#[derive(Debug, Clone)]
+struct Block {
+    pic: u64,
+    rows: u16,
+    after: i32,
+    trailer: String,
+    /// Its label row is the plugin's `hide_above` (covered, and the picture drawn from it):
+    /// with the label out of view the picture is laid out from the marker row, one row lower.
+    hidden_label: bool,
+}
+
+/// A marker block script: `sh block.sh <png> <rows> <trailer> [<label>]` prints the label row
+/// (`agstew-img`, the demo plugin's `hide_above`, when not given; Claude Code shows the fence's
+/// language as `● agstew-img`, which is not hidden), the marker, `rows` blank placeholder rows and
+/// the trailer line.
+fn block_script(e: &E2e) -> String {
+    e.script(
+        "block.sh",
+        r#"printf '%s\n⟪agstew:img %s rows=%s⟫\n' "${4:-agstew-img}" "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo "$3""#,
+    )
+}
+
+/// Every picture in the pane area (`x`, rows `[top, bottom)`) is where the text says it is and
+/// shows every row of it inside the area: untorn, its block's trailer line `after` rows below
+/// its top row (when that row is in the area), and clipped only by the area's edges (a remnant
+/// of a picture the terminal scrolled partly out may show, but never at the wrong rows nor with
+/// a gap where the picture's rows are in view). With `settled`, every block wholly in the area
+/// also shows its picture, whole, at its place.
+fn assert_pictures_follow_the_text(sc: &crate::support::vt::Screen, area: (u16, u16, u16), blocks: &[Block], settled: bool, what: &str) {
+    let (x, top, bottom) = area;
+    let screen = || sc.text().join("\n");
+    let pictures = sc.pictures();
+    for p in pictures.iter().filter(|p| p.x == x as i32) {
+        assert!(p.consistent, "{what}: torn picture {p:?}");
+        let b = blocks.iter().find(|b| b.pic == p.pic).unwrap_or_else(|| panic!("{what}: unknown picture {p:?}"));
+        let want = (p.y.max(top as i32) as u16, (p.y + p.rows as i32).min(bottom as i32) as u16);
+        assert_eq!(p.shown, want, "{what}: picture {p:?} shows rows {:?}, its rows in view are {want:?}\n{}", p.shown, screen());
+        let trailer_at = |a: i32| text_at(sc, x, a as u16, b.trailer.chars().count() as u16) == b.trailer;
+        let a = p.y + b.after;
+        let in_area = |a: i32| (top as i32..bottom as i32).contains(&a);
+        let ok = !in_area(a) || trailer_at(a) || (b.hidden_label && in_area(a - 1) && trailer_at(a - 1));
+        assert!(ok, "{what}: picture {p:?} is not where its text is (row {a} should be {:?})\n{}", b.trailer, screen());
+    }
+    if !settled {
+        return;
+    }
+    for b in blocks {
+        for y in top..bottom {
+            // Laid out from the label row, or from the marker row when the label is out of view.
+            let mut ptop = y as i32 - b.after;
+            if b.hidden_label && ptop == top as i32 - 1 {
+                ptop += 1;
+            }
+            if text_at(sc, x, y, b.trailer.chars().count() as u16) != b.trailer || ptop < top as i32 {
+                continue;
+            }
+            let p = pictures.iter().find(|p| p.pic == b.pic && p.y == ptop);
+            assert!(
+                p.is_some_and(|p| p.whole() && p.rows == b.rows),
+                "{what}: the block of {:?} is in view (picture rows {ptop}..), its picture is not shown whole there: {pictures:?}\n{}",
+                b.trailer,
+                screen()
+            );
+        }
+    }
+}
+
+/// The screen of the user's report (WezTerm, iTerm2, a 12-row picture): output pushes the
+/// picture partly out of the pane's top (the terminal keeps its lower rows), then the wheel
+/// scrolls back up a little at a time. The rows under what was left of it did not change on the
+/// first tick (all placeholder rows), so it was taken as still and kept where it was; the next
+/// tick scrolled it down from there: the picture's lower rows showed at the top of its area, the
+/// rest blank, and it was never sent whole again. Now it must end up whole, at its place, the
+/// same as a full redraw.
+fn picture_cut_at_the_top_then_scrolled_back_is_whole_again() {
+    let e = E2e::new("term-scroll-cut-back");
+    let (mut t, s, png, _) = picture_tui(&e, &[("TERM_PROGRAM", "WezTerm")], "\x1b[6;34;17t\x1b[0n", 400);
+    let block = block_script(&e);
+    let steps = e.root.join("steps");
+    std::fs::create_dir_all(&steps).unwrap();
+    // The block as Claude Code shows it: `● agstew-img` (not hidden), the marker, 12 rows.
+    let scene = e.script(
+        "scene.sh",
+        &format!(
+            "clear; sh {block} {png} 12 after '● agstew-img'\ni=0; while :; do while [ ! -e {steps}/$i ]; do sleep 0.02; done; echo \"streamed line $i\"; i=$((i+1)); done",
+            png = png.display(),
+            steps = steps.display()
+        ),
+    );
+    let mark = t.len();
+    e.send(&s, &format!("sh {scene}"));
+    t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+    t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+    quiet(&t);
+    let sc = screen_of(&t.output());
+    let start = sc.pictures().into_iter().next().expect("the picture");
+    assert!(start.whole() && start.rows == 12, "{start:?}");
+    let after = after_offset(&sc, &start);
+    let blocks = [Block { pic: start.pic, rows: 12, after, trailer: "after".into(), hidden_label: false }];
+    let (top, bottom) = pane_rows(&sc, start.x as u16, start.y as u16);
+    let area = (start.x as u16, top, bottom);
+    // Stream one line at a time until 7 of its 12 rows have left the pane's top.
+    let mut i = 0;
+    let cut = loop {
+        std::fs::write(steps.join(i.to_string()), "").unwrap();
+        let line = format!("streamed line {i}");
+        t.wait_for(&line, |o| screen_of(o).text().iter().any(|l| l.contains(&line)));
+        i += 1;
+        let sc = screen_of(&t.output());
+        if let Some(p) = sc.pictures().into_iter().next().filter(|p| p.y <= top as i32 - 7) {
+            break p;
+        }
+        assert!(i < 80, "the picture never left the pane's top: {:?}\n{}", sc.pictures(), sc.text().join("\n"));
+    };
+    quiet(&t);
+    let sc = screen_of(&t.output());
+    assert_eq!(cut.y, top as i32 - 7, "{cut:?}");
+    assert_pictures_follow_the_text(&sc, area, &blocks, true, "cut at the top");
+    // Wheel up (into the scrollback) one tick at a time, waiting for each.
+    let (x, y) = (start.x as u16 + 3, top + 6);
+    for tick in 0..3 {
+        t.write(format!("\x1b[<64;{};{}M", x + 1, y + 1).as_bytes());
+        quiet(&t);
+        assert_pictures_follow_the_text(&screen_of(&t.output()), area, &blocks, true, &format!("wheel tick {}", tick + 1));
+    }
+    let a = assert_screen_matches_a_full_redraw(&t, "cut at the top, scrolled back");
+    let p = a.pictures().into_iter().next().expect("the picture");
+    assert!(p.whole(), "whole again: {p:?}");
+}
+
+/// A small deterministic random generator (xorshift64*) for the scroll sequences.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n.max(1)
+    }
+}
+
+/// The seeds the random scroll tests run (`AGSTEW_E2E_SCROLL_SEEDS=1,2,3` to choose others; a
+/// failure names its seed and every step that led to it).
+fn scroll_seeds(default: &[u64]) -> Vec<u64> {
+    match std::env::var("AGSTEW_E2E_SCROLL_SEEDS") {
+        Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().parse().expect("AGSTEW_E2E_SCROLL_SEEDS: numbers")).collect(),
+        _ => default.to_vec(),
+    }
+}
+
+/// A random scroll session over a pane with two pictures (WezTerm, iTerm2): output streamed
+/// in bursts (fast, or a line every 30 ms), wheel ticks up and down (alone, or several within a
+/// refresh, coalesced into one frame of a bigger move), pictures scrolled partly and wholly out
+/// of the pane and back, more than one screen into the scrollback and past its end (if
+/// `fixed_box`: under an input box fixed at the pane's bottom, the agent's own scroll region,
+/// so only the rows above it scroll). Each time the TUI is quiet: every picture is where its
+/// text is, clipped only at the area's edges, and every block in view shows its picture whole;
+/// at the end the screen is what a full redraw draws.
+fn random_scroll_session(seed: u64, fixed_box: bool, hidden_label: bool) {
+    let e = E2e::new(&format!("term-scroll-random-{}{seed}", if fixed_box { "box-" } else { "" }));
+    let what0 = format!("seed {seed}{}{}", if fixed_box { " (fixed box)" } else { "" }, if hidden_label { " (hidden labels)" } else { "" });
+    // Pictures of 10 and 5 rows (34 px cells): the scene's 23 rows fit in the pane.
+    let (mut t, s, png_a, _) = picture_tui(&e, &[("TERM_PROGRAM", "WezTerm")], "\x1b[6;34;17t\x1b[0n", 330);
+    let png_b = e.project.join("pic-b.png");
+    crate::support::write_png(&png_b, 150, 170);
+    let block = block_script(&e);
+    let label = if hidden_label { "agstew-img" } else { "● agstew-img" };
+    let steps = e.root.join("steps");
+    std::fs::create_dir_all(&steps).unwrap();
+    // The fixed box: three rows at the bottom, the rows above them the agent's scroll region.
+    let setup = if fixed_box {
+        "clear; rows=$(stty size | cut -d' ' -f1); b=$((rows-3)); printf '\\033[%d;1H────────────\\n> type here\\nstatus line' \"$((b+1))\"; printf '\\033[1;%dr\\033[1;1H' \"$b\"\n"
+    } else {
+        "clear\n"
+    };
+    let scene = e.script(
+        "scene.sh",
+        &format!(
+            "{setup}sh {block} {a} 10 'after A' '{label}'; echo mid 1; echo mid 2; sh {block} {b} 5 'after B' '{label}'\n\
+             n=0; while :; do while [ ! -e {steps}/$n ]; do sleep 0.02; done; read c slow < {steps}/$n; j=0\n\
+             while [ $j -lt $c ]; do echo \"streamed $n.$j\"; j=$((j+1)); [ $slow = 1 ] && sleep 0.03; done; n=$((n+1)); done",
+            a = png_a.display(),
+            b = png_b.display(),
+            steps = steps.display()
+        ),
+    );
+    let mark = t.len();
+    e.send(&s, &format!("sh {scene}"));
+    t.wait_for("both pictures sent", |o| count_of(&o[mark..], IMAGE) >= 2);
+    quiet(&t);
+    let sc = screen_of(&t.output());
+    let pics = sc.pictures();
+    assert_eq!(pics.len(), 2, "two pictures: {pics:?}\n{}", sc.text().join("\n"));
+    let blocks: Vec<Block> = pics
+        .iter()
+        .map(|p| {
+            let (row, trailer) = (p.y.max(0) as u16..sc.h)
+                .find_map(|y| ["after A", "after B"].into_iter().find(|t| text_at(&sc, p.x as u16, y, 7) == *t).map(|t| (y, t)))
+                .expect("the block's trailer");
+            assert!(p.whole(), "{p:?}");
+            Block { pic: p.pic, rows: p.rows, after: row as i32 - p.y, trailer: trailer.into(), hidden_label }
+        })
+        .collect();
+    let x = pics[0].x as u16;
+    let (top, mut bottom) = pane_rows(&sc, x, pics[0].y as u16);
+    if fixed_box {
+        bottom = (top..bottom).find(|&y| text_at(&sc, x, y, 4) == "────").expect("the fixed box");
+    }
+    let area = (x, top, bottom);
+    let mut rng = Rng::new(seed);
+    let mut log: Vec<String> = Vec::new();
+    let mut step = 0;
+    let wheel = |t: &mut PtyTui, up: bool| t.write(format!("\x1b[<{};{};{}M", if up { 64 } else { 65 }, x + 4, top + 4).as_bytes());
+    // Some output first, so that there is scrollback to scroll in.
+    for (c, slow) in [(10, 0), (8, 1)] {
+        std::fs::write(steps.join(step.to_string()), format!("{c} {slow}\n")).unwrap();
+        log.push(format!("stream {c}{}", if slow == 1 { " slow" } else { "" }));
+        step += 1;
+    }
+    for round in 0..14 {
+        for _ in 0..1 + rng.below(3) {
+            match rng.below(5) {
+                0 | 1 => {
+                    let (c, slow) = (1 + rng.below(8), rng.below(2));
+                    std::fs::write(steps.join(step.to_string()), format!("{c} {slow}\n")).unwrap();
+                    step += 1;
+                    log.push(format!("stream {c}{}", if slow == 1 { " slow" } else { "" }));
+                }
+                2 | 3 => {
+                    // Up into the scrollback more often than back (so it goes past one screen).
+                    let up = rng.below(5) < 3;
+                    let (ticks, gap) = (1 + rng.below(4), [5, 25, 70][rng.below(3) as usize]);
+                    for _ in 0..ticks {
+                        wheel(&mut t, up);
+                        std::thread::sleep(Duration::from_millis(gap));
+                    }
+                    log.push(format!("wheel {} x{ticks} every {gap} ms", if up { "up" } else { "down" }));
+                }
+                _ => {
+                    let ms = rng.below(150);
+                    std::thread::sleep(Duration::from_millis(ms));
+                    log.push(format!("pause {ms} ms"));
+                }
+            }
+        }
+        // Mostly let it settle and check; sometimes go on mid-motion.
+        if rng.below(10) < 7 || round == 13 {
+            quiet(&t);
+            log.push("quiet".into());
+            let what = format!("{what0}, after {log:?}");
+            assert_pictures_follow_the_text(&screen_of(&t.output()), area, &blocks, true, &what);
+        }
+    }
+    let what = format!("{what0}, at the end of {log:?}");
+    let a = assert_screen_matches_a_full_redraw(&t, &what);
+    assert_pictures_follow_the_text(&a, area, &blocks, true, &what);
+    assert_margins_reset(&t.output(), &what);
+    eprintln!("[random scroll] {what}: {} picture sends, {} region scrolls", count_of(&t.output(), IMAGE), count_of(&t.output(), "\x1b[?69h"));
+}
+
+/// [`random_scroll_session`] over a plain pane, for several seeds (labels hidden or shown as
+/// Claude Code shows them).
+fn random_scroll_sequences_leave_what_a_full_redraw_draws() {
+    for seed in scroll_seeds(&[1, 2, 3, 4]) {
+        random_scroll_session(seed, false, seed % 2 == 0);
+    }
+}
+
+/// [`random_scroll_session`] with an input box fixed at the pane's bottom.
+fn random_streaming_under_a_fixed_input_box_leaves_what_a_full_redraw_draws() {
+    for seed in scroll_seeds(&[11, 12]) {
+        random_scroll_session(seed, true, seed % 2 == 0);
+    }
 }

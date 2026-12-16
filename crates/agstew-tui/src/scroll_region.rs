@@ -8,11 +8,14 @@
 //! region are discarded, so a picture scrolled half out of a pane is clipped at its edge.
 //!
 //! Per frame and pane ([`detect`]): the pane's rows (before pictures are drawn) are compared with
-//! the previous frame's; when a run of rows moved by the same `k` rows and every picture on
-//! screen in the pane lies inside (or wholly outside) the rows that moved, the TUI writes
-//! [`Shift::sequence`] before the frame's cells, models the result in its copy of what the
-//! terminal shows ([`Shift::apply`]) and writes only the cells that differ from it. Anything else
-//! falls back to drawing the frame as usual (pictures that moved are held back and sent again).
+//! the previous frame's; when a run of rows (with a row of unique content in it) moved by the
+//! same `k` rows and every picture on screen in the pane lies inside (or wholly outside) the rows
+//! that moved, the TUI writes [`Shift::sequence`] before the frame's cells, models the result in
+//! its copy of what the terminal shows ([`Shift::apply`]) and writes only the cells that differ
+//! from it. Anything else falls back to drawing the frame as usual (pictures that moved are held
+//! back and sent again). Whatever the detection decided, a picture the terminal shows without its
+//! marker placing it this frame is kept only while the pane's text proves where it is
+//! ([`crate::raw_image::RawImage::proven`]); otherwise it is erased and sent again once whole.
 //!
 //! The margins and `DECLRMM` are reset at the end of the same sequence (and by
 //! [`crate::term::restore_sequence`]). `DECLRMM` changes the meaning of `CSI s` (it sets the
@@ -126,7 +129,8 @@ pub fn reset_sequence(screen_width: u16) -> String {
     format!("\x1b[1;{}s\x1b[?69l\x1b[r", screen_width.max(1))
 }
 
-fn row_hash(buf: &Buffer, y: u16, x0: u16, x1: u16) -> u64 {
+/// A hash of the cells of row `y`, columns `[x0, x1)`.
+pub fn row_hash(buf: &Buffer, y: u16, x0: u16, x1: u16) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for x in x0..x1 {
         buf[(x, y)].hash(&mut h);
@@ -138,8 +142,14 @@ fn row_hash(buf: &Buffer, y: u16, x0: u16, x1: u16) -> u64 {
 /// pictures were drawn), when the terminal can move the `pictures` on screen in it (their
 /// visible rectangles) with the text: the longest run of rows that all moved by the same `k`,
 /// grown by the `|k|` rows that scroll in, such that every picture lies inside it or wholly
-/// outside it, and at least one inside. `None` when the rows under every picture are
-/// unchanged, when nothing moved uniformly, or when a picture would be cut by the region's edge.
+/// outside it, and at least one inside. `None` when nothing moved, when nothing moved
+/// uniformly, or when a picture would be cut by the region's edge.
+///
+/// Only a row whose content is unique in the pane, before and after, tells where it moved to:
+/// a run counts when it holds one. Rows that repeat (blank lines, the placeholder rows under a
+/// picture, two identical blocks) match at several distances; a run of them alone (the rows
+/// under a picture compared one row up) is never taken for a move, and the rows under a picture
+/// that did not change say nothing about whether the text around it moved.
 pub fn detect(prev: &Buffer, cur: &Buffer, pane: Rect, pictures: &[Rect]) -> Option<Shift> {
     // DECSLRM ignores margins less than two columns apart (the whole width would scroll).
     if prev.area != cur.area || pane.intersection(cur.area) != pane || pane.height < 2 || pane.width < 2 {
@@ -153,9 +163,7 @@ pub fn detect(prev: &Buffer, cur: &Buffer, pane: Rect, pictures: &[Rect]) -> Opt
     let (x0, x1) = (pane.left(), pane.right());
     let old: Vec<u64> = (pane.top()..pane.bottom()).map(|y| row_hash(prev, y, x0, x1)).collect();
     let new: Vec<u64> = (pane.top()..pane.bottom()).map(|y| row_hash(cur, y, x0, x1)).collect();
-    // Pictures where they were, over the same rows: nothing to move.
-    let rel = |y: u16| (y - pane.y) as usize;
-    if pictures.iter().all(|p| (rel(p.top())..rel(p.bottom())).all(|i| old[i] == new[i])) {
+    if old == new {
         return None;
     }
     let blank = {
@@ -163,7 +171,13 @@ pub fn detect(prev: &Buffer, cur: &Buffer, pane: Rect, pictures: &[Rect]) -> Opt
         b.reset();
         row_hash(&b, 0, 0, pane.width)
     };
-    // Every run of rows that moved by the same `k` (with some text in it): (k, first row, end).
+    let mut seen: std::collections::HashMap<u64, (u32, u32)> = std::collections::HashMap::new();
+    for (o, n) in old.iter().zip(&new) {
+        seen.entry(*o).or_default().0 += 1;
+        seen.entry(*n).or_default().1 += 1;
+    }
+    let unique = |v: u64| v != blank && seen.get(&v) == Some(&(1, 1));
+    // Every run of rows that moved by the same `k`, with a unique row in it: (k, first row, end).
     let mut runs: Vec<(i32, i32, i32)> = Vec::new();
     for step in 1..h {
         for k in [step, -step] {
@@ -175,20 +189,19 @@ pub fn detect(prev: &Buffer, cur: &Buffer, pane: Rect, pictures: &[Rect]) -> Opt
                     continue;
                 }
                 let mut e = a;
-                let mut text = false;
+                let mut anchored = false;
                 while e < hi && new[e as usize] == old[(e + k) as usize] {
-                    text |= new[e as usize] != blank;
+                    anchored |= unique(new[e as usize]);
                     e += 1;
                 }
-                if text {
+                if anchored {
                     runs.push((k, a, e));
                 }
                 a = e;
             }
         }
     }
-    // How the content moved: the longest run (the smaller move on a tie). Repeated content (two
-    // identical blocks) also matches at other distances, in shorter runs: never taken.
+    // How the content moved: the longest run (the smaller move on a tie).
     let k = runs.iter().max_by_key(|(k, a, e)| (e - a, -k.abs()))?.0;
     // The region: that move's run carrying a picture still (partly) in view after it, with no
     // picture cut by its edge; the longest such.
@@ -349,6 +362,47 @@ mod tests {
         assert_eq!(detect(&p, &c, pane, &[Rect::new(0, 0, 8, 1)]), None, "the picture leaves: nothing to carry");
         // With the second block's picture on screen the real move (up 1) is found.
         assert_eq!(detect(&p, &c, pane, &[Rect::new(0, 0, 8, 1), Rect::new(0, 7, 8, 2)]), Some(Shift { region: pane, k: 1 }));
+    }
+
+    #[test]
+    fn a_move_is_found_when_the_rows_under_a_picture_look_the_same() {
+        // What is left of a picture cut at the pane's top (rows 0-3) lies over blank placeholder
+        // rows, and the block has more placeholder rows below it: one row up, the rows under it
+        // are blank again, but the text below moved: the shift is found and carries it.
+        let mut prev: Vec<String> = vec![String::new(); 6];
+        prev.extend(["after".to_string()]);
+        prev.extend(lines(5, 0));
+        let cur: Vec<String> = prev[1..].iter().cloned().chain(["line 5".to_string()]).collect();
+        let pane = Rect::new(0, 0, 20, 12);
+        let s = detect(&buf(20, &refs(&prev)), &buf(20, &refs(&cur)), pane, &[Rect::new(0, 0, 8, 4)]).expect("shift");
+        assert_eq!(s, Shift { region: pane, k: 1 });
+        // Back down (into the scrollback) by 2: found too.
+        let down: Vec<String> = [String::new(), String::new()].into_iter().chain(prev[..10].iter().cloned()).collect();
+        let s = detect(&buf(20, &refs(&prev)), &buf(20, &refs(&down)), pane, &[Rect::new(0, 0, 8, 4)]).expect("shift");
+        assert_eq!(s.k, -2);
+    }
+
+    #[test]
+    fn repeated_rows_alone_are_no_move() {
+        // A picture over 6 identical placeholder rows; only the line below it changes (text
+        // streamed in place). Its rows match their neighbours one row up or down, but no row
+        // with unique content moved: no shift (it used to take the rows under the picture,
+        // moved by one, for a scroll of the picture's own rows).
+        let mut prev: Vec<String> = lines(2, 0);
+        prev.extend(vec!["⠀".to_string(); 6]);
+        prev.extend(["after".to_string(), "typing".to_string()]);
+        let mut cur = prev.clone();
+        cur[9] = "typing more".into();
+        let pane = Rect::new(0, 0, 20, 10);
+        assert_eq!(detect(&buf(20, &refs(&prev)), &buf(20, &refs(&cur)), pane, &[Rect::new(0, 2, 8, 6)]), None);
+        // A big move (8 rows of a 10-row pane) next to a long run of identical rows: the move of
+        // the unique rows wins, not the placeholder rows matched one row off.
+        let mut prev: Vec<String> = vec!["⠀".to_string(); 7];
+        prev.extend(lines(3, 0));
+        let cur: Vec<String> = prev[8..].iter().cloned().chain(lines(8, 10)).collect();
+        assert_eq!(detect(&buf(20, &refs(&prev)), &buf(20, &refs(&cur)), pane, &[Rect::new(0, 0, 8, 7)]), None, "the picture leaves: nothing to carry");
+        let s = detect(&buf(20, &refs(&prev)), &buf(20, &refs(&cur)), pane, &[Rect::new(0, 7, 8, 2)]);
+        assert_eq!(s, Some(Shift { region: pane, k: 8 }));
     }
 
     #[test]

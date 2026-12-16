@@ -43,6 +43,15 @@ pub struct Picture {
     pub cells: usize,
     /// Every visible slice sits where the corner says (no torn or smeared picture).
     pub consistent: bool,
+    /// Screen rows with a visible slice: first and last + 1.
+    pub shown: (u16, u16),
+}
+
+impl Picture {
+    /// Whether every cell of it is on screen.
+    pub fn whole(&self) -> bool {
+        self.cells == self.cols as usize * self.rows as usize
+    }
 }
 
 pub struct Screen {
@@ -106,9 +115,13 @@ impl Screen {
                 let Some(s) = c.img else { continue };
                 let (cols, rows) = self.sizes.get(&s.pic).copied().unwrap_or((0, 0));
                 let (ox, oy) = (x as i32 - s.col as i32, y as i32 - s.row as i32);
-                let p = by.entry(s.pic).or_insert(Picture { pic: s.pic, x: ox, y: oy, cols, rows, cells: 0, consistent: true });
+                let y = y as u16;
+                let p = by
+                    .entry(s.pic)
+                    .or_insert(Picture { pic: s.pic, x: ox, y: oy, cols, rows, cells: 0, consistent: true, shown: (y, y + 1) });
                 p.cells += 1;
                 p.consistent &= (p.x, p.y) == (ox, oy);
+                p.shown = (p.shown.0.min(y), p.shown.1.max(y + 1));
             }
         }
         by.into_values().collect()

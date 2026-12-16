@@ -86,11 +86,26 @@ pub struct FrameMotion {
     /// When the user last scrolled with the wheel (over a pane).
     pub user_scroll: Option<Instant>,
     /// Pictures the terminal shows and keeps showing this frame (moved with the text, or what is
-    /// left of one it scrolled partly out of a pane): visible rectangle and the whole picture's
-    /// top row. A placement over one of them is not drawn (the matcher lays a picture out again
-    /// when the row above its marker leaves the pane: drawing that would send it again,
-    /// smaller), unless it is that picture, whole, at the same place.
-    pub remnants: Vec<(Rect, i32)>,
+    /// left of one it scrolled partly out of a pane), proven where the text has them.
+    pub remnants: Vec<Remnant>,
+}
+
+/// A picture the terminal shows that this frame keeps ([`FrameMotion::remnants`]).
+///
+/// A placement over it that is not that picture, whole, at the same place (the matcher lays a
+/// picture out again, one row lower, when the label row above its marker leaves the pane) is
+/// not drawn while the picture moves (it would be sent again on every pause of a scroll), nor
+/// before it is prepared: what the terminal shows stays. Once neither has moved for the settle
+/// time and it is ready, the placement is drawn (sent once): the screen at rest is what a full
+/// redraw shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Remnant {
+    /// Visible rectangle.
+    pub rect: Rect,
+    /// The whole picture's top row.
+    pub top: i32,
+    /// When the terminal last moved it with the text.
+    pub moved: Option<Instant>,
 }
 
 /// Decorators made so far (each one's pictures get their own ids).
@@ -539,24 +554,20 @@ impl ImageDecorator {
                 badge(f, rect, &format!("{}: {text}", p.plugin));
                 continue;
             }
-            if let Some((r, _)) =
-                motion.remnants.iter().find(|(r, top)| r.intersects(rect) && (*top, r.x) != (rect.y as i32, rect.x))
-            {
-                // Still opens in the overlay when clicked.
-                out.pictures.push(PictureHit { rect: *r, path: p.path.clone(), transform: p.transform.clone(), bg: p.bg });
-                continue;
-            }
-            out.covers.push(cover);
+            let remnant =
+                motion.remnants.iter().find(|g| g.rect.intersects(rect) && (g.top, g.rect.x) != (rect.y as i32, rect.x)).copied();
             let mtime = match std::fs::metadata(&p.path) {
                 Ok(m) if m.is_file() => m.modified().ok(),
+                _ if remnant.is_some() => None,
                 _ => {
+                    out.covers.push(cover);
                     badge(f, rect, &format!("{}: image not found: {}", p.plugin, p.path.display()));
                     continue;
                 }
             };
             let key = Key { path: p.path.clone(), mtime, cols: rect.width, rows: rect.height, bg: p.bg };
             let frame_no = self.frame_no;
-            if !self.entries.contains_key(&key) {
+            if !self.entries.contains_key(&key) && (remnant.is_none() || mtime.is_some()) {
                 self.request(key.clone(), p.transform.clone());
             }
             // Where this placement was: at the same place, else where the terminal moved it
@@ -579,6 +590,26 @@ impl ImageDecorator {
                 place = (rect, if carried(place.0) { place.1 } else { Some(now) });
             }
             now_places.entry(key.clone()).or_default().push(place);
+            if let Some(g) = remnant {
+                // What the terminal shows stays while it or this placement moves, and until this
+                // one is ready (see `Remnant`).
+                let ready = matches!(self.entries.get(&key), Some((Slot::Ready { .. }, _)));
+                let until = [g.moved, place.1]
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m + settle_for(m, motion.user_scroll))
+                    .filter(|t| *t > now)
+                    .max();
+                if !ready || until.is_some() || mtime.is_none() {
+                    if let Some(t) = until {
+                        out.wake_at = Some(out.wake_at.map_or(t, |w| w.min(t)));
+                    }
+                    // Still opens in the overlay when clicked.
+                    out.pictures.push(PictureHit { rect: g.rect, path: p.path.clone(), transform: p.transform.clone(), bg: p.bg });
+                    continue;
+                }
+            }
+            out.covers.push(cover);
             let Some((slot, used)) = self.entries.get_mut(&key) else { continue };
             match slot {
                 Slot::Pending => {
@@ -807,19 +838,41 @@ mod tests {
         t.draw(|f| out = d.draw(f, &[at(9)], &[], &motion)).unwrap();
         assert!(out.images.is_empty() && out.wake_at.is_some());
         // What is left of a picture scrolled partly out of the pane (top row 3, whole from row
-        // 2) is on screen: a placement laid out again over it is not drawn (nor prepared) ...
-        let remnant = FrameMotion { remnants: vec![(Rect::new(0, 3, 8, 1), 2)], ..Default::default() };
+        // 2), just moved by the terminal: a placement laid out again over it (the label row
+        // above its marker left) is not drawn while it moves, nor before it is prepared ...
+        let moving = FrameMotion { remnants: vec![Remnant { rect: Rect::new(0, 3, 8, 1), top: 2, moved: Some(Instant::now()) }], ..Default::default() };
         let mut buf = ratatui::buffer::Buffer::empty(Rect::default());
         let smaller = Placement { rect: Rect::new(0, 3, 10, 1), picture: Rect::new(0, 3, 10, 1), ..at(3) };
-        t.draw(|f| {
-            out = d.draw(f, std::slice::from_ref(&smaller), &[], &remnant);
-            buf = f.buffer_mut().clone();
-        })
-        .unwrap();
-        assert!(out.images.is_empty() && !out.loading && out.covers.is_empty(), "{out:?}");
+        let mut draw_smaller = |d: &mut ImageDecorator, t: &mut Terminal<TestBackend>, m: &FrameMotion| {
+            let mut out = DrawOutcome::default();
+            t.draw(|f| {
+                out = d.draw(f, std::slice::from_ref(&smaller), &[], m);
+                buf = f.buffer_mut().clone();
+            })
+            .unwrap();
+            (out, buf.clone())
+        };
+        let (out, buf) = draw_smaller(&mut d, &mut t, &moving);
+        assert!(out.images.is_empty() && out.covers.is_empty(), "{out:?}");
+        assert!(out.wake_at.is_some_and(|w| w > Instant::now()), "drawn again once it settled: {out:?}");
         assert!(!buf[(0, 3)].skip, "its cells are left to the caller");
-        // ... but the picture whole again where the remnant's picture is, is.
-        t.draw(|f| out = d.draw(f, &[at(2)], &[], &remnant)).unwrap();
+        assert_eq!(out.pictures.len(), 1, "it still opens on a click");
+        // ... once neither moved for the settle time and it is prepared, it is drawn (sent once):
+        // the screen at rest is what a full redraw shows.
+        let still = FrameMotion { remnants: vec![Remnant { moved: Some(Instant::now() - SETTLE * 2), ..moving.remnants[0] }], ..Default::default() };
+        let mut drawn = None;
+        for _ in 0..200 {
+            let (out, _) = draw_smaller(&mut d, &mut t, &still);
+            if !out.images.is_empty() {
+                drawn = Some(out);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut out = drawn.expect("the placement is drawn at rest");
+        assert_eq!((out.images[0].rect.y, out.covers.clone()), (3, vec![Rect::new(0, 3, 10, 1)]));
+        // The picture whole again where the remnant's picture is: drawn at once, moving or not.
+        t.draw(|f| out = d.draw(f, &[at(2)], &[], &moving)).unwrap();
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.covers, vec![Rect::new(0, 2, 10, 2)]);
         let _ = std::fs::remove_dir_all(&dir);

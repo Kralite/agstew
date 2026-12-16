@@ -70,12 +70,94 @@ pub struct RawImage {
     /// `rect` only for a picture the terminal scrolled partly out of a pane
     /// ([`crate::scroll_region`]): what is left of it stays, it is never sent like that.
     pub whole: (i32, u16),
+    /// The text of its pane around it when it was last drawn whole from its marker
+    /// ([`RawImages::remember_text`]): what proves it is still where the text says
+    /// ([`Self::proven`]) once the marker no longer places it.
+    pub text: Option<Arc<TextAround>>,
+    /// When the terminal last moved it with the text ([`RawImages::shift`]).
+    pub moved: Option<std::time::Instant>,
+}
+
+/// The rows of a picture's pane (hashes of their cells before pictures are drawn,
+/// [`crate::scroll_region::row_hash`]) when the picture was drawn whole from its marker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TextAround {
+    /// The pane's inner rectangle.
+    pane: Rect,
+    /// `rows[0]` is this many rows below the picture's top row (`<= 0`).
+    first: i32,
+    rows: Vec<u64>,
+    /// The rows under the picture (its placeholder rows): they say nothing about where it is.
+    under: Vec<u64>,
+}
+
+impl TextAround {
+    /// The rows of `pane` in `base` around a whole picture at `rect`.
+    pub fn of(base: &Buffer, pane: Rect, rect: Rect) -> Self {
+        let pane = pane.intersection(base.area);
+        let hash = |y: u16| crate::scroll_region::row_hash(base, y, pane.left(), pane.right());
+        Self {
+            pane,
+            first: pane.y as i32 - rect.y as i32,
+            rows: (pane.top()..pane.bottom()).map(hash).collect(),
+            under: (rect.top()..rect.bottom().min(pane.bottom())).map(hash).collect(),
+        }
+    }
+
+    /// What row `y` showed, for a picture whose top row is now `top`.
+    fn at(&self, top: i32, y: i32) -> Option<u64> {
+        usize::try_from(y - top - self.first).ok().and_then(|i| self.rows.get(i)).copied()
+    }
 }
 
 impl RawImage {
     /// A whole picture at `rect`.
     pub fn new(rect: Rect, id: u64, payload: Option<Arc<str>>) -> Self {
-        Self { rect, id, payload, whole: (rect.y as i32, rect.height) }
+        Self { rect, id, payload, whole: (rect.y as i32, rect.height), text: None, moved: None }
+    }
+
+    /// Whether the text of `pane` in `base` (this frame's cells before pictures) proves that the
+    /// picture the terminal shows at [`Self::rect`] is where the text has it, with every row of
+    /// it that is in view: the rows under it and next to it are the ones it had when it was last
+    /// drawn whole, up to a row on a side it is not cut at that is not one of its placeholder
+    /// rows (an anchor), and none of its cut-off rows is back in view (that row would show
+    /// blank: the terminal dropped it). A picture cut on both sides, or with no anchor in view,
+    /// is not proven.
+    pub fn proven(&self, base: &Buffer, pane: Rect) -> bool {
+        let Some(t) = self.text.as_deref() else { return false };
+        if t.pane != pane || pane.intersection(base.area) != pane || pane.intersection(self.rect) != self.rect {
+            return false;
+        }
+        let (top, height) = (self.whole.0, self.whole.1 as i32);
+        let r = self.rect;
+        let now = |y: i32| crate::scroll_region::row_hash(base, y as u16, pane.left(), pane.right());
+        let same = |y: i32| t.at(top, y).is_some_and(|h| h == now(y));
+        if !(r.top()..r.bottom()).all(|y| same(y as i32)) {
+            return false;
+        }
+        let (cut_top, cut_bottom) = (top < r.y as i32, top + height > r.bottom() as i32);
+        let (ptop, pbottom) = (pane.top() as i32, pane.bottom() as i32);
+        if cut_top && cut_bottom {
+            return false;
+        }
+        // A cut-off row back in view (the text moved the other way since).
+        if (cut_top && r.y as i32 > ptop && same(r.y as i32 - 1)) || (cut_bottom && (r.bottom() as i32) < pbottom && same(r.bottom() as i32)) {
+            return false;
+        }
+        // An anchor on a side it is not cut at: the same rows from the picture's edge to it.
+        let anchored = |ys: &mut dyn Iterator<Item = i32>| {
+            for y in ys {
+                let Some(h) = t.at(top, y) else { return false };
+                if h != now(y) {
+                    return false;
+                }
+                if !t.under.contains(&h) {
+                    return true;
+                }
+            }
+            false
+        };
+        (!cut_bottom && anchored(&mut (r.bottom() as i32..pbottom))) || (!cut_top && anchored(&mut (ptop..r.y as i32).rev()))
     }
 
     /// Whether only part of it is on screen (scrolled out of a pane by the terminal).
@@ -161,6 +243,17 @@ impl RawImages {
         self.on_screen.iter().filter(|s| s.payload.is_some())
     }
 
+    /// Record the text around each picture this frame drew whole from its marker (`base`: the
+    /// frame's cells before pictures; `panes`: the panes' inner rectangles), for
+    /// [`RawImage::proven`]. Pictures kept from earlier frames keep what they had.
+    pub fn remember_text(&mut self, base: &Buffer, panes: &[Rect]) {
+        for s in self.on_screen.iter_mut().filter(|s| s.text.is_none() && !s.clipped()) {
+            if let Some(pane) = panes.iter().find(|p| p.intersection(s.rect) == s.rect) {
+                s.text = Some(Arc::new(TextAround::of(base, *pane, s.rect)));
+            }
+        }
+    }
+
     /// The terminal scrolled `shifts` (written before this frame's cells): the pictures inside a
     /// region moved with it, clipped at its edge (a picture that left it is gone). A picture
     /// that a region's edge cut (the caller avoids that) is forgotten and its rectangles are
@@ -183,6 +276,7 @@ impl RawImages {
             let Some((t, b)) = sh.visible_after(s.rect.top(), s.rect.bottom()) else { continue };
             s.whole.0 -= sh.k as i32;
             s.rect = Rect { y: t, height: b - t, ..s.rect };
+            s.moved = Some(std::time::Instant::now());
             kept.push(s);
         }
         self.on_screen = kept;
@@ -509,6 +603,98 @@ mod tests {
         let (out, st) = r.finish(&frame(&[]), vec![]);
         assert_eq!(st.repainted, 2, "its old rectangle and the part that moved");
         assert!(out.contains("\x1b[2;1H\x1b[4X") && out.contains("\x1b[3;1H\x1b[4X"), "{out:?}");
+    }
+
+    /// A 20-column pane of `rows.len()` rows at the screen's top-left (one line of text per row).
+    fn pane_buf(rows: &[&str]) -> Buffer {
+        let mut b = Buffer::empty(Rect::new(0, 0, 20, rows.len() as u16));
+        for (y, r) in rows.iter().enumerate() {
+            b.set_string(0, y as u16, r, ratatui::style::Style::default());
+        }
+        b
+    }
+
+    /// The block of a 3-row picture: marker, 4 placeholder rows (the picture takes the marker
+    /// row and the first two), a blank-looking trailing placeholder row, the line after it.
+    fn block(above: &[&'static str], below: &[&'static str]) -> Vec<&'static str> {
+        let mut v = above.to_vec();
+        v.extend(["<marker>", "⠀", "⠀", "⠀", "⠀", "after"]);
+        v.extend(below);
+        v
+    }
+
+    #[test]
+    fn a_kept_picture_is_proven_by_the_text_around_it() {
+        let frame10 = |pics: &[Rect]| {
+            let mut buf = Buffer::filled(Rect::new(0, 0, 20, 10), Cell::new("x"));
+            for r in pics {
+                reserve(&mut buf, *r);
+            }
+            buf
+        };
+        let pane = Rect::new(0, 0, 20, 10);
+        // Drawn whole from its marker at row 2: the text around it is remembered.
+        let rows = block(&["a", "b"], &["c", "d"]);
+        let base = pane_buf(&rows);
+        let mut r = RawImages::default();
+        let at = Rect::new(0, 2, 8, 3);
+        r.finish(&frame10(&[at]), vec![img(at, 1)]);
+        r.remember_text(&base, &[pane]);
+        let g = r.raw().next().unwrap().clone();
+        assert!(g.text.is_some() && g.proven(&base, pane), "where it was drawn");
+        // Another pane, or the text changed under or next to it: not proven.
+        assert!(!g.proven(&base, Rect::new(0, 0, 20, 9)));
+        let mut changed = rows.clone();
+        changed[7] = "edited";
+        assert!(g.proven(&pane_buf(&changed), pane), "one side's anchor is enough");
+        changed[1] = "edited too";
+        assert!(!g.proven(&pane_buf(&changed), pane), "both anchors changed");
+        let mut changed = rows.clone();
+        changed[3] = "text";
+        assert!(!g.proven(&pane_buf(&changed), pane), "a row under it changed");
+        // Never drawn whole from a marker: nothing proves it.
+        assert!(!img(at, 1).proven(&base, pane));
+
+        // The text moved up 3 rows and the terminal moved it too (cut at the top: the marker row
+        // and its first row are gone): proven.
+        r.shift(&[Shift { region: pane, k: 3 }]);
+        let cut = r.raw().next().unwrap().clone();
+        assert_eq!((cut.rect, cut.whole), (Rect::new(0, 0, 8, 2), (-1, 3)));
+        let up = pane_buf(&rows[3..].iter().copied().chain(["e", "f", "g"]).collect::<Vec<_>>());
+        assert!(cut.proven(&up, pane));
+        // The text moved one more row but the terminal did not move it (a frame drawn without
+        // scrolling the terminal): its rows still look the same (placeholder rows), the line
+        // after it does not: not proven (it used to be kept as "still", one row off).
+        let up1 = pane_buf(&rows[4..].iter().copied().chain(["e", "f", "g", "h"]).collect::<Vec<_>>());
+        assert!(!cut.proven(&up1, pane));
+        // The text moved back down 2 rows (the wheel, into the scrollback) and the terminal moved
+        // what is left of it with it: its rows above are in view again, but the terminal dropped
+        // them: not proven (it would show with a gap).
+        let mut back = RawImages { on_screen: vec![cut.clone()], ..Default::default() };
+        back.shift(&[Shift { region: pane, k: -2 }]);
+        let moved = back.raw().next().unwrap().clone();
+        assert_eq!((moved.rect, moved.whole), (Rect::new(0, 2, 8, 2), (1, 3)));
+        let down = pane_buf(&rows[1..].iter().copied().chain(["e"]).collect::<Vec<_>>());
+        assert!(!moved.proven(&down, pane));
+        // Cut at the bottom: proven by the text above it (the marker row is its own first row).
+        let mut low = RawImages::default();
+        let at = Rect::new(0, 7, 8, 3);
+        let rows = block(&["a", "b", "c", "d", "e", "f", "g"], &[]);
+        let base = pane_buf(&rows[..10]);
+        low.finish(&frame10(&[at]), vec![img(at, 1)]);
+        low.remember_text(&base, &[pane]);
+        low.shift(&[Shift { region: pane, k: -1 }]);
+        let g = low.raw().next().unwrap().clone();
+        assert_eq!((g.rect, g.whole), (Rect::new(0, 8, 8, 2), (8, 3)));
+        let down = pane_buf(&["x"].into_iter().chain(rows[..9].iter().copied()).collect::<Vec<_>>());
+        assert!(g.proven(&down, pane));
+        // A pane full of placeholder rows: no anchor in view, nothing proves where it is.
+        let all = vec!["⠀"; 10];
+        let mut r = RawImages::default();
+        let at = Rect::new(0, 3, 8, 3);
+        r.finish(&frame10(&[at]), vec![img(at, 1)]);
+        r.remember_text(&pane_buf(&all), &[pane]);
+        assert!(!r.raw().next().unwrap().proven(&pane_buf(&all), pane));
     }
 
     #[test]
