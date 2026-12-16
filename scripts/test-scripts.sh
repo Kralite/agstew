@@ -10,7 +10,10 @@
 # 3. The EXIT-trap guard of release-macos.sh, taken from the script itself, against the bash 3.2
 #    behaviour that made `stage v0.1.4` stop with status 0: a fatal error (unbound variable under
 #    `set -u`) raised where `set -e` is suspended (`cmd || ...`) exits 0 when an EXIT trap is set.
-# 4. On macOS: release-macos.sh (stage, verify, publish, discard) and ci-local.sh against a fake
+# 4. release.yml: the marked hand edits match what ci-local.sh requires, and the host job's
+#    Cleanup step (taken from the workflow) still fills artifacts/ when the artifact re-download
+#    missed files (the race that dropped dist-manifest.json from v0.1.9).
+# 5. On macOS: release-macos.sh (stage, verify, publish, discard) and ci-local.sh against a fake
 #    `gh` (GitHub unreachable, commit not pushed, a CI run that will not stop, a normal run) and a
 #    no-op `sleep`, run with /bin/bash: each failure exits non-zero and each success exits 0.
 # Runs offline, writes only under a temporary directory, never touches GitHub.
@@ -97,10 +100,46 @@ for sh in "${shells[@]}"; do
   expect 0 "" "release-macos guard, bash $v: a finished run exits 0" "$sh" "$tmp/guarded-ok.sh"
 done
 
+# 4. release.yml: its hand edits are all there and numbered 1/N..N/N, N being what ci-local.sh
+#    requires; the host job's Cleanup step, taken from the workflow, run as GitHub runs it
+#    (`bash -e`) on a download that missed artifacts uploaded just before it (v0.1.9 lost
+#    dist-manifest.json that way) must still put every asset in artifacts/.
+wf="$root/.github/workflows/release.yml"
+want=$(sed -n "s/.*grep -c 'agstew hand edit' .*release.yml)\" = \([0-9]*\) .*/\1/p" "$root/scripts/ci-local.sh")
+marks=$(grep -o 'agstew hand edit [0-9]*/[0-9]*' "$wf" | awk '{print $4}' | tr '\n' ' ')
+seq_marks=$(i=1; while [ "$i" -le "${want:-0}" ]; do printf '%s/%s ' "$i" "$want"; i=$((i + 1)); done)
+if [ -n "$want" ] && [ "$marks" = "$seq_marks" ]; then
+  pass "release.yml: $want hand edits numbered 1/$want..$want/$want, as ci-local.sh requires"
+else
+  fail "release.yml hand edits '$marks', ci-local.sh requires ${want:-?} numbered 1/N..N/N"
+fi
+awk '/^      - name: Cleanup$/ { c = 1; next }
+     c && /^        run: \|$/ { r = 1; next }
+     r && /^          / { print substr($0, 11); next }
+     r { exit }' "$wf" > "$tmp/cleanup.sh"
+grep -q 'dist-manifest.json' "$tmp/cleanup.sh" || fail "release.yml: host job's Cleanup step not found"
+host="$tmp/host"
+mkdir -p "$host/target/distrib" "$host/artifacts"
+echo '{"global":1}' > "$host/dist-manifest.json"
+for f in agstew-cli-x.tar.xz agstew-cli-x.tar.xz.sha256 sha256.sum plan-dist-manifest.json x-dist-manifest.json; do
+  echo "$f" > "$host/target/distrib/$f"
+done
+# The re-download got the plan manifest and the archive, not its checksum nor the host's manifest.
+cp "$host/target/distrib/plan-dist-manifest.json" "$host/target/distrib/agstew-cli-x.tar.xz" "$host/artifacts/"
+expect 0 "agstew-cli-x.tar.xz.sha256 missing from the artifact download" \
+  "release.yml Cleanup: runs under bash -e" sh -c 'cd "$1" && bash -e "$2"' _ "$host" "$tmp/cleanup.sh"
+got=$(cd "$host/artifacts" && ls | tr '\n' ' ')
+if [ "$got" = "agstew-cli-x.tar.xz agstew-cli-x.tar.xz.sha256 dist-manifest.json sha256.sum " ] &&
+  [ "$(cat "$host/artifacts/dist-manifest.json")" = '{"global":1}' ]; then
+  pass "release.yml Cleanup: the host's dist-manifest.json and every missed asset end up in artifacts/"
+else
+  fail "release.yml Cleanup: artifacts/ holds '$got'"
+fi
+
 if [ "$(uname -s)" != Darwin ]; then
   echo "test-scripts: note: the release-macos.sh / ci-local.sh runs need macOS; skipped"
 else
-  # 4. Fake tools: `gh` answers per $GH_STUB, `sleep` returns at once, `git fetch` fails (offline).
+  # 5. Fake tools: `gh` answers per $GH_STUB, `sleep` returns at once, `git fetch` fails (offline).
   bin="$tmp/bin"
   mkdir -p "$bin"
   real_git=$(command -v git)
@@ -144,7 +183,7 @@ GH
   # ci-local.sh: in a scratch repository whose commit already passed (no cargo run).
   repo="$tmp/repo"
   mkdir -p "$repo/.github/workflows"
-  printf '# agstew hand edit\n# agstew hand edit\n# agstew hand edit\n' > "$repo/.github/workflows/release.yml"
+  printf '# agstew hand edit\n%.0s' 1 2 3 4 > "$repo/.github/workflows/release.yml"
   (cd "$repo" && "$real_git" init -q && "$real_git" add -A &&
     "$real_git" -c user.name=t -c user.email=t@example.invalid commit -q -m t)
   sha=$(cd "$repo" && "$real_git" rev-parse HEAD)

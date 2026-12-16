@@ -47,7 +47,7 @@ on:
         required: true
         default: dry-run
         type: string
-      # agstew hand edit 1/3 (allow-dirty, see dist-workspace.toml): where the macOS archives
+      # agstew hand edit 1/4 (allow-dirty, see dist-workspace.toml): where the macOS archives
       # come from. `local`: a Mac staged them on a draft (`scripts/release-macos.sh stage`), the
       # release stays a draft and the Mac publishes it after its checks.
       macos:
@@ -104,7 +104,7 @@ jobs:
     needs:
       - plan
     if: ${{ needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload' || inputs.tag == 'dry-run' }}
-    # agstew hand edit 2/3: dist 0.34 writes `$/` here, which GitHub cannot resolve.
+    # agstew hand edit 2/4: dist 0.34 writes `$/` here, which GitHub cannot resolve.
     uses: ./.github/workflows/release-build.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
@@ -209,6 +209,17 @@ jobs:
           merge-multiple: true
       - name: Cleanup
         run: |
+          # agstew hand edit 3/4: the step above lists the run's artifacts right after this job
+          # uploaded `artifacts-dist-manifest`, and GitHub's listing may not show it yet (the
+          # v0.1.9 release lost dist-manifest.json that way). Take the global manifest from this
+          # job's own file, and any other asset missing from the re-download from target/distrib
+          # (the same artifacts, fetched at the start of this job).
+          cp dist-manifest.json artifacts/
+          for f in target/distrib/*; do
+            [ -f "$f" ] && [ ! -e "artifacts/${f##*/}" ] || continue
+            echo "::warning::${f##*/} missing from the artifact download, taken from target/distrib"
+            cp "$f" artifacts/
+          done
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
       - name: Create GitHub Release
@@ -219,7 +230,7 @@ jobs:
           RELEASE_COMMIT: "${{ github.sha }}"
           MACOS: ${{ inputs.macos }}
         run: |
-          # agstew hand edit 3/3: `macos=local` fills the Mac's draft (title and notes already
+          # agstew hand edit 4/4: `macos=local` fills the Mac's draft (title and notes already
           # set, the staged `staging-*` assets removed by the Mac when it publishes) and leaves
           # it a draft. Either way the notes use the English CHANGELOG.md section.
           if [ "$MACOS" = local ]; then
