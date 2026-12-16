@@ -32,6 +32,7 @@ pub fn tests() -> Vec<Test> {
         wheel_scroll_moves_the_picture_with_the_terminal_and_back,
         popup_over_a_scrolling_pane_falls_back_and_leaves_a_correct_screen,
         other_terminals_keep_holding_and_sending_moved_pictures,
+        wheel_scroll_without_terminal_scrolling_sends_once_soon_after,
     ]
 }
 
@@ -1010,4 +1011,31 @@ fn other_terminals_keep_holding_and_sending_moved_pictures() {
     t.write(b"q");
     assert_eq!(t.wait_exit().code(), Some(0));
     assert_restored(&t.output(), mark, "iTerm.app");
+}
+
+/// Without terminal-side scrolling (`AGSTEW_IMAGE_SCROLL=0`), a picture a wheel tick moved is
+/// held back and sent once, soon after the last wheel event (`USER_SETTLE`, 55 ms, instead of the
+/// 120 ms kept for streamed output). The delay is printed; the bound asserted is loose (a loaded
+/// machine), the exact rule is unit-tested in `decoration.rs`.
+fn wheel_scroll_without_terminal_scrolling_sends_once_soon_after() {
+    let e = E2e::new("term-wheel-settle");
+    let (mut t, s, png, marker) =
+        picture_tui(&e, &[("TERM_PROGRAM", "WezTerm"), ("AGSTEW_IMAGE_SCROLL", "0")], "\x1b[6;34;17t\x1b[0n", 60);
+    let mark = t.len();
+    e.send(&s, &format!("seq 1 80; sh {marker} {} 4; seq 1 9", png.display()));
+    t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+    t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+    quiet(&t);
+    let (row, col) = last_picture_at(&t.output(), t.len());
+    let step = t.len();
+    let at = std::time::Instant::now();
+    t.write(format!("\x1b[<64;{};{}M", col + 2, row).as_bytes());
+    t.wait_for("picture sent again", |o| contains(&o[step..], IMAGE));
+    let delay = at.elapsed();
+    quiet(&t);
+    let o = t.output();
+    eprintln!("[timing] wheel tick to picture sent again (AGSTEW_IMAGE_SCROLL=0): {} ms", delay.as_millis());
+    assert_eq!(count_of(&o[step..], IMAGE), 1, "sent once after the wheel scroll");
+    assert_eq!(count_of(&o, "\x1b[?69h"), 0);
+    assert!(delay < Duration::from_millis(1000), "sent {} ms after the wheel event", delay.as_millis());
 }

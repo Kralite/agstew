@@ -128,6 +128,9 @@ pub struct TuiApp {
     /// that makes them unknown (clear, resize, resume).
     prev_base: Option<Buffer>,
     prev_shown: Option<Buffer>,
+    /// When the user last scrolled a pane with the wheel (a picture that moved because of it
+    /// settles sooner, see [`crate::inline::decoration::settle_for`]).
+    user_scroll_at: Option<Instant>,
 }
 
 /// Bytes written straight to the terminal between a frame's rendering and its cells.
@@ -261,6 +264,7 @@ impl TuiApp {
             scroll_regions: false,
             prev_base: None,
             prev_shown: None,
+            user_scroll_at: None,
         })
     }
 
@@ -3072,6 +3076,7 @@ impl TuiApp {
                 // Vertical scroll inside a terminal session pane!
                 for pane in self.last_hit.panes.clone() {
                     if rect_contains(pane.outer_rect, x, y) {
+                        self.user_scroll_at = Some(Instant::now());
                         let wants_app_mouse = !self.prefs.mouse_wheel_always_scrollback
                             && !shift
                             && self
@@ -3314,6 +3319,7 @@ impl TuiApp {
             }
             let motion = FrameMotion {
                 shifts: shifts.clone(),
+                user_scroll: self.user_scroll_at,
                 remnants: remnants.iter().map(|g| (g.rect, g.whole.0)).collect(),
             };
             outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref(), &motion);

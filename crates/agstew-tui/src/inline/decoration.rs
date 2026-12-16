@@ -14,7 +14,8 @@
 //!   place ([`crate::raw_image`]); kitty / half blocks: draws it in the buffer (kitty ones are
 //!   reported too, so the rectangle they leave is repainted);
 //! - holds back an iTerm2 / sixel picture while it moves (a pane streaming output, a scroll):
-//!   its area stays blank until it has stayed in one place for [`SETTLE`], then it is sent once, at full quality
+//!   its area stays blank until it has stayed in one place for [`SETTLE`] ([`USER_SETTLE`]
+//!   after the user's own wheel scroll, [`settle_for`]), then it is sent once, at full quality
 //!   ([`DrawOutcome::wake_at`] says when to draw again); a picture the terminal itself moved
 //!   with the text ([`crate::scroll_region`], [`FrameMotion::shifts`]) has not moved for this:
 //!   it is not held back and not sent again;
@@ -57,11 +58,33 @@ const MAX_ENTRIES: usize = 24;
 /// payload goes out per frame.
 pub const SETTLE: Duration = Duration::from_millis(120);
 
+/// The hold after a move that the user's own wheel scroll caused: the TUI knows when the gesture
+/// stopped (the last wheel event), and the screen after it arrives within a refresh, so the
+/// picture goes out about this long after the last event instead of after [`SETTLE`].
+pub const USER_SETTLE: Duration = Duration::from_millis(55);
+
+/// A move this soon after a wheel event counts as caused by it (the pane's next screen, or the
+/// app's redraw for a wheel event forwarded to it, arrives within a refresh or two).
+pub const USER_SCROLL_WINDOW: Duration = Duration::from_millis(150);
+
+/// How long a picture that moved at `moved` is held back before it is sent: [`USER_SETTLE`] when
+/// the move followed the user's own scroll input at `user_scroll` (within
+/// [`USER_SCROLL_WINDOW`]), else [`SETTLE`] (streamed output: one refresh without a move does
+/// not mean the stream stopped).
+pub fn settle_for(moved: Instant, user_scroll: Option<Instant>) -> Duration {
+    match user_scroll {
+        Some(u) if moved >= u && moved.duration_since(u) <= USER_SCROLL_WINDOW => USER_SETTLE,
+        _ => SETTLE,
+    }
+}
+
 /// How the screen moved under this frame's pictures.
 #[derive(Debug, Clone, Default)]
 pub struct FrameMotion {
     /// Regions the terminal scrolled before this frame's cells ([`crate::scroll_region`]).
     pub shifts: Vec<Shift>,
+    /// When the user last scrolled with the wheel (over a pane).
+    pub user_scroll: Option<Instant>,
     /// Pictures the terminal shows and keeps showing this frame (moved with the text, or what is
     /// left of one it scrolled partly out of a pane): visible rectangle and the whole picture's
     /// top row. A placement over one of them is not drawn (the matcher lays a picture out again
@@ -560,7 +583,7 @@ impl ImageDecorator {
                     out.pictures.push(PictureHit { rect: at, path: p.path.clone(), transform: p.transform.clone(), bg: p.bg });
                     // Moving: blank until it has stayed put for SETTLE (one send, not one per frame).
                     if let Some(moved) = place.1.filter(|_| raw) {
-                        let settled_at = moved + SETTLE;
+                        let settled_at = moved + settle_for(moved, motion.user_scroll);
                         if now < settled_at {
                             out.wake_at = Some(out.wake_at.map_or(settled_at, |w| w.min(settled_at)));
                             continue;
@@ -786,6 +809,32 @@ mod tests {
         t.draw(|f| out = d.draw(f, &[at(2)], &[], &remnant)).unwrap();
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.covers, vec![Rect::new(0, 2, 10, 2)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_after_the_users_wheel_settles_sooner() {
+        let t0 = Instant::now();
+        assert_eq!(settle_for(t0, None), SETTLE, "streamed output");
+        assert_eq!(settle_for(t0 + Duration::from_millis(10), Some(t0)), USER_SETTLE);
+        assert_eq!(settle_for(t0 + USER_SCROLL_WINDOW, Some(t0)), USER_SETTLE);
+        assert_eq!(settle_for(t0 + USER_SCROLL_WINDOW + Duration::from_millis(1), Some(t0)), SETTLE, "long after the wheel");
+        assert_eq!(settle_for(t0, Some(t0 + Duration::from_millis(5))), SETTLE, "moved before the wheel event");
+        assert!(USER_SETTLE >= Duration::from_millis(50) && USER_SETTLE <= Duration::from_millis(60));
+        // In the decorator: held for USER_SETTLE after a move that follows a wheel event.
+        let dir = std::env::temp_dir().join(format!("agstew-deco-wheel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 8, 8);
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let mut d = ImageDecorator::new(crate::image_preview::picker_with(ProtocolType::Iterm2, (10, 20)));
+        let at = |y| Placement { rect: Rect::new(0, y, 10, 2), picture: Rect::new(0, y, 10, 2), plugin: "p".into(), path: p.clone(), transform: None, bg: None, notice: None };
+        settle(&mut d, &mut t, &[at(1)]);
+        let motion = FrameMotion { user_scroll: Some(Instant::now()), ..Default::default() };
+        let mut out = DrawOutcome::default();
+        let before = Instant::now();
+        t.draw(|f| out = d.draw(f, &[at(4)], &[], &motion)).unwrap();
+        let wake = out.wake_at.expect("held back");
+        assert!(wake <= Instant::now() + USER_SETTLE && wake >= before + USER_SETTLE, "wakes after USER_SETTLE");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
