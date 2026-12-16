@@ -299,13 +299,16 @@ pub fn reboot_shell_reopens_safe_programs_and_only_prefills_others() {
         eprintln!("reboot_shell_reopens_safe_programs_and_only_prefills_others: no zsh/bash, skipped");
         return;
     }
-    // Per shell: one pane in `less`, one in a long `sleep` (unique durations to find them).
+    // Per shell: one pane in `less`, one in a long `sleep`. `pgrep -f` looks at the whole
+    // machine, so the durations are unique to this test process too: another copy of this test
+    // running at the same time (a second checkout's `cargo test`) has its own.
+    let base = 40_000 + (std::process::id() % 10_000) * 2;
     let mut cases = Vec::new();
     for (i, sh) in shells.iter().enumerate() {
         let name = Path::new(sh).file_name().unwrap().to_string_lossy().to_string();
         let viewer = e.spawn(who, &["-t", &format!("{name} less"), "--", sh]);
         let busy = e.spawn(who, &["-t", &format!("{name} busy"), "--", sh]);
-        let secs = 3171 + i;
+        let secs = base as usize + i;
         e.send(&viewer.id, &format!("less {}", doc.display()));
         e.wait_log(&viewer.id, "BEFORE_CONTENT");
         e.send(&busy.id, &format!("sleep {secs}"));
@@ -317,8 +320,9 @@ pub fn reboot_shell_reopens_safe_programs_and_only_prefills_others() {
                 && snapshot_task(s, b).is_some_and(|t| t["foreground"]["argv"][0].as_str().is_some_and(|a| a.ends_with("sleep")))
         })
     });
-    // The snapshot can name `less` before its screen reached the saved history (the program
-    // started, its first draw not yet saved): wait for the history too, or the crash loses it.
+    // A save writes snapshot.json first, then each pane's history file: a crash right after
+    // the snapshot named `less` can land before that same save wrote the viewer's history (the
+    // last moments before a power cut are lost by design). Wait for the history too.
     for (name, viewer, _, _) in &cases {
         let scroll = e.runtime_dir().join(format!("state/current/scrollback/{viewer}.bin"));
         assert!(
