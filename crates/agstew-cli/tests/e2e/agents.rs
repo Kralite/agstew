@@ -305,14 +305,25 @@ pub fn agy_prompt_is_bare_once_session_hook_is_installed() {
 
 /// First launch (daemon auto-start) registers the agy SessionStart hook when `~/.gemini` exists,
 /// keeps existing user hooks, is idempotent, and is skipped without `~/.gemini` or with
-/// `AGSTEW_NO_AUTO_SETUP=1`.
+/// `AGSTEW_NO_AUTO_SETUP=1`. It never touches agy's settings.json (permissions): that is
+/// `agstew install`'s job only.
 pub fn first_launch_auto_registers_the_agy_hook() {
     let e = E2e::builder("auto-setup").env("AGSTEW_NO_AUTO_SETUP", "0").build();
     let hooks = e.home.join(".gemini/config/hooks.json");
     std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
     std::fs::write(&hooks, r#"{"user-hook":{"SessionStart":[{"type":"command","command":"echo hi"}]}}"#).unwrap();
+    // agy's permissions are never changed by first launch: the `command(agstew)` allow rule for
+    // its terminal sandbox comes only from an explicit `agstew install`.
+    let settings = e.home.join(".gemini/antigravity-cli/settings.json");
+    let settings_before = r#"{"model":"m","permissions":{"deny":["command(sudo)"]}}"#;
+    std::fs::write(&settings, settings_before).unwrap();
 
     let (g, s) = e.group_new("agy", None, &["/bin/sh"]);
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        settings_before,
+        "first launch must not add agy's allow rule"
+    );
     let raw = std::fs::read_to_string(&hooks).unwrap();
     let merged: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(merged["user-hook"]["SessionStart"][0]["command"], "echo hi", "user hook kept: {raw}");
@@ -329,6 +340,14 @@ pub fn first_launch_auto_registers_the_agy_hook() {
     e.ok(&["stop"]);
     e.ok(&["start", "--no-tui"]);
     assert_eq!(std::fs::read_to_string(&hooks).unwrap(), raw, "auto setup must be idempotent");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), settings_before, "still no allow rule");
+    // agy installed but never configured (no settings.json yet): first launch does not create it.
+    e.ok(&["stop"]);
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::remove_file(&hooks).unwrap();
+    e.ok(&["start", "--no-tui"]);
+    assert!(hooks.exists(), "the hook is registered again");
+    assert!(!settings.exists(), "first launch must not create agy's settings.json");
 
     // No ~/.gemini (no agy config written) -> nothing is created.
     let bare = E2e::builder("auto-setup-none").default_keys().env("AGSTEW_NO_AUTO_SETUP", "0").build();
@@ -340,6 +359,7 @@ pub fn first_launch_auto_registers_the_agy_hook() {
     assert!(off.home.join(".gemini").is_dir());
     off.ok(&["start", "--no-tui"]);
     assert!(!off.home.join(".gemini/config/hooks.json").exists(), "AGSTEW_NO_AUTO_SETUP=1 must skip auto setup");
+    assert!(!off.home.join(".gemini/antigravity-cli/settings.json").exists(), "... and agy's settings");
 }
 
 /// Card labels: built-ins show their short name, a custom adapter its `display_name`, a custom

@@ -47,7 +47,7 @@ Daemon（Socket：~/.agstew/agstew.sock）
 
 在本文开头的截图中，每个标签页是一个工作组，每张卡片是一个任务，`Sessions` 区中的每个窗格是一个会话；[会话与布局](#会话与布局)一节的会话页布局浮窗展示了一个工作组的各个会话页。
 
-- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。Daemon 停止后所有会话随之结束；下次启动时会询问是否恢复这些工作组（`agstew resume`，TUI 会弹出询问），除非用 `agstew stop --discard` 停止。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
+- **服务（Daemon）**——后台进程（`agstew daemon run`），持有全部状态：每个任务的 PTY 与屏幕、纯文本输出日志、任务树、信箱、布局和设置。TUI 与所有 CLI 命令都是客户端，通过 Unix Socket（默认 `~/.agstew/agstew.sock`）与它通信。执行 `agstew` 或任何需要它的命令时自动启动：遗留的、无人监听的 socket 文件会被替换；但如果命令无权访问 socket（权限被拒，例如 Agent 外层的沙箱拦截），socket 保持不动，命令直接报错，不会另起第二个 daemon。它不会因为 TUI 脱离或终端关闭而退出，会一直运行到 `agstew stop`（或机器重启）。Daemon 停止后所有会话随之结束；下次启动时会询问是否恢复这些工作组（`agstew resume`，TUI 会弹出询问），除非用 `agstew stop --discard` 停止。`agstew reload` 可以在不停止它的情况下替换其二进制，并保留全部状态。
 - **工作组（WorkGroup）**——一个工作单元，在 TUI 中显示为一个标签页。工作组包含一个 Main 任务、任意多个子任务，拥有自己的卡片顺序和会话布局；工作组有自己的 ID（`g1`、`g2`……），其中的任务从 `t1` 开始编号。它没有固定目录，而是跟随 Main 终端的实时工作目录，新建的子任务和 Worktree 都从该目录开始。关闭 Main 任务即关闭整个工作组。
 - **任务（Task）**——工作组内的一个执行单元，显示为一张卡片。第一个任务 `t1` 是 **Main**（角色 `steward`）；其余任务都是子任务（角色 `worker`），各有一个接收其汇报的父任务。子任务可以继续派生子任务，因此任务构成一棵树；任务关闭时，它的子任务会挂到最近的仍存活的祖先任务下。任务 ID 按工作组划分（`g2.t3`，短格式 `t3`）。任务具有标题、状态（`running`、`idle`、`blocked`、`done`、`exited`）、摘要、Agent 标签、工作目录、可选的 Worktree 和一个信箱。
 - **会话（Session）**——任务的实时终端：一个运行 Shell、Agent 或命令的原生 PTY，带有屏幕内容、5000 行回滚缓冲，以及供 `agstew logs` 读取的纯文本日志环。每个任务恰好有一个会话，无论是否显示在屏幕上都持续运行。任务被 **Pin**（固定为一列或一个分屏窗格）或被**预览**（点击未 Pin 的卡片时打开的唯一临时窗格 `🔍 Preview`）时，其会话以窗格形式显示在下半区。
@@ -63,7 +63,7 @@ Daemon（Socket：~/.agstew/agstew.sock）
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kralite/agstew/releases/latest/download/agstew-cli-installer.sh | sh
 ```
 
-这样就装好了：安装脚本会把 `agstew` 放到 `~/.local/bin` 并加入 `PATH`，其余配置（窗格 Shim，以及使用 agy 时的钩子）在首次启动时自动完成。打开一个新终端，运行 `agstew agents` 即可查看检测到了哪些 Agent。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
+这样就装好了：安装脚本会把 `agstew` 放到 `~/.local/bin` 并加入 `PATH`，其余配置（窗格 Shim，以及使用 agy 时的钩子）在首次启动时自动完成。如果使用 agy，再执行一次 `agstew install`：它让 agy 在其终端沙箱外运行 `agstew` 时不再每次询问（agy 的沙箱会拦截 Daemon socket）。打开一个新终端，运行 `agstew agents` 即可查看检测到了哪些 Agent。你想使用的 Agent CLI（`claude`、`codex`、`agy`、`opencode`）也需要在 `PATH` 中。
 
 ## 快速开始
 
@@ -120,7 +120,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 ### Agent 间协同
 
 - **汇报**：`agstew report [-s working|blocked|done] "<消息>"` 写入父任务信箱；`agstew card --summary` 只更新卡片，不唤醒任何任务。
-- **唤醒**：`agstew watch` 为每个事件输出一行（供 Claude Code 的 `Monitor` 使用；被监视的子任务全部结束后自动退出）；`agstew wait --any` 阻塞到下一个事件（供 `agy` 的 Background Task 使用）。`done` 汇报会等子任务的输出停止后才送达，避免 Main 在子任务回答尚未写完时就开始总结。
+- **唤醒**：`agstew watch` 为每个事件输出一行（供 Claude Code 的 `Monitor` 使用；被监视的子任务全部结束后自动退出）；`agstew wait --any` 阻塞到下一个事件（供 `agy` 的 Background Task 使用）；Codex 主任务由 Daemon 通过 `codex queue` 向其会话推送的 `[agstew event]` 消息唤醒（需 codex-cli 0.177 或更新版本，否则使用 `agstew wait --any`）。`done` 汇报会等子任务的输出停止后才送达，避免 Main 在子任务回答尚未写完时就开始总结。
 - **答复与追加指令**：`agstew reply <id> "<消息>"` 通过信箱答复阻塞中的子任务；`agstew send <id> "<文本>"` 向运行中的任务输入文本，并按该 Agent 配置的提交键提交（从其快捷键配置中读取，例如 `cmd+enter`）。
 - **查看**：`agstew status`（每个任务的状态、`alive`、`waiting_mailbox`）、`agstew inbox`（未读消息）、`agstew logs <id> --tail N`（剥离 ANSI 的输出）。
 - **兜底机制**：子任务持续输出 10 秒以上、未汇报就安静下来时会产生 `event=status status=idle` 事件（单个字节、一小段输出或周期性刷新不会）；对 Agent 子任务执行 `agstew send` 时会附加一行“完成后汇报”的提醒。
@@ -175,7 +175,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 |---|---|---|---|
 | `claude` | `Monitor` 流式读取 `agstew watch` | 窗格 Shim 追加 `--append-system-prompt` | `--resume <会话 ID>` |
 | `agy` | Background Task 挂起 `agstew wait --any` | `SessionStart` 钩子 | `--conversation <id>` |
-| `codex` | `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` | `codex resume <id>` |
+| `codex` | Main：`codex queue` 推送（≥ 0.177），否则 `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` | `codex resume <id>` |
 | `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` 中的 instructions | 带任务上下文重新启动 |
 | 自定义 | — | `~/.agstew/agents/<id>.json` | `resume_args` + `session_id_env`，否则重新启动 |
 
@@ -183,7 +183,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - **偏好**（`agstew prefs show | path | edit | set | append | clear | list`）：自由格式的 Markdown，保存在 `~/.agstew/preferences.md`（全局）和 `~/.agstew/projects/<name>-<hash>/preferences.md`（按项目：Git 仓库根目录，Worktree 归属其主仓库，否则为目录本身）。agstew 启动的每个任务（Main 与子任务）都会在指南中收到它们，标明是用户在本机的偏好：优先于仓库的默认做法，但不授予任何权限。每个文件最多注入 8 KiB；已在运行的任务可用 `agstew prefs show` 查看。不要在其中存放密钥。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#2-单二进制动态上下文注入无需外置-skill)。
 - 协同指南只注入到 agstew 的窗格中（PATH Shim / `SessionStart` 钩子），在其他终端中启动的同一 Agent 不受影响。
 - **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin、通知开关，以及是否为重启后恢复保存屏幕历史。除滚轮和复制策略外都保存在 Daemon 中，所有 TUI 共享。
-- **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
+- **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子；agy 的 `command(agstew)` 权限规则只由 `agstew install` 添加）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
 
 ### CLI 速查
 
@@ -207,6 +207,8 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew notify list` / `raise [-k decision] "<标题>" ["<详情>"]` / `ack <id> [--reason …]` / `reopen <id>` / `on` / `off` / `status` | 列出、发起、处理和重新打开给用户的通知；打开或关闭通知 |
 | `agstew pin` / `unpin` / `layout move-card\|move-session\|resize` / `kill <id>` | 会话与布局控制、关闭子任务 |
 | `agstew prefs show` / `append [--global] "..."` / `set` / `edit` / `clear` / `path` / `list` | 你给 Agent 的偏好（全局 / 当前项目），注入每个新任务的指南 |
+| `agstew plugin list` / `install <dir> [--enable]` / `enable` / `disable` / `remove` | `~/.agstew/plugins` 中的可选插件（例如 inline-image：在 agent 回复里显示图片）；见 [docs/plugins_zh.md](./docs/plugins_zh.md) |
+| `agstew show <file>` | 在已连接 TUI 的预览层里显示图片（PNG / JPEG；SVG 等需插件） |
 | `agstew agents` / `context` / `install` | 列出适配器、输出注入的指南、可选的手动安装 |
 | `agstew logs --daemon` / `--crash` / `--tui` | `~/.agstew/logs/` 下的诊断日志 |
 

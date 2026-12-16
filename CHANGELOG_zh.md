@@ -2,6 +2,32 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## 0.1.9
+
+_2026-12-16_
+
+- **通过插件在 Agent 回复中显示图片**：agstew 现在从 `~/.agstew/plugins/<name>/` 加载可选插件（一个 `plugin.toml` 清单，插件 API 1，加上按需运行的辅助程序；从不常驻）。清单只声明固定的挂载点：`[[screen.match]]`（对窗格可见文字做正则匹配；动作 `image` 在命中处下方的占位行中绘制图片，可选的 `transform` 辅助程序负责把文件转换为 PNG）、`[[guide]]`（按角色和 Agent 追加到 Agent 指南中的文字）和 `[[command]]`（`agstew <name> ...`）。用 `agstew plugin list|install <dir>|enable|disable|remove` 管理插件；安装后默认禁用，`enable` 会列出它将运行的每个辅助程序（插件以你的身份运行，没有沙箱），每次变更后运行中的 Daemon 会重新扫描。第一个插件 [`plugins/inline-image`](./plugins/inline-image) 让 Agent 在回复中写出 `⟪agstew:img /绝对路径 rows=N [bg=...]⟫` 并跟上占位行：已连接的 TUI 隐藏标记并在该处绘制图片（iTerm2 / kitty / sixel，无法识别时退回半块字符），按终端真实的单元格像素尺寸渲染，随文字滚动；其辅助程序负责渲染 SVG（使用系统字体，含中日韩文字）、GIF 和 WebP。它不包含在发布包中：用 `plugins/inline-image/package.sh` 构建，再执行 `agstew plugin install target/plugins/inline-image --enable` 安装。详见 [docs/plugins_zh.md](./docs/plugins_zh.md)。
+- **`agstew show <file>`**：在每个已连接的 TUI 中打开居中的图片预览浮层（Esc 或 q 关闭）。PNG 与 JPEG 由 agstew 自行解码；其他格式需要启用带 `transform` 的插件（inline-image：SVG、GIF、WebP）。它从不启动 Daemon。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 与 `AGSTEW_IMAGE_CELL_PX` 可强制指定图形协议与单元格尺寸。
+- **`agstew update` 不再把失败的 curl 当成响应**：部分 curl 版本（macOS 27 自带的 `/usr/bin/curl` 8.14）带 `--retry` 时连接失败仍以 0 退出，只在 stderr 留下 `curl: (7) ...`，HTTP 状态码为 `000`；`agstew update` 曾把它当作成功的空响应，报出 `could not parse` 或 `HTTP 200`。现在 stderr 中的 `curl: (N)` 错误、或 HTTP(S) 请求状态码为 `000`（缺失或无法解析）一律视为网络错误（`network error: curl: (7) ...`，并附代理提示）；下载只有在 curl 未报错且输出非空时才算成功。
+- **热重载保留最后时刻的屏幕历史**：`agstew reload`（以及会触发热重载的 `agstew update`）用重启快照中的 scrollback 文件为每个会话恢复已保存的屏幕历史，而 Daemon 每 2 秒才写一次这些文件。上次保存之后打印的输出因此从历史中永久丢失（之后的重启恢复重放屏幕时也看不到它）。现在 Daemon 会在热重载前先保存一次快照。
+
+## 0.1.8
+
+_2026-12-15_
+
+- **`agy` 能在其终端沙箱下连上 Daemon**：agy 的沙箱（默认的 `auto` 模式下开启）拒绝一切对 agstew socket 的连接，agy 的 Main 或子任务因此无法汇报、等待或读取信箱。现在 agy 指南的第一条就要求它把每条 `agstew` 命令放到沙箱外运行（`run_command` 加 `BypassSandbox: true`），agy 会逐条请你确认。若不想每次确认，执行一次 `agstew install`：它在 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow` 中加入一条允许规则 `"command(agstew)"`，文件其余内容保持不变，其他命令仍在沙箱中（加 `--skip-agy-hook` 则不改动该文件）。首次启动绝不修改 agy 的权限设置；`agstew --help` 与 `agstew install --help` 中写明了如何添加该规则。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md)。
+- **Enter 被改绑时，发给 `agy` 的消息也会被提交**：`agstew send`（以及对停在输入提示处的子任务的 `reply`）此前按 agy 并不使用的动作名查找发送键，结果总是回退到 Enter。当 `~/.gemini/antigravity-cli/keybindings.json` 把 `cli.enter` 改到别的键（例如 `alt+enter` / `ctrl+s`，Enter 只换行）时，文字会留在 agy 的输入框里。现在 agstew 读取 `cli.enter`（vim 模式下读取 `vim.insert.submit`）。
+- **每个 socket 目录只有一个 Daemon，沙箱里也一样**：Daemon 在整个生命周期内持有 `<socket 目录>/daemon.lock`（排他 `flock`，从不删除；记录 pid、版本、启动时间和 socket），只有持锁者才能删除失效的 socket、bind 或写入状态。此前曾两次出现：在 Agent 沙箱（`agy`、Codex）内运行的 agstew 调用（沙箱中 `connect` 失败，而 `unlink` 和 `bind` 成功）删掉了正在使用的 socket 并另起第二个 Daemon，所有会话随之失联。现在：
+  - `agstew daemon run` 最多等待锁 10 秒（正在停止的 Daemon），持锁者的 socket 能应答时静默退出，否则报错：`cannot reach the agstew daemon socket at <path>: <error>. An agstew daemon (pid N, …) holds <dir>/daemon.lock, so it is running: the socket was left alone and no new daemon was started. …`。不支持 `flock` 的文件系统直接拒绝（请使用本地磁盘上的 socket）。
+  - 在 agstew 窗格内（设置了 `$AGSTEW_TASK_ID` 且 `$AGSTEW_SOCKET` 指向目标 socket），连不上 Daemon 的命令直接报错（`This command runs in agstew pane <id>, whose daemon serves this socket and must still be running …`），绝不启动新的 Daemon；其他 socket 和窗格外的使用不变。agstew 自动启动的 Daemon 运行在独立会话中（`setsid`），不带调用者的窗格变量、Agent 会话 ID 和 `CODEX_SANDBOX*`。
+  - 所有 Agent 指南末尾新增：遇到 `cannot reach the agstew daemon socket` 时不要运行 `agstew start` / `restart` / `stop` / `daemon run`，也不要删除 socket 或 `daemon.lock`；告诉用户。
+  - `agstew reload` 在 `exec` 时交接锁，并（对支持的构建）交接监听 socket：热重载期间 socket 一直接受连接，期间运行的命令不会再另起第二个 Daemon 并带走全部会话。从旧版本热重载上来或热重载到旧版本仍然可行。
+  - `agstew stop` / `restart` 会等待（最多 30 秒）Daemon 保存最终快照并释放锁，`restart` 不再与停止较慢的 Daemon 竞争；锁被持有时绝不删除 socket，Daemon 也只删除自己 bind 的 socket 文件。锁文件被替换的 Daemon 不再写快照、设置，也不再推送 `codex queue` 唤醒。
+  - `agstew daemon status` 输出 `running`、`running but unreachable socket=<path> pid=N`（退出码 1）或 `stopped`。新增 `agstew stop --force`：Daemon 持有锁但无法连接时，先核对锁文件中的 pid（仍是持锁者、在加锁之前已启动、为 `agstew … --socket <socket> daemon run`），再发送 `SIGTERM` 并等待锁释放。
+  - 只有 `~/.agstew/agstew.sock` 上的 Daemon 读写 `~/.agstew/settings.json`；其他 socket 上的 Daemon 使用其 socket 旁边的 `settings.json`。
+- **无权访问的 socket 绝不会被删除或替换**：此前只要连接 Daemon socket 失败，就一律当作“没有 Daemon”，于是在沙箱内运行的 `agstew`（Agent 的命令沙箱拦截了 socket）会删掉正在运行的 Daemon 的 socket 文件，并在沙箱内另起第二个 Daemon，TUI 和其他命令从此连不上原先那个 Daemon 的会话。现在只有 socket 不存在或无人监听（`ECONNREFUSED`）才算遗留文件并被替换；其他错误（`EPERM` / `EACCES` 等）下命令直接报错 `cannot reach the agstew daemon socket at <path>: ... The socket was left alone and no new daemon was started`，并指出可能是沙箱所致；`agstew stop`、`agstew daemon status`、`agstew daemon start`、`agstew daemon run` 同样如此。
+- **Codex 主任务会被子任务事件唤醒**：codex-cli 0.177 或更新版本下，汇报、退出、空闲、批复事件进入 Codex 主任务的信箱时，Daemon 用 `codex queue --thread <id> --message <text>` 向其会话推送一行 `[agstew event] ...` 消息，Main 派出子任务后正常结束回合，不必再阻塞在 `agstew wait --any`。Main 读取信箱之前只推送一次；调用的是真实的 `codex` 二进制，不带 `-c` 覆盖参数。agstew 会先检查 `codex queue --help`：codex 版本较旧，或 Daemon 环境中设置了 `AGSTEW_CODEX_QUEUE_WAKE=0` 时，指南与行为保持原样（`agstew wait --any`）。Codex 子任务不变。Codex 默认沙箱会拦截 agstew socket，[docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md) 给出了让 `agstew` 命令在沙箱外运行的一行 Codex 规则。
+
 ## 0.1.7
 
 _2026-12-11_

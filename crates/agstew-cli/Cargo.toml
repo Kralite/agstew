@@ -17,11 +17,13 @@ agstew-server.workspace = true
 agstew-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+libc.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 crossterm.workspace = true
+image.workspace = true
 libc.workspace = true
 
 # Unified end-to-end suite. `harness = false` because the same test binary doubles as the

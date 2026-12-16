@@ -1,0 +1,669 @@
+//! Host primitive: draw an image file inside a rectangle of the screen, on top of a pane.
+//!
+//! Independent of how the rectangle was found (see [`super::matcher`]): it takes
+//! [`Placement`]s for the frame and the rectangles covered by popups, and
+//! - blanks the whole rectangle (the marker text under it never shows), then draws the picture
+//!   from its top-left corner, or a one-line notice while it loads or when it failed;
+//! - prepares each picture once per (file, mtime, cells, background) on a worker thread: the plugin's
+//!   `transform` (asked for the rectangle's real pixel size: cells x the terminal's cell size,
+//!   HiDPI included) or a native decode ([`crate::image_load`]), a high-quality scale-down (never
+//!   up) to fit, padding to whole cells (so ratatui-image never rescales it), and the encoded
+//!   [`ratatui_image`] protocol; the result is cached (least recently used dropped);
+//! - marks the cells under a picture `skip`, so ratatui's diff never paints over it while it
+//!   stays in place;
+//! - skips a placement that intersects an occluder (popup, menu, preview overlay);
+//! - reports when a picture shown in the previous frame moved or disappeared: the terminal
+//!   still has it (iTerm2 / sixel pixels, kitty placeholders) under cells ratatui believes
+//!   unchanged, so the caller clears and repaints the whole screen (inside a synchronized
+//!   update). A picture that appears where nothing was drawn needs no repaint. A kitty image
+//!   that is no longer shown is deleted from the terminal (and encoded again when it returns).
+
+use super::matcher::CellArea;
+use crate::image_load;
+use agstew_proto::TransformSpec;
+use image::{DynamicImage, GenericImageView, RgbaImage};
+use ratatui::{
+    layout::Rect,
+    style::{Color, Style},
+    text::Span,
+    widgets::{Clear, Paragraph},
+    Frame,
+};
+use ratatui_image::{
+    picker::{Picker, ProtocolType},
+    protocol::{kitty::Kitty, Protocol},
+    FilterType, Image, Resize,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Most prepared pictures kept (encoded protocols; kitty ones only while shown).
+const MAX_ENTRIES: usize = 24;
+
+/// One image to draw this frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// Absolute screen rectangle (cells) blanked under the picture (the marker text).
+    pub rect: Rect,
+    /// Where the picture goes (inside `rect`): drawn from its top-left corner.
+    pub picture: Rect,
+    /// Plugin that asked for it (badges name it).
+    pub plugin: String,
+    pub path: PathBuf,
+    pub transform: Option<TransformSpec>,
+    /// Background the picture is composited over (`None`: its own transparency).
+    pub bg: Option<[u8; 3]>,
+    /// Show this one-line notice (badge) instead of the picture; `path` is not read.
+    pub notice: Option<String>,
+}
+
+impl Placement {
+    /// A placement blanking the pane-relative `cover` and drawing in `picture`, in a pane whose
+    /// content starts at `origin`.
+    pub fn in_pane(
+        origin: Rect,
+        cover: CellArea,
+        picture: CellArea,
+        plugin: String,
+        path: PathBuf,
+        transform: Option<TransformSpec>,
+        bg: Option<[u8; 3]>,
+    ) -> Self {
+        let abs = |a: CellArea| Rect { x: origin.x + a.col, y: origin.y + a.row, width: a.width, height: a.height };
+        Self {
+            rect: abs(cover),
+            picture: abs(picture).intersection(abs(cover)),
+            plugin,
+            path,
+            transform,
+            bg,
+            notice: None,
+        }
+    }
+
+    /// The same area showing a notice instead of a picture.
+    pub fn with_notice(mut self, text: String) -> Self {
+        self.notice = Some(text);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    cols: u16,
+    rows: u16,
+    bg: Option<[u8; 3]>,
+}
+
+/// A picture fitted into a box of cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fit {
+    /// Size of the scaled picture (pixels).
+    pub px: (u32, u32),
+    /// Cells it takes (its pixels padded up to whole cells).
+    pub cells: (u16, u16),
+}
+
+/// Pixel size of `cells` cells of `cell_px` pixels.
+pub fn box_px(cells: (u16, u16), cell_px: (u16, u16)) -> (u32, u32) {
+    (
+        (cells.0 as u32 * cell_px.0.max(1) as u32).max(1),
+        (cells.1 as u32 * cell_px.1.max(1) as u32).max(1),
+    )
+}
+
+/// Fit an `img`-pixel picture into `cells` cells of `cell_px` pixels: aspect kept, scaled down
+/// to fit, never up.
+pub fn fit(img: (u32, u32), cells: (u16, u16), cell_px: (u16, u16)) -> Fit {
+    let (bw, bh) = box_px(cells, cell_px);
+    let (iw, ih) = (img.0.max(1) as f64, img.1.max(1) as f64);
+    let scale = (bw as f64 / iw).min(bh as f64 / ih).min(1.0);
+    let px = (((iw * scale).floor() as u32).clamp(1, bw), ((ih * scale).floor() as u32).clamp(1, bh));
+    let (fw, fh) = (cell_px.0.max(1) as u32, cell_px.1.max(1) as u32);
+    let cells = (
+        (px.0.div_ceil(fw) as u16).clamp(1, cells.0.max(1)),
+        (px.1.div_ceil(fh) as u16).clamp(1, cells.1.max(1)),
+    );
+    Fit { px, cells }
+}
+
+/// How a picture was prepared (logged by the TUI).
+#[derive(Debug, Clone)]
+pub struct PrepareStats {
+    pub transform: Option<Duration>,
+    pub decode: Duration,
+    pub scale: Duration,
+    pub encode: Duration,
+    pub source_px: (u32, u32),
+    pub box_px: (u32, u32),
+    pub fit: Fit,
+}
+
+/// Load `path` for `cells` cells and encode it for `picker`'s protocol (worker thread).
+fn prepare(
+    picker: &Picker,
+    path: &Path,
+    transform: Option<TransformSpec>,
+    bg: Option<[u8; 3]>,
+    cells: (u16, u16),
+    kitty_id: Option<u32>,
+) -> Result<(Protocol, PrepareStats), String> {
+    let cell_px = picker.font_size();
+    let bpx = box_px(cells, cell_px);
+    let transforms: Vec<TransformSpec> = transform.into_iter().collect();
+    let (img, times) = image_load::load_timed(path, &transforms, bpx, bg).map_err(|e| format!("{e:#}"))?;
+    let source_px = img.dimensions();
+    let t0 = Instant::now();
+    let f = fit(source_px, cells, cell_px);
+    let scaled = if f.px == source_px { img } else { img.resize_exact(f.px.0, f.px.1, FilterType::CatmullRom) };
+    // Padded (transparent) to whole cells: ratatui-image then sends it as it is.
+    let canvas_px = box_px(f.cells, cell_px);
+    let canvas = if canvas_px == f.px {
+        scaled
+    } else {
+        let mut c = RgbaImage::new(canvas_px.0, canvas_px.1);
+        image::imageops::overlay(&mut c, &scaled.to_rgba8(), 0, 0);
+        DynamicImage::ImageRgba8(c)
+    };
+    let scale = t0.elapsed();
+    let t0 = Instant::now();
+    let area = Rect { x: 0, y: 0, width: f.cells.0, height: f.cells.1 };
+    let proto = match kitty_id {
+        Some(id) => Kitty::new(canvas, area, id, false).map(Protocol::Kitty),
+        None => picker.new_protocol(canvas, area, Resize::Fit(None)),
+    }
+    .map_err(|e| format!("cannot encode image: {e}"))?;
+    let stats = PrepareStats {
+        transform: times.transform,
+        decode: times.decode,
+        scale,
+        encode: t0.elapsed(),
+        source_px,
+        box_px: bpx,
+        fit: f,
+    };
+    Ok((proto, stats))
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.1} ms", d.as_secs_f64() * 1000.0)
+}
+
+impl PrepareStats {
+    /// One log line.
+    pub fn describe(&self, path: &Path, cells: (u16, u16), total: Duration) -> String {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let transform = match self.transform {
+            Some(d) => format!("transform {} -> ", ms(d)),
+            None => String::new(),
+        };
+        format!(
+            "inline image {name} in {}x{} cells ({}x{} px box): {transform}{}x{} px, decode {}, scale {} to {}x{} px ({}x{} cells), encode {}; ready after {}",
+            cells.0,
+            cells.1,
+            self.box_px.0,
+            self.box_px.1,
+            self.source_px.0,
+            self.source_px.1,
+            ms(self.decode),
+            ms(self.scale),
+            self.fit.px.0,
+            self.fit.px.1,
+            self.fit.cells.0,
+            self.fit.cells.1,
+            ms(self.encode),
+            ms(total),
+        )
+    }
+}
+
+enum Slot {
+    Pending,
+    Ready { proto: Protocol, kitty_id: Option<u32> },
+    Failed(String),
+}
+
+struct Done {
+    key: Key,
+    result: Result<(Protocol, PrepareStats), String>,
+    kitty_id: Option<u32>,
+    started: Instant,
+}
+
+/// What the caller must do after the frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DrawOutcome {
+    /// A picture of the previous frame moved or went away: clear the terminal and draw again.
+    pub needs_clear: bool,
+    /// An image is still loading: draw again soon.
+    pub loading: bool,
+}
+
+pub struct ImageDecorator {
+    picker: Picker,
+    /// Prepared pictures and the frame each was last used in.
+    entries: HashMap<Key, (Slot, u64)>,
+    done_tx: Sender<Done>,
+    done_rx: Receiver<Done>,
+    /// What the previous frame drew: (rect drawn, picture).
+    shown: HashSet<(Rect, Key)>,
+    /// Rectangles that showed a notice (loading / error) in the previous frame.
+    noticed: HashSet<Rect>,
+    raw_output: String,
+    logs: Vec<String>,
+    frame_no: u64,
+    next_kitty_id: u32,
+}
+
+impl ImageDecorator {
+    pub fn new(picker: Picker) -> Self {
+        let (done_tx, done_rx) = channel();
+        Self {
+            picker,
+            entries: HashMap::new(),
+            done_tx,
+            done_rx,
+            shown: HashSet::new(),
+            noticed: HashSet::new(),
+            raw_output: String::new(),
+            logs: Vec::new(),
+            frame_no: 0,
+            next_kitty_id: 0x00A6_0000,
+        }
+    }
+
+    pub fn protocol(&self) -> ProtocolType {
+        self.picker.protocol_type()
+    }
+
+    /// Whether this decorator draws with `picker`'s protocol and cell size.
+    pub fn uses(&self, picker: &Picker) -> bool {
+        self.picker.protocol_type() == picker.protocol_type() && self.picker.font_size() == picker.font_size()
+    }
+
+    /// Escape sequences to write before the next frame (kitty deletions).
+    pub fn take_raw_output(&mut self) -> String {
+        std::mem::take(&mut self.raw_output)
+    }
+
+    /// Log lines (how each picture was prepared) for the TUI log.
+    pub fn take_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
+    }
+
+    /// Whether anything was drawn in the last frame.
+    pub fn showing(&self) -> bool {
+        !self.shown.is_empty()
+    }
+
+    /// Delete every kitty image this decorator sent (it is being replaced).
+    pub fn forget_all(&mut self) {
+        for (_, (slot, _)) in self.entries.drain() {
+            if let Slot::Ready { kitty_id: Some(id), .. } = slot {
+                self.raw_output.push_str(&crate::image_preview::kitty_delete_sequence(id));
+            }
+        }
+        self.shown.clear();
+    }
+
+    /// Start preparing `key` on a worker thread.
+    fn request(&mut self, key: Key, transform: Option<TransformSpec>) {
+        self.entries.insert(key.clone(), (Slot::Pending, self.frame_no));
+        let kitty_id = (self.picker.protocol_type() == ProtocolType::Kitty).then(|| {
+            self.next_kitty_id = self.next_kitty_id.wrapping_add(1);
+            self.next_kitty_id
+        });
+        let tx = self.done_tx.clone();
+        let picker = self.picker.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let result = prepare(&picker, &key.path, transform, key.bg, (key.cols, key.rows), kitty_id);
+            let _ = tx.send(Done { key, result, kitty_id, started });
+        });
+    }
+
+    fn collect_done(&mut self) {
+        while let Ok(done) = self.done_rx.try_recv() {
+            let slot = match done.result {
+                Ok((proto, stats)) => {
+                    let line = stats.describe(&done.key.path, (done.key.cols, done.key.rows), done.started.elapsed());
+                    self.logs.push(line);
+                    Slot::Ready { proto, kitty_id: done.kitty_id }
+                }
+                Err(e) => {
+                    self.logs.push(format!("inline image {}: {e}", done.key.path.display()));
+                    Slot::Failed(e)
+                }
+            };
+            self.entries.insert(done.key, (slot, self.frame_no));
+        }
+    }
+
+    /// Drop the least recently used entries past [`MAX_ENTRIES`] (never one still loading).
+    fn evict(&mut self) {
+        if self.entries.len() <= MAX_ENTRIES {
+            return;
+        }
+        let mut by_age: Vec<(u64, Key)> = self
+            .entries
+            .iter()
+            .filter(|(_, (s, _))| !matches!(s, Slot::Pending))
+            .map(|(k, (_, used))| (*used, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(u, _)| *u);
+        let extra = self.entries.len() - MAX_ENTRIES;
+        for (_, k) in by_age.into_iter().take(extra) {
+            if let Some((Slot::Ready { kitty_id: Some(id), .. }, _)) = self.entries.remove(&k) {
+                self.raw_output.push_str(&crate::image_preview::kitty_delete_sequence(id));
+            }
+        }
+    }
+
+    /// Draw `placements` (skipping those that intersect an occluder) on top of the frame.
+    pub fn draw(&mut self, f: &mut Frame<'_>, placements: &[Placement], occluders: &[Rect]) -> DrawOutcome {
+        self.frame_no += 1;
+        self.collect_done();
+        let mut out = DrawOutcome::default();
+        let mut now_shown = HashSet::new();
+        let mut now_noticed = HashSet::new();
+        let mut repaint_notice = false;
+        let screen = f.area();
+        for p in placements {
+            let cover = p.rect.intersection(screen);
+            let rect = p.picture.intersection(cover);
+            if cover != p.rect || rect != p.picture || rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            if occluders.iter().any(|o| o.intersects(cover)) {
+                continue;
+            }
+            // The marker and the placeholder never show through.
+            f.render_widget(Clear, cover);
+            if let Some(text) = &p.notice {
+                badge(f, rect, &format!("{}: {text}", p.plugin));
+                now_noticed.insert(rect);
+                continue;
+            }
+            let mtime = match std::fs::metadata(&p.path) {
+                Ok(m) if m.is_file() => m.modified().ok(),
+                _ => {
+                    badge(f, rect, &format!("{}: image not found: {}", p.plugin, p.path.display()));
+                    now_noticed.insert(rect);
+                    continue;
+                }
+            };
+            let key = Key { path: p.path.clone(), mtime, cols: rect.width, rows: rect.height, bg: p.bg };
+            let frame_no = self.frame_no;
+            if !self.entries.contains_key(&key) {
+                self.request(key.clone(), p.transform.clone());
+            }
+            let Some((slot, used)) = self.entries.get_mut(&key) else { continue };
+            match slot {
+                Slot::Pending => {
+                    loading(f, rect, &p.path);
+                    now_noticed.insert(rect);
+                    out.loading = true;
+                }
+                Slot::Failed(e) => {
+                    *used = frame_no;
+                    badge(f, rect, &format!("{}: {e}", p.plugin));
+                    now_noticed.insert(rect);
+                }
+                Slot::Ready { proto, .. } => {
+                    *used = frame_no;
+                    let a = proto.area();
+                    let draw = Rect { x: rect.x, y: rect.y, width: a.width.min(rect.width), height: a.height.min(rect.height) };
+                    f.render_widget(Image::new(proto), draw);
+                    repaint_notice |= self.noticed.contains(&rect);
+                    now_shown.insert((draw, key));
+                }
+            }
+        }
+        let proto = self.picker.protocol_type();
+        // A picture that moved or went away is still in the terminal: repaint everything. Sixel
+        // pixels do not erase the notice text drawn under the picture's transparent padding.
+        out.needs_clear = proto != ProtocolType::Halfblocks
+            && (self.shown.iter().any(|s| !now_shown.contains(s)) || (proto == ProtocolType::Sixel && repaint_notice));
+        if proto == ProtocolType::Kitty {
+            // A kitty image no longer shown is deleted from the terminal (and its entry with it).
+            let keep: HashSet<&Key> = now_shown.iter().map(|(_, k)| k).collect();
+            let gone: Vec<Key> = self
+                .entries
+                .iter()
+                .filter(|(k, (s, _))| matches!(s, Slot::Ready { .. }) && !keep.contains(k))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in gone {
+                if let Some((Slot::Ready { kitty_id: Some(id), .. }, _)) = self.entries.remove(&k) {
+                    self.raw_output.push_str(&crate::image_preview::kitty_delete_sequence(id));
+                }
+            }
+        }
+        self.evict();
+        self.shown = now_shown;
+        self.noticed = now_noticed;
+        out
+    }
+}
+
+/// A one-line notice in the top row of `rect` (an image that cannot be shown).
+fn badge(f: &mut Frame<'_>, rect: Rect, msg: &str) {
+    notice(f, rect, &format!("⚠ {msg}"), Color::LightRed);
+}
+
+/// The one-line notice while a picture is prepared.
+fn loading(f: &mut Frame<'_>, rect: Rect, path: &Path) {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    notice(f, rect, &format!("⧗ loading {name}…"), Color::DarkGray);
+}
+
+fn notice(f: &mut Frame<'_>, rect: Rect, text: &str, color: Color) {
+    let line = Rect { height: 1, ..rect };
+    f.render_widget(Paragraph::new(Span::styled(text.to_string(), Style::default().fg(color))), line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn png(dir: &std::path::Path, name: &str, w: u32, h: u32) -> PathBuf {
+        let p = dir.join(name);
+        image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 255, 255])).save(&p).unwrap();
+        p
+    }
+
+    fn draw(d: &mut ImageDecorator, t: &mut Terminal<TestBackend>, pl: &[Placement], occ: &[Rect]) -> DrawOutcome {
+        let mut out = DrawOutcome::default();
+        t.draw(|f| out = d.draw(f, pl, occ)).unwrap();
+        out
+    }
+
+    fn settle(d: &mut ImageDecorator, t: &mut Terminal<TestBackend>, pl: &[Placement]) -> DrawOutcome {
+        for _ in 0..200 {
+            let o = draw(d, t, pl, &[]);
+            if !o.loading {
+                return o;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("image never loaded");
+    }
+
+    #[test]
+    fn draws_fitted_images_skips_occluded_and_reports_failures() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 40, 20);
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let mut d = ImageDecorator::new(Picker::halfblocks());
+        let place = Placement {
+            rect: Rect::new(2, 2, 26, 5),
+            picture: Rect::new(2, 2, 26, 5),
+            plugin: "p".into(),
+            path: p.clone(),
+            transform: None,
+            bg: None,
+            notice: None,
+        };
+        settle(&mut d, &mut t, std::slice::from_ref(&place));
+        assert!(d.showing());
+        // Half blocks fill cells inside the rect only.
+        let buf = t.backend().buffer().clone();
+        let painted = |x: u16, y: u16| buf[(x, y)].symbol() != " " || buf[(x, y)].bg != Color::Reset;
+        assert!(painted(2, 2));
+        assert!(!painted(1, 2));
+        // Occluded: not drawn.
+        draw(&mut d, &mut t, std::slice::from_ref(&place), &[Rect::new(0, 0, 5, 5)]);
+        assert!(!d.showing());
+        // A missing file / unsupported type shows a badge.
+        let missing = Placement { path: dir.join("nope.png"), ..place.clone() };
+        draw(&mut d, &mut t, &[missing], &[]);
+        let row: String = (2..29).map(|x| t.backend().buffer()[(x, 2)].symbol().to_string()).collect();
+        assert!(row.contains("image not found"), "{row}");
+        let svg = dir.join("x.svg");
+        std::fs::write(&svg, "<svg/>").unwrap();
+        let unsupported = Placement { path: svg, ..place.clone() };
+        settle(&mut d, &mut t, &[unsupported]);
+        let row: String = (2..29).map(|x| t.backend().buffer()[(x, 2)].symbol().to_string()).collect();
+        assert!(row.contains("cannot show .svg"), "{row}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_an_image_asks_for_a_clear_except_with_half_blocks() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-mv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 8, 8);
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        let mut d = ImageDecorator::new(picker);
+        let at = |y| Placement { rect: Rect::new(0, y, 10, 3), picture: Rect::new(0, y, 10, 3), plugin: "p".into(), path: p.clone(), transform: None, bg: None, notice: None };
+        let first = settle(&mut d, &mut t, &[at(1)]);
+        assert!(!first.needs_clear, "nothing shown before");
+        assert!(!draw(&mut d, &mut t, &[at(1)], &[]).needs_clear, "same place");
+        assert!(draw(&mut d, &mut t, &[at(2)], &[]).needs_clear, "moved");
+        assert!(draw(&mut d, &mut t, &[], &[]).needs_clear, "gone");
+        assert!(!draw(&mut d, &mut t, &[], &[]).needs_clear);
+        // Kitty: the image is deleted from the terminal when it is no longer shown.
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let mut d = ImageDecorator::new(picker);
+        settle(&mut d, &mut t, &[at(1)]);
+        assert!(d.take_raw_output().is_empty());
+        draw(&mut d, &mut t, &[], &[]);
+        assert!(d.take_raw_output().contains("a=d,d=I"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fit_scales_down_only_and_pads_to_whole_cells() {
+        // Retina WezTerm: 17x34 px cells. An 800x360 picture in 54x12 cells (918x408 px).
+        assert_eq!(box_px((54, 12), (17, 34)), (918, 408));
+        let f = fit((800, 360), (54, 12), (17, 34));
+        assert_eq!(f, Fit { px: (800, 360), cells: (48, 11) }, "never scaled up");
+        // A box smaller than the picture: scaled down, aspect kept.
+        let f = fit((1600, 720), (54, 12), (17, 34));
+        assert_eq!(f.px, (906, 408));
+        assert_eq!(f.cells, (54, 12));
+        // Width-bound.
+        let f = fit((2000, 100), (10, 10), (10, 20));
+        assert_eq!(f, Fit { px: (100, 5), cells: (10, 1) });
+        // Degenerate inputs stay at least one pixel / cell.
+        assert_eq!(fit((0, 0), (0, 0), (0, 0)), Fit { px: (1, 1), cells: (1, 1) });
+    }
+
+    #[test]
+    fn iterm2_picture_is_encoded_at_the_cells_real_pixel_size() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-px-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "big.png", 2000, 1000);
+        let picker = crate::image_preview::picker_with(ProtocolType::Iterm2, (17, 34));
+        let (proto, stats) = prepare(&picker, &p, None, None, (40, 10), None).unwrap();
+        // 40x10 cells of 17x34 px = 680x340 px: the picture is scaled down to it (not to 10x20
+        // px cells) and sent at that size.
+        assert_eq!(stats.box_px, (680, 340));
+        assert_eq!(stats.fit, Fit { px: (680, 340), cells: (40, 10) });
+        assert_eq!(proto.area(), Rect::new(0, 0, 40, 10));
+        let Protocol::ITerm2(it) = &proto else { panic!("not iterm2") };
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 10));
+        ratatui::widgets::Widget::render(Image::new(&Protocol::ITerm2(it.clone())), Rect::new(0, 0, 40, 10), &mut buf);
+        let seq = buf[(0, 0)].symbol().to_string();
+        assert!(seq.contains("width=680px;height=340px"), "{}", &seq[..seq.len().min(200)]);
+        let line = stats.describe(&p, (40, 10), Duration::from_millis(5));
+        assert!(line.contains("680x340 px box") && line.contains("2000x1000 px"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_cells_are_blank_while_loading_and_after() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 20, 10);
+        let mut t = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        let mut d = ImageDecorator::new(Picker::halfblocks());
+        let place = Placement { rect: Rect::new(0, 1, 30, 5), picture: Rect::new(0, 1, 29, 5), plugin: "p".into(), path: p.clone(), transform: None, bg: None, notice: None };
+        let text = |t: &Terminal<TestBackend>, y: u16| -> String {
+            (0..30).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect()
+        };
+        // The frame under the decoration holds the marker text; the decoration blanks it.
+        let frame = |f: &mut Frame<'_>, d: &mut ImageDecorator| {
+            for y in 0..8 {
+                f.render_widget(Paragraph::new("agstew-img ⟪agstew:img /x rows=3⟫"), Rect::new(0, y, 30, 1));
+            }
+            d.draw(f, std::slice::from_ref(&place), &[])
+        };
+        let mut out = DrawOutcome::default();
+        t.draw(|f| out = frame(f, &mut d)).unwrap();
+        assert!(out.loading);
+        assert!(text(&t, 1).contains("loading a.png"), "{}", text(&t, 1));
+        for y in 2..6 {
+            assert_eq!(text(&t, y).trim(), "", "row {y} not blanked");
+        }
+        assert!(text(&t, 0).contains("agstew-img"), "outside the rect");
+        for _ in 0..200 {
+            t.draw(|f| out = frame(f, &mut d)).unwrap();
+            if !out.loading {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(d.showing());
+        for y in 1..6 {
+            assert!(!text(&t, y).contains("agstew"), "marker visible on row {y}: {}", text(&t, y));
+        }
+        assert!(d.take_logs().iter().any(|l| l.contains("inline image a.png")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_is_part_of_the_cache_key() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 20, 10);
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let mut d = ImageDecorator::new(Picker::halfblocks());
+        let place = |bg| Placement {
+            rect: Rect::new(0, 0, 10, 3),
+            picture: Rect::new(0, 0, 10, 3),
+            plugin: "p".into(),
+            path: p.clone(),
+            transform: None,
+            bg,
+            notice: None,
+        };
+        settle(&mut d, &mut t, &[place(None)]);
+        settle(&mut d, &mut t, &[place(Some([255, 255, 255]))]);
+        settle(&mut d, &mut t, &[place(Some([0x23, 0x21, 0x36]))]);
+        settle(&mut d, &mut t, &[place(None)]);
+        let mut bgs: Vec<_> = d.entries.keys().map(|k| k.bg).collect();
+        bgs.sort();
+        assert_eq!(bgs, vec![None, Some([0x23, 0x21, 0x36]), Some([255, 255, 255])]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

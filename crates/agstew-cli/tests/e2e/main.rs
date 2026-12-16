@@ -8,6 +8,8 @@
 //!   and submit-key adaptation.
 //! - `wakeup`: cross-agent wakeup, each agent as steward waking on a worker of another agent
 //!   through its native mechanism (Monitor / Background Task / blocking wait); direct-send mesh.
+//! - `codex_queue`: a Codex steward woken by `[agstew event]` pushes through `codex queue`
+//!   (coalesced, override-free, guide text and fallback with and without the subcommand).
 //! - `nested`: subtask → sub-subtask chains, sibling-to-sibling wakeup, routing isolation.
 //! - `layout`: card order / session columns / splits / weights / worktree via CLI.
 //! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
@@ -15,7 +17,11 @@
 //!   on SIGHUP / SIGTERM / SIGINT / SIGQUIT / SIGTSTP.
 //! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
 //! - `reboot`: restore after a reboot (SIGKILL of the daemon and every session), `agstew resume`.
+//! - `single_instance`: one daemon per socket directory (`daemon.lock`): unreachable sockets,
+//!   concurrent starts, reload hand-over, the pane rule, `stop --force`, superseded daemons.
 //! - `prefs`: `agstew prefs` files (global + per project) and their injection into every guide.
+//! - `plugins`: `agstew plugin …`, plugin guide text, plugin commands, refused manifests (the
+//!   pictures plugins draw in panes are in `tui`).
 //!
 //! See `docs/testing.md` for the design.
 //!
@@ -24,15 +30,18 @@
 mod support;
 
 mod agents;
+mod codex_queue;
 mod guides;
 mod layout;
 mod lifecycle;
 mod mailbox;
 mod nested;
 mod notify;
+mod plugins;
 mod prefs;
 mod reboot;
 mod screenshot;
+mod single_instance;
 mod terminal;
 mod tui;
 mod wakeup;
@@ -53,12 +62,15 @@ fn main() {
     tests.extend(agents::tests());
     tests.extend(guides::tests());
     tests.extend(prefs::tests());
+    tests.extend(plugins::tests());
     tests.extend(wakeup::tests());
+    tests.extend(codex_queue::tests());
     tests.extend(nested::tests());
     tests.extend(layout::tests());
     tests.extend(tui::tests());
     tests.extend(terminal::tests());
     tests.extend(screenshot::tests());
     tests.extend(reboot::tests());
+    tests.extend(single_instance::tests());
     support::runner::run(tests);
 }

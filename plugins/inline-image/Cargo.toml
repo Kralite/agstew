@@ -1,0 +1,23 @@
+[package]
+name = "agstew-inline-image"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "agstew plugin helper: renders SVG (and GIF / WebP) to PNG for inline images in panes"
+publish = false
+
+[[bin]]
+name = "agstew-inline-image"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+resvg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Not part of agstew's release archives: the plugin is built and installed separately
+# (plugins/inline-image/package.sh, docs/plugins.md).
+[package.metadata.dist]
+dist = false

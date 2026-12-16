@@ -8,6 +8,8 @@ pub fn tests() -> Vec<Test> {
     crate::e2e_tests![
         "lifecycle";
         daemon_autostart_status_restart_and_stop,
+        unreachable_socket_is_never_removed_or_replaced,
+        stale_socket_is_replaced_by_a_fresh_daemon,
         live_reload_keeps_sessions_mailboxes_layout_and_watchers,
         detach_persistence_and_group_crud,
         error_paths_fail_cleanly_without_killing_the_daemon,
@@ -47,6 +49,44 @@ pub fn daemon_autostart_status_restart_and_stop() {
     assert!(!e.sock.exists(), "socket must be removed on stop");
     assert!(e.ok(&["daemon", "status"]).starts_with("stopped"));
     assert!(e.ok(&["stop"]).contains("not running"));
+}
+
+/// A socket the CLI may not reach (EPERM/EACCES, e.g. from a sandbox around the caller) may
+/// belong to a live daemon: every command fails with a clear error, and none removes the socket
+/// or starts a second daemon. Once it is reachable again, the same daemon answers.
+pub fn unreachable_socket_is_never_removed_or_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = E2e::new("socket-blocked");
+    let (gid, _) = e.group_new("keep", None, &["/bin/sh"]);
+    let set_mode = |m: u32| std::fs::set_permissions(&e.sock, std::fs::Permissions::from_mode(m)).unwrap();
+    set_mode(0o000);
+    for args in [&["status"][..], &["group", "list"], &["daemon", "start"], &["daemon", "status"], &["stop"]] {
+        let out = e.run(args);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert_ne!(out.code, Some(0), "`agstew {}` must fail: {text}", args.join(" "));
+        assert!(text.contains("sandbox") && text.contains("left alone"), "`agstew {}`: {text}", args.join(" "));
+        assert!(e.sock.exists(), "`agstew {}` removed the socket", args.join(" "));
+    }
+    // A directly started daemon refuses too, keeping the socket.
+    let out = e.run(&["daemon", "run"]);
+    assert_ne!(out.code, Some(0), "{out:?}");
+    assert!(e.sock.exists());
+    set_mode(0o700);
+    let groups = e.state();
+    assert!(groups.iter().any(|g| g.id == gid), "the original daemon must still serve its group: {groups:?}");
+    assert!(e.ok(&["stop"]).contains("stopped"));
+}
+
+/// A leftover socket file nobody listens on (ECONNREFUSED) is stale: it is replaced.
+pub fn stale_socket_is_replaced_by_a_fresh_daemon() {
+    let e = E2e::new("socket-stale");
+    std::fs::create_dir_all(e.sock.parent().unwrap()).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&e.sock).unwrap());
+    assert!(e.sock.exists());
+    assert!(e.ok(&["daemon", "status"]).starts_with("stopped"));
+    assert_eq!(e.ok(&["group", "list"]).trim(), "");
+    assert!(e.ok(&["daemon", "status"]).starts_with("running"));
+    assert!(e.ok(&["stop"]).contains("stopped"));
 }
 
 /// `agstew reload` is a live reload: the daemon re-execs in place and every session, PTY,
@@ -178,12 +218,16 @@ pub fn help_contract_covers_every_subcommand() {
         "AGSTEW_ROLE",
         "agstew watch",
         "agstew wait --any",
+        // agy's permission rule is only written by an explicit `agstew install`: say how to get it.
+        "Run `agstew install` once to add the",
+        "first launch never writes that file",
     ] {
         assert!(root.contains(needle), "root --help missing {needle:?}");
     }
 
     let cases: &[(&[&str], &[&str])] = &[
         (&["tui"], &["--dir"]),
+        (&["install"], &["--skip-agy-hook", "command(agstew)", "never first launch", "asks you to approve"]),
         (&["stop"], &["--discard", "agstew resume", "Examples:"]),
         (&["start"], &["--no-tui"]),
         (&["restart"], &["--no-tui", "--discard", "agstew resume --yes"]),
@@ -262,9 +306,23 @@ pub fn install_into_isolated_home_is_idempotent_and_non_destructive() {
     std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
     std::fs::write(&hooks, r#"{"user-hook":{"SessionStart":[{"type":"command","command":"echo hi"}]}}"#).unwrap();
 
+    // agy's own settings: the sandbox allow rule is merged in, everything else stays.
+    let agy_settings = e.home.join(".gemini/antigravity-cli/settings.json");
+    std::fs::write(
+        &agy_settings,
+        r#"{"colorScheme":"tokyo night","permissions":{"allow":["command(git)"],"deny":["command(sudo)"]}}"#,
+    )
+    .unwrap();
+
     let out = e.ok(&["install"]);
     assert!(out.contains("installed binary:"), "{out}");
     assert!(out.contains("registered agy host hook"), "{out}");
+    assert!(out.contains("allowed `agstew` in agy's terminal sandbox (command(agstew))"), "{out}");
+    let settings_raw = std::fs::read_to_string(&agy_settings).unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&settings_raw).unwrap();
+    assert_eq!(settings["colorScheme"], "tokyo night", "{settings_raw}");
+    assert_eq!(settings["permissions"]["allow"], serde_json::json!(["command(git)", "command(agstew)"]), "{settings_raw}");
+    assert_eq!(settings["permissions"]["deny"], serde_json::json!(["command(sudo)"]), "{settings_raw}");
     let installed = e.home.join(".local/bin/agstew");
     assert!(installed.exists());
     let v = std::process::Command::new(&installed).arg("--version").output().unwrap();
@@ -285,8 +343,10 @@ pub fn install_into_isolated_home_is_idempotent_and_non_destructive() {
     }
     assert!(e.runtime_dir().join("zdotdir/.zshrc").exists());
 
-    // Idempotent: no duplicate PATH line, hooks still a single entry.
-    e.ok(&["install"]);
+    // Idempotent: no duplicate PATH line, hooks still a single entry, agy settings untouched.
+    let again = e.ok(&["install"]);
+    assert!(!again.contains("allowed `agstew` in agy's terminal sandbox"), "{again}");
+    assert_eq!(std::fs::read_to_string(&agy_settings).unwrap(), settings_raw, "the rule is added once");
     let zshrc = std::fs::read_to_string(e.home.join(".zshrc")).unwrap();
     assert_eq!(zshrc.matches(".local/bin").count(), 1, "install must not duplicate PATH lines");
 
@@ -302,6 +362,16 @@ pub fn install_into_isolated_home_is_idempotent_and_non_destructive() {
     ]);
     assert!(!out.contains("registered agy host hook"));
     assert!(!custom_hooks.exists());
+    // ... and agy's settings: without the rule, `--skip-agy-hook` does not add it; a file that
+    // is not plain JSON is reported and left as it is by a normal install.
+    std::fs::write(&agy_settings, r#"{"permissions":{"allow":[]}}"#).unwrap();
+    e.ok(&["install", "--bin-dir", e.root.join("alt-bin").to_str().unwrap(), "--skip-agy-hook"]);
+    assert_eq!(std::fs::read_to_string(&agy_settings).unwrap(), r#"{"permissions":{"allow":[]}}"#);
+    std::fs::write(&agy_settings, "// mine\n{}").unwrap();
+    let odd = e.run(&["install", "--bin-dir", e.root.join("alt-bin").to_str().unwrap()]);
+    assert_eq!(odd.code, Some(0), "an unreadable agy settings file must not fail install: {}", odd.stderr);
+    assert!(odd.stderr.contains("was not changed"), "{}", odd.stderr);
+    assert_eq!(std::fs::read_to_string(&agy_settings).unwrap(), "// mine\n{}");
     assert!(e.root.join("alt-bin/agstew").exists());
 }
 

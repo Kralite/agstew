@@ -143,3 +143,15 @@ autoload -Uz add-zsh-hook
 _mouse_reporting_off() { printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l' }
 add-zsh-hook precmd _mouse_reporting_off
 ```
+
+### Image preview (`agstew show`)
+
+Panes cannot display images: their output goes through a virtual screen that the TUI redraws, so inline-image escape sequences (iTerm2, kitty, sixel) are dropped, and their PTYs report no pixel size (`wezterm imgcat` says "no size information"). `agstew show <file>`, run in any pane, asks the daemon to have every attached TUI open a preview instead: a centered overlay (about 80% of the screen) titled with the file name, the image scaled to fit (never upscaled, except a converted file such as SVG, which is rendered at the overlay's pixel size), and `Esc/q close · <protocol>` at the bottom. While it is open, `Esc`, `q` or `Ctrl-C` close it and every other key or click is ignored; closing deletes a kitty image explicitly and repaints the whole screen (which also wipes iTerm2 / sixel pixels). A terminal resize re-fits the image.
+
+- Formats: agstew decodes `.png` and `.jpg`/`.jpeg` itself. Anything else goes through the `transform` helper of an enabled plugin ([plugins](./plugins.md)): the inline-image plugin renders `.svg`/`.svgz` (system fonts, CJK included), `.gif` and `.webp` to PNG. Without such a plugin the CLI refuses the file with a hint.
+- Graphics protocol (`ratatui-image`), chosen when the TUI starts with plugins enabled (else when the first image is shown), outside any synchronized update: `TERM_PROGRAM` = WezTerm / iTerm.app / … → iTerm2; otherwise the terminal is queried (kitty graphics, sixel in the DA1 reply) together with its cell size in pixels (`CSI 16 t`, device pixels; else the window's pixel size, else 16×32); with no answer within 2 s: unicode half blocks. `AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks` in the TUI's environment forces one, `AGSTEW_IMAGE_CELL_PX=<W>x<H>` the cell size.
+- A TUI that attaches later does not replay an earlier request; the request is not saved across daemon restarts.
+
+### Inline images in panes (plugins)
+
+With a plugin that declares a `[[screen.match]]` rule with action `image` (such as inline-image), the TUI scans the visible text of every pane for markers and draws the picture over the placeholder rows under each one (blank or holding `⠀`; fewer than asked for make a smaller picture), following the text as it scrolls; a placeholder cut by the pane's edge, or under a popup, menu, drag or the preview overlay, is not drawn, and a picture that moves or goes away makes the frame repaint the whole screen inside one synchronized update. The terminal's graphics protocol is detected when the first marker appears. Rules, the marker format and the limits: [plugins](./plugins.md#action-image-of-screenmatch).

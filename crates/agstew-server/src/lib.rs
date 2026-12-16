@@ -1,7 +1,17 @@
+pub mod lock;
+
+/// Unit tests that fork, and those that need a dropped listener to refuse connections at once,
+/// run one at a time: a child forked meanwhile holds a copy of every descriptor until it execs.
+#[cfg(test)]
+static TEST_FORK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use agstew_core::logging::{append_log, install_panic_hook, LogFileKind};
 use agstew_core::StewardEngine;
 use agstew_proto::{MailboxMessage, RpcRequest, RpcResponse, SessionEnd};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use lock::{Acquire, DaemonLock, LockInfo};
+use serde::{Deserialize, Serialize};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -45,10 +55,217 @@ pub async fn run_uds_daemon(socket_path: PathBuf) -> Result<()> {
     run_uds_daemon_with_resume(socket_path, None, None).await
 }
 
-/// The user's settings file, `~/.agstew/settings.json` (the `agstew daemon` keeps its settings
-/// there; see [`StewardEngine::use_settings_file`]).
+/// The user's settings file, `~/.agstew/settings.json`: kept by the daemon on the default
+/// socket only (see [`settings_path_for`]).
 pub fn default_settings_path() -> PathBuf {
     agstew_core::agents::submit::default_home_dir().join(".agstew").join("settings.json")
+}
+
+/// `$HOME/.agstew/agstew.sock`, the default socket regardless of `$AGSTEW_SOCKET`.
+pub fn home_socket_path() -> PathBuf {
+    agstew_core::agents::submit::default_home_dir().join(".agstew").join("agstew.sock")
+}
+
+/// Whether two socket paths name the same file (the socket itself may not exist yet: its
+/// directory is resolved, the file name compared).
+pub fn same_socket_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> PathBuf {
+        match (p.parent(), p.file_name()) {
+            (Some(dir), Some(name)) => {
+                let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+                dir.canonicalize().map(|d| d.join(name)).unwrap_or_else(|_| p.to_path_buf())
+            }
+            _ => p.to_path_buf(),
+        }
+    }
+    a == b || norm(a) == norm(b)
+}
+
+/// Where the daemon on `socket_path` keeps its settings: `~/.agstew/settings.json` for the
+/// default socket (`~/.agstew/agstew.sock`) only. A daemon on any other socket never reads or
+/// writes that file: it keeps `settings.json` next to its socket (starting from the defaults),
+/// or `settings-<socket name>.json` when its socket is another name inside `~/.agstew`.
+pub fn settings_path_for(socket_path: &Path) -> PathBuf {
+    let home_settings = default_settings_path();
+    if same_socket_path(socket_path, &home_socket_path()) {
+        return home_settings;
+    }
+    let dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
+    let beside = dir.join("settings.json");
+    if same_socket_path(&beside, &home_settings) {
+        let name = socket_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        dir.join(format!("settings-{name}.json"))
+    } else {
+        beside
+    }
+}
+
+/// What a connect attempt says about the socket file at a path.
+#[derive(Debug)]
+pub enum SocketProbe {
+    /// A daemon accepted the connection.
+    Live,
+    /// Nothing serves the path: no file (`NotFound`) or a leftover file nobody listens on
+    /// (`ConnectionRefused`). Only this case may remove the file and start a daemon (and only
+    /// when no daemon holds the directory's `daemon.lock`).
+    Stale(std::io::ErrorKind),
+    /// Any other error (`EPERM` / `EACCES` from a sandbox or file mode, ...): the socket may well
+    /// belong to a running daemon, so it must be neither removed nor replaced.
+    Blocked(std::io::Error),
+}
+
+/// Classify a connect error: only `NotFound` and `ConnectionRefused` prove a socket stale.
+pub fn classify_connect_error(err: std::io::Error) -> SocketProbe {
+    match err.kind() {
+        kind @ (std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            SocketProbe::Stale(kind)
+        }
+        _ => SocketProbe::Blocked(err),
+    }
+}
+
+/// Try to connect to `socket_path` once (blocking, returns at once for a local socket).
+pub fn probe_socket(socket_path: &Path) -> SocketProbe {
+    match std::os::unix::net::UnixStream::connect(socket_path) {
+        Ok(_) => SocketProbe::Live,
+        Err(err) => classify_connect_error(err),
+    }
+}
+
+/// The error to show when the socket exists but may not be reached.
+pub fn blocked_socket_error(socket_path: &Path, err: &std::io::Error) -> anyhow::Error {
+    anyhow!(
+        "cannot reach the agstew daemon socket at {}: {err}. The socket was left alone and no \
+         new daemon was started. If this command runs inside a sandbox (e.g. a Codex CLI \
+         session), the sandbox is probably blocking access to the socket: allow `agstew` to \
+         run outside it, or check the socket's permissions.",
+        socket_path.display()
+    )
+}
+
+/// The error when a daemon holds the directory's lock but its socket cannot be reached.
+pub fn lock_held_error(socket_path: &Path, holder: Option<&LockInfo>, err: &dyn std::fmt::Display) -> anyhow::Error {
+    let who = holder.map(LockInfo::describe).unwrap_or_else(|| "pid unknown".to_string());
+    anyhow!(
+        "cannot reach the agstew daemon socket at {}: {err}. An agstew daemon ({who}) holds {}, \
+         so it is running: the socket was left alone and no new daemon was started. If this \
+         command runs inside a sandbox (e.g. a Codex CLI or agy session), the sandbox is probably \
+         blocking the socket: allow `agstew` to run outside it. Otherwise `agstew stop --force` \
+         stops that daemon.",
+        socket_path.display(),
+        lock::lock_path(socket_path).display()
+    )
+}
+
+/// The error when a command run in an agstew pane cannot reach that pane's own daemon.
+pub fn pane_daemon_unreachable_error(socket_path: &Path, task_id: &str, err: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow!(
+        "cannot reach the agstew daemon socket at {}: {err}. This command runs in agstew pane \
+         {task_id}, whose daemon serves this socket and must still be running: the socket was \
+         left alone and no new daemon was started. You are probably inside a sandbox (e.g. a \
+         Codex CLI or agy session) that blocks the socket: allow `agstew` to run outside it. \
+         `agstew start` / `agstew daemon run` cannot fix this.",
+        socket_path.display()
+    )
+}
+
+/// Text in `agstew daemon run --help` of every build that takes over the lock and listening
+/// socket named in a live-restart hand-off (an older build would close the listener and could
+/// even mistake it for another daemon). A live restart hands the listener only to such a build.
+pub const HANDOFF_FDS_MARKER: &str = "takes over the daemon lock and listening socket";
+
+/// The live-restart hand-off file: the engine state plus the descriptors this process keeps
+/// open across `exec` (all optional, so a hand-off from an older daemon still loads, and an
+/// older build loading ours ignores them).
+#[derive(Serialize, Deserialize)]
+struct DaemonHandoff {
+    #[serde(flatten)]
+    engine: agstew_core::engine::EngineHandoff,
+    #[serde(default)]
+    daemon_lock_fd: Option<i32>,
+    #[serde(default)]
+    listener_fd: Option<i32>,
+    #[serde(default)]
+    socket_dev: Option<u64>,
+    #[serde(default)]
+    socket_ino: Option<u64>,
+}
+
+/// The descriptor fields of a [`DaemonHandoff`], read before the rest.
+#[derive(Default, Deserialize)]
+struct HandoffFds {
+    #[serde(default)]
+    daemon_lock_fd: Option<i32>,
+    #[serde(default)]
+    listener_fd: Option<i32>,
+    #[serde(default)]
+    socket_dev: Option<u64>,
+    #[serde(default)]
+    socket_ino: Option<u64>,
+}
+
+/// Take over the listening socket `fd` inherited across a live-restart `exec`, if it still
+/// listens on `socket_path` and the path is still that socket file (`id`).
+fn adopt_listener(fd: RawFd, socket_path: &Path, id: Option<(u64, u64)>) -> Result<(UnixListener, Option<(u64, u64)>)> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: fstat only reads metadata.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if fd < 0 || unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        bail!("inherited listener descriptor {fd} is not an open socket");
+    }
+    // SAFETY: an open socket handed to this image to own.
+    let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    let bound = std_listener.local_addr().ok().and_then(|a| a.as_pathname().map(Path::to_path_buf));
+    if bound.as_deref().is_none_or(|b| !same_socket_path(b, socket_path)) {
+        std::mem::forget(std_listener);
+        bail!("inherited descriptor {fd} does not listen on {}", socket_path.display());
+    }
+    let now = lock::socket_file_id(socket_path);
+    if now.is_none() || (id.is_some() && id != now) {
+        bail!("{} is no longer the socket file this daemon bound", socket_path.display());
+    }
+    agstew_core::pty::set_cloexec(fd, true);
+    std_listener.set_nonblocking(true)?;
+    Ok((UnixListener::from_std(std_listener)?, now))
+}
+
+/// Whether `exe` takes over the lock and listener on `daemon run --resume` (asks its
+/// `daemon run --help`, at most 5 s).
+fn binary_takes_over_fds(exe: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut child) = std::process::Command::new(exe)
+        .args(["daemon", "run", "--help"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let mut out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = out.as_mut() {
+            let _ = o.take(1 << 20).read_to_string(&mut s);
+        }
+        s
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let help = reader.join().unwrap_or_default();
+    help.split_whitespace().collect::<Vec<_>>().join(" ").contains(HANDOFF_FDS_MARKER)
 }
 
 /// Run the daemon; with `resume`, first rebuild state (and re-attach PTYs) from a live-restart
@@ -56,6 +273,11 @@ pub fn default_settings_path() -> PathBuf {
 /// daemon), settings are read from it at start and written to it on every change, and the
 /// reboot snapshot is kept in `<socket dir>/state/` (see `agstew_core::reboot`); without, both
 /// live in memory only.
+///
+/// Single instance: the daemon first takes `<socket dir>/daemon.lock` (see [`lock`]), waiting
+/// up to [`lock::LOCK_WAIT`]; only the lock holder removes a stale socket, binds, and writes
+/// state. On `resume` it takes over the lock and listening socket the previous image handed
+/// over, so the socket stays connectable and the lock held throughout a live restart.
 pub async fn run_uds_daemon_with_resume(
     socket_path: PathBuf,
     resume: Option<PathBuf>,
@@ -65,39 +287,144 @@ pub async fn run_uds_daemon_with_resume(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create socket parent dir {:?}", parent))?;
     }
+    let log = |level: &str, msg: &str| append_log(&socket_path, LogFileKind::Daemon, level, msg);
 
-    if socket_path.exists() {
-        if UnixStream::connect(&socket_path).await.is_ok() {
-            return Ok(());
+    // A live restart: the hand-off first, so the inherited lock and listener are taken over
+    // before anything else looks at the socket.
+    let resuming = resume.is_some();
+    // Only the descriptor fields now (the whole state can be megabytes): the lock is taken
+    // before the rest is parsed, keeping the time it may be free (a hand-off without them,
+    // from an older daemon) short.
+    let mut handoff_bytes: Option<Result<Vec<u8>>> = None;
+    if let Some(path) = &resume {
+        handoff_bytes = Some(std::fs::read(path).map_err(anyhow::Error::from));
+        let _ = std::fs::remove_file(path);
+    }
+    let fds = match &handoff_bytes {
+        Some(Ok(bytes)) => serde_json::from_slice::<HandoffFds>(bytes).unwrap_or_default(),
+        _ => HandoffFds::default(),
+    };
+    let (inherited_lock, inherited_listener, inherited_id) =
+        (fds.daemon_lock_fd, fds.listener_fd, fds.socket_dev.zip(fds.socket_ino));
+
+    let mut lock = None;
+    if let Some(fd) = inherited_lock {
+        match DaemonLock::adopt(fd, &socket_path) {
+            Ok(l) => lock = Some(l),
+            Err(err) => log("WARN", &format!("live restart: {err:#}; taking the lock anew")),
         }
-        let _ = std::fs::remove_file(&socket_path);
+    }
+    if lock.is_none() && resuming {
+        // An image that did not name its lock descriptor (an older build in between) may still
+        // have passed it on: find it among our open descriptors.
+        lock = DaemonLock::adopt_inherited(&socket_path);
+    }
+    let lock = match lock {
+        Some(l) => l,
+        None => {
+            let sp = socket_path.clone();
+            let acquired = tokio::task::spawn_blocking(move || {
+                // Served already, or unreachable (nothing to wait for): stop waiting.
+                DaemonLock::acquire(&sp, lock::LOCK_WAIT, || !matches!(probe_socket(&sp), SocketProbe::Stale(_)))
+            })
+            .await??;
+            match acquired {
+                Acquire::Acquired(l) => l,
+                Acquire::Held(holder) => {
+                    let who = holder.as_ref().map(LockInfo::describe).unwrap_or_else(|| "pid unknown".into());
+                    return match probe_socket(&socket_path) {
+                        SocketProbe::Live => {
+                            if resuming {
+                                log("ERROR", &format!("live restart: another daemon ({who}) holds the lock and serves the socket; this image exits and its sessions are lost"));
+                            }
+                            Ok(())
+                        }
+                        SocketProbe::Stale(kind) => {
+                            Err(lock_held_error(&socket_path, holder.as_ref(), &std::io::Error::from(kind)))
+                        }
+                        SocketProbe::Blocked(err) => Err(lock_held_error(&socket_path, holder.as_ref(), &err)),
+                    };
+                }
+            }
+        }
+    };
+    if let Err(err) = lock.write_info(&LockInfo::current(&socket_path)) {
+        log("WARN", &format!("could not write {}: {err}", lock.path().display()));
     }
 
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("failed to bind Unix Domain Socket at {:?}", socket_path))?;
+    let mut adopted = None;
+    if let Some(fd) = inherited_listener {
+        match adopt_listener(fd, &socket_path, inherited_id) {
+            Ok(x) => adopted = Some(x),
+            Err(err) => log("WARN", &format!("live restart: {err:#}; binding the socket anew")),
+        }
+    }
+    let (listener, socket_id) = match adopted {
+        Some(x) => x,
+        None => {
+            if std::fs::symlink_metadata(&socket_path).is_ok() {
+                match probe_socket(&socket_path) {
+                    // We hold the lock: whatever serves the path is a lock-less (older) daemon.
+                    // Resuming, this process carries the sessions: take the path back.
+                    SocketProbe::Live if resuming => {
+                        log("WARN", &format!("live restart: {} is served by a daemon without daemon.lock (an older agstew started during the restart); taking the socket over", socket_path.display()));
+                        let _ = std::fs::remove_file(&socket_path);
+                    }
+                    SocketProbe::Live => {
+                        log("INFO", "an older agstew daemon (without daemon.lock) already serves this socket; not starting another");
+                        lock.release();
+                        return Ok(());
+                    }
+                    SocketProbe::Stale(_) => {
+                        let _ = std::fs::remove_file(&socket_path);
+                    }
+                    SocketProbe::Blocked(err) => {
+                        lock.release();
+                        return Err(blocked_socket_error(&socket_path, &err));
+                    }
+                }
+            }
+            let l = UnixListener::bind(&socket_path)
+                .with_context(|| format!("failed to bind Unix Domain Socket at {:?}", socket_path))?;
+            (l, lock::socket_file_id(&socket_path))
+        }
+    };
 
     install_panic_hook("daemon", socket_path.clone(), None);
-    append_log(
-        &socket_path,
-        LogFileKind::Daemon,
-        "INFO",
-        &format!("agstew daemon listening on {}", socket_path.display()),
-    );
+    log("INFO", &format!("agstew daemon listening on {} (pid {})", socket_path.display(), std::process::id()));
+
+    let lock = Arc::new(std::sync::Mutex::new(Some(lock)));
+    let owns_lock: agstew_core::engine::StateOwner = {
+        let lock = Arc::clone(&lock);
+        Arc::new(move || {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(DaemonLock::still_owned)
+        })
+    };
+    // The way out of every exit path: the socket file only if it is still ours, then the lock.
+    let release = {
+        let lock = Arc::clone(&lock);
+        let sock = socket_path.clone();
+        move || {
+            lock::remove_socket_if_ours(&sock, socket_id);
+            if let Some(l) = lock.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                l.release();
+            }
+        }
+    };
 
     let engine = StewardEngine::new(socket_path.clone());
+    engine.set_state_owner(Arc::clone(&owns_lock));
     let mut restored = false;
-    if let Some(path) = resume {
-        let outcome = std::fs::read(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
-            .and_then(|h| engine.import_handoff(h));
-        let _ = std::fs::remove_file(&path);
+    if let Some(bytes) = handoff_bytes {
+        let outcome = bytes
+            .and_then(|b| Ok(serde_json::from_slice::<DaemonHandoff>(&b)?))
+            .and_then(|h| engine.import_handoff(h.engine));
         restored = outcome.is_ok();
         let msg = match outcome {
             Ok(()) => "live restart: state and sessions restored".to_string(),
             Err(err) => format!("live restart: could not restore state: {err:#}"),
         };
-        append_log(&socket_path, LogFileKind::Daemon, "INFO", &msg);
+        log("INFO", &msg);
     }
     let persist_state = settings_file.is_some();
     if let Some(path) = settings_file {
@@ -148,11 +475,28 @@ pub async fn run_uds_daemon_with_resume(
         let writer = Arc::clone(&writer);
         let engine = Arc::clone(&engine);
         let sock = socket_path.clone();
+        let owns_lock = Arc::clone(&owns_lock);
+        let warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         move |end: Option<SessionEnd>| {
             if !persist_state {
                 return;
             }
             let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            // Superseded (the lock file was replaced, or this daemon already let the lock go):
+            // `state/` belongs to another daemon now.
+            if !owns_lock() {
+                if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    append_log(&sock, LogFileKind::Daemon, "WARN", "this daemon no longer owns daemon.lock: reboot snapshots are no longer written");
+                }
+                return;
+            }
+            // e2e only: a slow final save (a large screen history), to test that `restart`
+            // waits for the lock instead of racing this daemon.
+            if end.is_some() {
+                if let Some(ms) = std::env::var("AGSTEW_E2E_SLOW_FINAL_SNAPSHOT_MS").ok().and_then(|v| v.parse().ok()) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
             // `Some(end)`: the final save before the daemon goes down.
             let res = match end {
                 None => w.save(&engine),
@@ -195,6 +539,21 @@ pub async fn run_uds_daemon_with_resume(
             }
         });
     }
+    // Codex stewards: wake them with `codex queue` on their mailbox events.
+    {
+        let eng = Arc::clone(&engine);
+        let mut rx = engine.subscribe_events();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(msg) if eng.owns_state() => eng.codex_wake_on_event(&msg),
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -206,7 +565,12 @@ pub async fn run_uds_daemon_with_resume(
                     .and_then(|g| g.clone())
                     .or_else(|| std::env::current_exe().ok());
                 let Some(exe) = exe else { continue };
-                let err = live_restart_exec(&engine, &socket_path, &exe);
+                // The new image seeds each session's screen history from the saved scrollback
+                // files: save now, or the output of the last moments (up to one snapshot period)
+                // would be missing from it for good.
+                save_snapshot(None);
+                let lock_fd = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(DaemonLock::raw_fd);
+                let err = live_restart_exec(&engine, &socket_path, &exe, lock_fd, listener.as_raw_fd(), socket_id);
                 append_log(
                     &socket_path,
                     LogFileKind::Daemon,
@@ -218,14 +582,14 @@ pub async fn run_uds_daemon_with_resume(
                 save_snapshot(Some(SessionEnd::Signal));
                 append_log(&socket_path, LogFileKind::Daemon, "INFO", "agstew daemon terminated by a signal (state saved for `agstew resume`)");
                 engine.shutdown_all();
-                let _ = std::fs::remove_file(&socket_path);
+                release();
                 break;
             }
             _ = sighup.recv() => {
                 save_snapshot(Some(SessionEnd::Signal));
                 append_log(&socket_path, LogFileKind::Daemon, "INFO", "agstew daemon hung up (state saved for `agstew resume`)");
                 engine.shutdown_all();
-                let _ = std::fs::remove_file(&socket_path);
+                release();
                 break;
             }
             _ = shutdown.notify.notified() => {
@@ -239,7 +603,7 @@ pub async fn run_uds_daemon_with_resume(
                 // Saved as it is: the next daemon offers it (marked as stopped on purpose),
                 // unless `--discard` archives it now.
                 save_snapshot(Some(end));
-                if discard && persist_state {
+                if discard && persist_state && owns_lock() {
                     let msg = match agstew_core::reboot::discard_current(&runtime_dir) {
                         Ok(Some(to)) => format!("reboot snapshot discarded (not offered next time): {}", to.display()),
                         Ok(None) => "reboot snapshot: nothing to discard".to_string(),
@@ -248,7 +612,7 @@ pub async fn run_uds_daemon_with_resume(
                     append_log(&socket_path, LogFileKind::Daemon, "INFO", &msg);
                 }
                 engine.shutdown_all();
-                let _ = std::fs::remove_file(&socket_path);
+                release();
                 break;
             }
             accept_res = listener.accept() => {
@@ -272,10 +636,27 @@ pub async fn run_uds_daemon_with_resume(
 
 /// Serialize the engine, then `exec` `exe` as `daemon run --resume <file>` in this very process:
 /// the pid stays the same, so every pane process remains our child and every PTY master
-/// (CLOEXEC cleared) is inherited. Only returns on failure.
-fn live_restart_exec(engine: &Arc<StewardEngine>, socket_path: &Path, exe: &Path) -> anyhow::Error {
+/// (CLOEXEC cleared) is inherited. So are the `daemon.lock` descriptor (the lock is never free)
+/// and, when `exe` takes it over ([`HANDOFF_FDS_MARKER`]), the listening socket (the socket
+/// stays connectable; connections wait in its backlog). Only returns on failure, with every
+/// handed descriptor's CLOEXEC set again.
+fn live_restart_exec(
+    engine: &Arc<StewardEngine>,
+    socket_path: &Path,
+    exe: &Path,
+    lock_fd: Option<RawFd>,
+    listener_fd: RawFd,
+    socket_id: Option<(u64, u64)>,
+) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
-    let handoff = engine.export_handoff();
+    let takes_listener = binary_takes_over_fds(exe);
+    let handoff = DaemonHandoff {
+        engine: engine.export_handoff(),
+        daemon_lock_fd: lock_fd,
+        listener_fd: takes_listener.then_some(listener_fd),
+        socket_dev: socket_id.map(|(d, _)| d),
+        socket_ino: socket_id.map(|(_, i)| i),
+    };
     let dir = socket_path.parent().unwrap_or_else(|| Path::new("/tmp"));
     let path = dir.join(format!("handoff-{}.json", std::process::id()));
     let write = serde_json::to_vec(&handoff)
@@ -288,14 +669,29 @@ fn live_restart_exec(engine: &Arc<StewardEngine>, socket_path: &Path, exe: &Path
         socket_path,
         LogFileKind::Daemon,
         "INFO",
-        &format!("live restart: exec {}", exe.display()),
+        &format!(
+            "live restart: exec {} ({})",
+            exe.display(),
+            if takes_listener {
+                "handing over daemon.lock and the listening socket"
+            } else {
+                "an older build: handing over daemon.lock only; the socket is bound again"
+            }
+        ),
     );
+    let handed: Vec<RawFd> = lock_fd.into_iter().chain(handoff.listener_fd).collect();
+    for fd in &handed {
+        agstew_core::pty::set_cloexec(*fd, false);
+    }
     let err = std::process::Command::new(exe)
         .arg("--socket")
         .arg(socket_path)
         .args(["daemon", "run", "--resume"])
         .arg(&path)
         .exec();
+    for fd in &handed {
+        agstew_core::pty::set_cloexec(*fd, true);
+    }
     let _ = std::fs::remove_file(&path);
     anyhow::Error::from(err).context(format!("exec {} failed", exe.display()))
 }
@@ -513,7 +909,21 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
             RpcRequest::GetState { group_id } => Ok(RpcResponse::State {
                 groups: engine.get_state(group_id.as_deref()),
                 notifications_enabled: engine.notifications_enabled(),
+                image_show: engine.image_show(),
+                plugins_rev: engine.plugins_rev(),
             }),
+            RpcRequest::GetPlugins => {
+                let (rev, screen_match, problems) = engine.plugin_rules();
+                Ok(RpcResponse::Plugins { rev, screen_match, problems })
+            }
+            RpcRequest::ReloadPlugins => {
+                let (rev, screen_match, problems) = engine.reload_plugins();
+                Ok(RpcResponse::Plugins { rev, screen_match, problems })
+            }
+            RpcRequest::ShowImage { path, from_task_id } => {
+                engine.show_image(&path, from_task_id.as_deref())?;
+                Ok(RpcResponse::Ok)
+            }
             RpcRequest::CreateGroup(params) => Ok(RpcResponse::GroupCreated {
                 group: engine.create_group(params)?,
             }),
@@ -843,5 +1253,120 @@ impl UdsClient {
             }
         }
         Err(anyhow!(WATCH_INTERRUPTED))
+    }
+}
+
+#[cfg(test)]
+mod socket_probe_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agstew-probe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_missing_or_refused_sockets_are_stale() {
+        assert!(matches!(classify_connect_error(Error::from(ErrorKind::NotFound)), SocketProbe::Stale(ErrorKind::NotFound)));
+        assert!(matches!(
+            classify_connect_error(Error::from(ErrorKind::ConnectionRefused)),
+            SocketProbe::Stale(ErrorKind::ConnectionRefused)
+        ));
+        // EPERM (macOS sandbox) and EACCES both map to PermissionDenied.
+        for errno in [1 /* EPERM */, 13 /* EACCES */] {
+            let err = Error::from_raw_os_error(errno);
+            assert!(matches!(classify_connect_error(err), SocketProbe::Blocked(_)), "errno {errno}");
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::Other, ErrorKind::AddrNotAvailable] {
+            assert!(matches!(classify_connect_error(Error::from(kind)), SocketProbe::Blocked(_)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn probe_tells_live_stale_and_blocked_sockets_apart() {
+        let dir = scratch("states");
+        let sock = dir.join("d.sock");
+        assert!(matches!(probe_socket(&sock), SocketProbe::Stale(ErrorKind::NotFound)));
+
+        let _fork_guard = TEST_FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(matches!(probe_socket(&sock), SocketProbe::Live));
+        drop(listener); // the file stays behind, nobody listens: stale
+        assert!(sock.exists());
+        assert!(matches!(probe_socket(&sock), SocketProbe::Stale(ErrorKind::ConnectionRefused)));
+
+        // A live socket that may not be reached (no search permission on its directory).
+        std::fs::remove_file(&sock).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let probe = probe_socket(&sock);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        match probe {
+            SocketProbe::Blocked(err) => {
+                assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+                let msg = format!("{:#}", blocked_socket_error(&sock, &err));
+                assert!(msg.contains("sandbox") && msg.contains("left alone"), "{msg}");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hand-off from an older daemon (no descriptor fields) loads with none, and an older
+    /// build reading ours (plain `EngineHandoff`) ignores the new fields.
+    #[test]
+    fn handoff_without_descriptor_fields_still_loads_both_ways() {
+        let engine = StewardEngine::new(PathBuf::from("/tmp/agstew-handoff-test.sock"));
+        let old = serde_json::to_vec(&engine.export_handoff()).unwrap();
+        let h: DaemonHandoff = serde_json::from_slice(&old).expect("an older daemon's hand-off loads");
+        assert!(h.daemon_lock_fd.is_none() && h.listener_fd.is_none() && h.socket_dev.is_none());
+        assert!(StewardEngine::new(PathBuf::from("/tmp/x.sock")).import_handoff(h.engine).is_ok());
+
+        let ours = DaemonHandoff {
+            engine: engine.export_handoff(),
+            daemon_lock_fd: Some(7),
+            listener_fd: Some(8),
+            socket_dev: Some(1),
+            socket_ino: Some(2),
+        };
+        let bytes = serde_json::to_vec(&ours).unwrap();
+        let back: DaemonHandoff = serde_json::from_slice(&bytes).unwrap();
+        let fds: HandoffFds = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((fds.daemon_lock_fd, fds.listener_fd), (Some(7), Some(8)));
+        let none: HandoffFds = serde_json::from_slice(&old).unwrap();
+        assert!(none.daemon_lock_fd.is_none() && none.listener_fd.is_none());
+        assert_eq!((back.daemon_lock_fd, back.listener_fd, back.socket_dev, back.socket_ino), (Some(7), Some(8), Some(1), Some(2)));
+        let plain: agstew_core::engine::EngineHandoff = serde_json::from_slice(&bytes).expect("an older build loads ours");
+        assert!(StewardEngine::new(PathBuf::from("/tmp/y.sock")).import_handoff(plain).is_ok());
+    }
+
+    #[test]
+    fn only_the_default_socket_uses_the_home_settings_file() {
+        assert_eq!(settings_path_for(&home_socket_path()), default_settings_path());
+        let dir = scratch("settings");
+        assert_eq!(settings_path_for(&dir.join("x.sock")), dir.join("settings.json"));
+        let home_dir = home_socket_path().parent().unwrap().to_path_buf();
+        assert_eq!(settings_path_for(&home_dir.join("other.sock")), home_dir.join("settings-other.sock.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon itself refuses to start over a socket it may not reach, and keeps the file.
+    #[tokio::test]
+    async fn daemon_start_leaves_an_unreachable_socket_alone() {
+        let dir = scratch("daemon");
+        let sock = dir.join("d.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = run_uds_daemon_with_resume(sock.clone(), None, None).await;
+        let exists = sock.exists();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = res.expect_err("must refuse an unreachable socket");
+        assert!(format!("{err:#}").contains("sandbox"), "{err:#}");
+        assert!(exists, "the socket file must not be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
