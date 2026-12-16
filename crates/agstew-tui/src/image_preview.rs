@@ -915,7 +915,8 @@ mod tests {
     #[test]
     fn overlay_zooms_from_the_full_resolution_source_and_renders_only_the_settled_view() {
         // A 1600x800 picture, 10x20 px cells, 100x30 screen: the image area is 78x21 cells
-        // (780x420 px), so zoom 1 shows it 780x390 px (padded to 20 rows: 780x400).
+        // (780x420 px), so zoom 1 shows it 780x390 px (20 rows; sent at its own size, not padded
+        // with transparent pixels to 780x400).
         let p = png("big.png", 1600, 800);
         let picker = picker_with(ProtocolType::Iterm2, (10, 20));
         let screen = Rect::new(0, 0, 100, 30);
@@ -923,7 +924,8 @@ mod tests {
         let mut o = ImageOverlay::open(&picker, OverlaySource { path: p.clone(), transforms: vec![], bg: None }, screen);
         wait_rendered(&mut o);
         let img = frame(&mut o, &mut t).expect("iterm2 picture");
-        assert!(img.payload.as_deref().unwrap().contains("width=780px;height=400px"));
+        assert!(img.payload.as_deref().unwrap().contains("width=780px;height=390px"));
+        assert_eq!((img.rect.width, img.rect.height), (78, 20));
         assert_eq!(o.zoom_percent(), 100);
         // Five wheel ticks over the picture: the view follows at once, one render once it settles.
         let area = o.hits.area;

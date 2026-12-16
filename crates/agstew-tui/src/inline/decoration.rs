@@ -195,6 +195,8 @@ pub struct PrepareStats {
     pub source_px: (u32, u32),
     pub box_px: (u32, u32),
     pub fit: Fit,
+    /// How the payload was encoded (our own iTerm2 payload).
+    pub encoding: Option<String>,
 }
 
 /// A picture encoded for the terminal.
@@ -209,14 +211,16 @@ pub enum Drawn {
 pub struct Prepared {
     pub area: Rect,
     pub drawn: Drawn,
+    /// How the payload was encoded, when it is our own ([`crate::iterm2_payload`]).
+    pub encoding: Option<String>,
 }
 
 impl Prepared {
     fn new(proto: Protocol) -> Self {
         let area = proto.area();
         match raw_image::payload_of(&proto) {
-            Some(seq) => Self { area, drawn: Drawn::Raw(seq) },
-            None => Self { area, drawn: Drawn::Buffer(proto) },
+            Some(seq) => Self { area, drawn: Drawn::Raw(seq), encoding: None },
+            None => Self { area, drawn: Drawn::Buffer(proto), encoding: None },
         }
     }
 
@@ -265,14 +269,23 @@ pub fn prepare(
         source_px,
         box_px: bpx,
         fit: f,
+        encoding: proto.encoding.clone(),
     };
     Ok((proto, stats))
 }
 
 /// Encode `img` (already at its final pixel size, at most `cells` cells of the picker's size) for
-/// `picker`'s protocol: padded (transparent) to whole cells from its top-left corner, so
-/// ratatui-image sends it as it is, never rescaled.
+/// `picker`'s protocol. iTerm2 (8 bits per channel): our own lossless payload at the picture's
+/// own pixel size ([`crate::iterm2_payload`]). Otherwise padded (transparent) to whole cells from
+/// its top-left corner, so ratatui-image sends it as it is, never rescaled.
 pub fn encode_cells(picker: &Picker, img: DynamicImage, cells: (u16, u16), kitty_id: Option<u32>) -> Result<Prepared, String> {
+    let area = Rect { x: 0, y: 0, width: cells.0, height: cells.1 };
+    if picker.protocol_type() == ProtocolType::Iterm2 && kitty_id.is_none() && crate::iterm2_payload::supported(&img) {
+        let tmux = crate::image_detect::is_tmux(&|k: &str| std::env::var(k).ok());
+        let e = crate::iterm2_payload::encode(&img, tmux)?;
+        let encoding = format!("{}, PNG {} B, payload {} B", e.kind, e.png_len, e.payload.len());
+        return Ok(Prepared { area, drawn: Drawn::Raw(Arc::from(e.payload)), encoding: Some(encoding) });
+    }
     let cell_px = picker.font_size();
     let canvas_px = box_px(cells, cell_px);
     let canvas = if canvas_px == img.dimensions() {
@@ -282,7 +295,6 @@ pub fn encode_cells(picker: &Picker, img: DynamicImage, cells: (u16, u16), kitty
         image::imageops::overlay(&mut c, &img.to_rgba8(), 0, 0);
         DynamicImage::ImageRgba8(c)
     };
-    let area = Rect { x: 0, y: 0, width: cells.0, height: cells.1 };
     let proto = match kitty_id {
         Some(id) => Kitty::new(canvas, area, id, false).map(Protocol::Kitty),
         None => picker.new_protocol(canvas, area, Resize::Fit(None)),
@@ -304,7 +316,7 @@ impl PrepareStats {
             None => String::new(),
         };
         format!(
-            "inline image {name} in {}x{} cells ({}x{} px box): {transform}{}x{} px, decode {}, scale {} to {}x{} px ({}x{} cells), encode {}; ready after {}",
+            "inline image {name} in {}x{} cells ({}x{} px box): {transform}{}x{} px, decode {}, scale {} to {}x{} px ({}x{} cells), encode {}{}; ready after {}",
             cells.0,
             cells.1,
             self.box_px.0,
@@ -318,6 +330,7 @@ impl PrepareStats {
             self.fit.cells.0,
             self.fit.cells.1,
             ms(self.encode),
+            self.encoding.as_ref().map(|e| format!(" ({e})")).unwrap_or_default(),
             ms(total),
         )
     }

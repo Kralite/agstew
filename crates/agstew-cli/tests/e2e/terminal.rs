@@ -401,8 +401,9 @@ fn inline_image_is_sent_once_and_repainted_when_it_moves() {
     e.send(&s, &format!("seq 1 60; sh {marker} {} 4", png.display()));
     let image = "\x1b]1337;File=";
     t.wait_for("picture sent", |o| contains(&o[mark..], image));
-    // 120x60 px is not scaled up: padded to whole 17x34 px cells (8x2 cells = 136x68 px).
-    t.wait_for("picture size", |o| contains(&o[mark..], "width=136px;height=68px"));
+    // 120x60 px is not scaled up, and is sent at its own size (it takes 8x2 cells of 17x34 px;
+    // the cells' last pixels show the background, as transparent padding did before).
+    t.wait_for("picture size", |o| contains(&o[mark..], "width=120px;height=60px"));
     std::thread::sleep(Duration::from_millis(500));
     let count = |o: &[u8]| o.windows(image.len()).filter(|w| *w == image.as_bytes()).count();
     assert_eq!(count(&t.output()[mark..]), 1, "sent again while in place");

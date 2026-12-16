@@ -32,6 +32,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 ratatui-image = { version = "9.0", default-features = false, features = ["crossterm"] }
 resvg = "0.51"
 regex-lite = "0.1"
+# Already in the tree through `image` and `ratatui-image`: our own lossless iTerm2 payload.
+png = "0.18"
+base64-simd = "0.8"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 agstew-proto = { path = "crates/agstew-proto" }
