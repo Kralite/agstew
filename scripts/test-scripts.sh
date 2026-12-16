@@ -128,7 +128,7 @@ done
 cp "$host/target/distrib/plan-dist-manifest.json" "$host/target/distrib/agstew-cli-x.tar.xz" "$host/artifacts/"
 expect 0 "agstew-cli-x.tar.xz.sha256 missing from the artifact download" \
   "release.yml Cleanup: runs under bash -e" sh -c 'cd "$1" && bash -e "$2"' _ "$host" "$tmp/cleanup.sh"
-got=$(cd "$host/artifacts" && ls | tr '\n' ' ')
+got=$(cd "$host/artifacts" && for f in *; do printf '%s ' "$f"; done)
 if [ "$got" = "agstew-cli-x.tar.xz agstew-cli-x.tar.xz.sha256 dist-manifest.json sha256.sum " ] &&
   [ "$(cat "$host/artifacts/dist-manifest.json")" = '{"global":1}' ]; then
   pass "release.yml Cleanup: the host's dist-manifest.json and every missed asset end up in artifacts/"
