@@ -30,6 +30,6 @@ local-artifacts-jobs = ["./release-build"]
 # takes one of each in directory order (v0.1.2's archives differ). Pin the English ones.
 auto-includes = false
 include = ["README.md", "LICENSE", "CHANGELOG.md"]
-# release.yml carries three marked hand edits ("agstew hand edit"); `dist generate` would drop
+# release.yml carries four marked hand edits ("agstew hand edit"); `dist generate` would drop
 # them, and `scripts/ci-local.sh` fails if they are missing.
 allow-dirty = ["ci"]
