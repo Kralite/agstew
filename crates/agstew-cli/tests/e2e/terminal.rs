@@ -36,6 +36,8 @@ pub fn tests() -> Vec<Test> {
         picture_cut_at_the_top_then_scrolled_back_is_whole_again,
         random_scroll_sequences_leave_what_a_full_redraw_draws,
         random_streaming_under_a_fixed_input_box_leaves_what_a_full_redraw_draws,
+        fullscreen_agent_picture_cut_under_its_header_stays_after_a_small_scroll,
+        random_fullscreen_agent_sessions_keep_pictures_where_the_text_is,
     ]
 }
 
@@ -492,6 +494,7 @@ echo; for i in $(seq 1 15); do echo "line $i"; sleep 0.05; done; echo done-scrol
     let image = "\x1b]1337;File=";
     t.wait_for("both pictures sent", |o| count_of(&o[mark..], image) >= 2);
     // The screen still changes for a while (the task's card turns `IDLE`): wait until it is still.
+    t.wait_for("task idle", |o| screen_of(o).text().iter().any(|l| l.contains("● IDLE")));
     let quiet = poll(WAIT, || {
         let n = t.len();
         std::thread::sleep(Duration::from_millis(400));
@@ -1132,10 +1135,28 @@ fn block_script(e: &E2e) -> String {
 /// a gap where the picture's rows are in view). With `settled`, every block wholly in the area
 /// also shows its picture, whole, at its place.
 fn assert_pictures_follow_the_text(sc: &crate::support::vt::Screen, area: (u16, u16, u16), blocks: &[Block], settled: bool, what: &str) {
+    assert_pictures_follow_the_text_or_smaller(sc, area, blocks, settled, None, what)
+}
+
+/// [`assert_pictures_follow_the_text`]; `smaller_at`: a block whose placeholder rows run under
+/// a fixed box has its picture laid out over the rows above it (smaller, another id): one at
+/// that top row is fine.
+fn assert_pictures_follow_the_text_or_smaller(
+    sc: &crate::support::vt::Screen,
+    area: (u16, u16, u16),
+    blocks: &[Block],
+    settled: bool,
+    smaller_at: Option<i32>,
+    what: &str,
+) {
     let (x, top, bottom) = area;
     let screen = || sc.text().join("\n");
     let pictures = sc.pictures();
     for p in pictures.iter().filter(|p| p.x == x as i32) {
+        if !blocks.iter().any(|b| b.pic == p.pic) && smaller_at == Some(p.y) {
+            assert!(p.consistent && p.whole(), "{what}: torn picture {p:?}");
+            continue;
+        }
         assert!(p.consistent, "{what}: torn picture {p:?}");
         let b = blocks.iter().find(|b| b.pic == p.pic).unwrap_or_else(|| panic!("{what}: unknown picture {p:?}"));
         let want = (p.y.max(top as i32) as u16, (p.y + p.rows as i32).min(bottom as i32) as u16);
@@ -1380,5 +1401,351 @@ fn random_scroll_sequences_leave_what_a_full_redraw_draws() {
 fn random_streaming_under_a_fixed_input_box_leaves_what_a_full_redraw_draws() {
     for seed in scroll_seeds(&[11, 12]) {
         random_scroll_session(seed, true, seed % 2 == 0);
+    }
+}
+
+
+
+/// A fullscreen agent like Claude Code's (alternate screen, its own scrolling): a sticky prompt
+/// header on the pane's first row, the transcript under it, a 3-row input box fixed at the
+/// bottom. Driven by numbered step files: `add` (append the lines of `<n>.txt`; the view follows
+/// only when it was at the end), `up <n>` / `down <n>` (scroll the transcript by `n` lines,
+/// clamped), `split <seconds>` (from now on each redraw is written in two parts that far apart,
+/// the upper half of the transcript first, as an SSH link may deliver one write; `0`: in one
+/// write). The test keeps the same model of the view ([`FsApp::off`]).
+struct FsApp {
+    steps: std::path::PathBuf,
+    n: usize,
+    /// Lines in the transcript.
+    lines: usize,
+    /// Transcript rows the view shows.
+    body: usize,
+    /// First transcript line shown (0-based).
+    off: usize,
+}
+
+/// The transcript of the screenshot's reply: some history, the prompt, a tool line, then
+/// `● agstew-img`, the marker and 12 placeholder rows (the 8-row picture is shorter than its
+/// block). Line 16 (1-based) is the marker.
+const FS_MARKER_LINE: usize = 16;
+
+impl FsApp {
+    /// Start it in the pane of `s` (`png`: the picture), the view at the transcript's end.
+    fn start(e: &E2e, s: &str, png: &std::path::Path) -> Self {
+        let dir = e.root.join("fsapp");
+        std::fs::create_dir_all(dir.join("steps")).unwrap();
+        let tr = dir.join("transcript");
+        let mut lines: Vec<String> = (0..10).map(|i| format!("history {i}")).collect();
+        lines.extend(["❯ 给我画张图说明一下JEPA的大致原理".into(), "".into(), "Made 1 scratchpad edit".into(), "".into(), "● agstew-img".into()]);
+        lines.push(format!("⟪agstew:img {} rows=12⟫", png.display()));
+        lines.extend((0..12).map(|_| String::new()));
+        assert_eq!(lines[FS_MARKER_LINE - 1].chars().next(), Some('⟪'));
+        std::fs::write(&tr, lines.join("\n") + "\n").unwrap();
+        let app = e.script(
+            "fsapp.sh",
+            &format!(
+                r#"T={tr}; S={steps}; G=0; stty raw -echo; printf '\033[?1049h\033[?1000h\033[?1006h\033[2J'
+rows=$(stty size | cut -d' ' -f1); body=$((rows-4)); off=0; n=0
+draw() {{
+  top=$(awk -v o=$off -v b=$body '{{l[NR]=$0}} END{{for(i=1;i<=int(b/2);i++) printf "%s\033[K\r\n", l[o+i]}}' $T)
+  rest=$(awk -v o=$off -v b=$body '{{l[NR]=$0}} END{{for(i=int(b/2)+1;i<=b;i++) printf "%s\033[K\r\n", l[o+i]}}' $T)
+  printf '\033[H\033[1m❯ 给我画张图说明一下JEPA的大致原理\033[0m\033[K\r\n%s\r\n' "$top"
+  [ "$G" != 0 ] && sleep $G
+  printf '%s\r\n────────────\033[K\r\n> type here\033[K\r\nstatus line\033[K' "$rest"
+}}
+last() {{ c=$(wc -l < $T); l=$((c-body)); [ $l -lt 0 ] && l=0; }}
+last; off=$l; draw
+while :; do while [ ! -e $S/$n ]; do sleep 0.01; done; read cmd arg < $S/$n
+  case $cmd in
+    add) last; at=$off; was=$l; cat $S/$n.txt >> $T; last; [ $at = $was ] && off=$l;;
+    up) off=$((off-arg)); [ $off -lt 0 ] && off=0;;
+    down) off=$((off+arg)); last; [ $off -gt $l ] && off=$l;;
+    split) G=$arg;;
+  esac
+  [ $cmd != split ] && draw; n=$((n+1)); done"#,
+                tr = tr.display(),
+                steps = dir.join("steps").display(),
+            ),
+        );
+        e.send(s, &format!("sh {app}"));
+        // The pane's 26 rows: the header, 22 transcript rows, the box.
+        let body = 22;
+        Self { steps: dir.join("steps"), n: 0, lines: lines.len(), body, off: lines.len().saturating_sub(body) }
+    }
+
+    fn last(&self) -> usize {
+        self.lines.saturating_sub(self.body)
+    }
+
+    fn step(&mut self, cmd: &str, add: &[String]) {
+        if !add.is_empty() {
+            std::fs::write(self.steps.join(format!("{}.txt", self.n)), add.join("\n") + "\n").unwrap();
+        }
+        std::fs::write(self.steps.join(self.n.to_string()), format!("{cmd}\n")).unwrap();
+        self.n += 1;
+    }
+
+    fn add(&mut self, lines: &[String]) {
+        let follow = self.off == self.last();
+        self.lines += lines.len();
+        if follow {
+            self.off = self.last();
+        }
+        self.step("add", lines);
+    }
+
+    /// Scroll `n` lines toward older (`older`) or newer lines.
+    fn scroll(&mut self, older: bool, n: usize) {
+        if older {
+            self.off = self.off.saturating_sub(n);
+            self.step(&format!("up {n}"), &[]);
+        } else {
+            self.off = (self.off + n).min(self.last());
+            self.step(&format!("down {n}"), &[]);
+        }
+    }
+
+    fn split(&mut self, gap: &str) {
+        self.step(&format!("split {gap}"), &[]);
+    }
+
+    /// The marker's screen row (the picture's top row) for transcript rows from `body_top`.
+    fn picture_top(&self, body_top: u16) -> i32 {
+        body_top as i32 + FS_MARKER_LINE as i32 - 1 - self.off as i32
+    }
+}
+
+/// A TUI with [`FsApp`] in its pane: the 8-row picture (12-row block) whole at the view's end,
+/// the reply (`JEPA core …` and 14 more lines) streamed under it a line at a time (one write per
+/// redraw), the view following. Returns the app, the wheel position and the scene's geometry:
+/// the picture's column, the transcript rows `[top, bottom)` and the block.
+fn fullscreen_scene(e: &E2e) -> (PtyTui, FsApp, (u16, u16, u16), Block) {
+    let (t, s, png, _) = picture_tui(e, &[("TERM_PROGRAM", "WezTerm")], "\x1b[6;34;17t\x1b[0n", 270);
+    let mark = t.len();
+    let mut app = FsApp::start(e, &s, &png);
+    t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+    quiet(&t);
+    let sc = screen_of(&t.output());
+    let p = sc.pictures().into_iter().next().expect("the picture");
+    assert!(p.whole() && p.rows == 8, "{p:?}");
+    let x = p.x as u16;
+    let (ptop, _) = pane_rows(&sc, x, p.y as u16);
+    let body_top = ptop + 1;
+    assert_eq!(p.y, app.picture_top(body_top), "the model of the view\n{}", sc.text().join("\n"));
+    let bottom = body_top + app.body as u16;
+    assert_eq!(text_at(&sc, x, bottom, 4), "────", "the box under the transcript\n{}", sc.text().join("\n"));
+    let mut reply: Vec<String> = vec!["JEPA core: predict the representation of the masked part".into()];
+    reply.extend((0..14).map(|i| format!("reply line {i}")));
+    for l in &reply {
+        app.add(std::slice::from_ref(l));
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    quiet(&t);
+    let block = Block { pic: p.pic, rows: 8, after: 13, trailer: "JEPA core".into(), hidden_label: false };
+    (t, app, (x, body_top, bottom), block)
+}
+
+/// The rows of the picture (relative to its top) inside the transcript rows `[top, bottom)` when
+/// its top row is `ptop`.
+fn rows_in_view(ptop: i32, rows: u16, top: u16, bottom: u16) -> std::ops::Range<i32> {
+    (top as i32 - ptop).max(0)..(bottom as i32 - ptop).min(rows as i32)
+}
+
+/// What is left of the picture after the agent scrolled it partly under its header: shown at its
+/// rows (every one of them in view), not blank.
+fn assert_cut_picture_shown(sc: &crate::support::vt::Screen, area: (u16, u16, u16), b: &Block, ptop: i32, what: &str) {
+    let p = sc.pictures().into_iter().find(|p| p.pic == b.pic);
+    let want = (ptop.max(area.1 as i32) as u16, (ptop + b.rows as i32).min(area.2 as i32) as u16);
+    assert!(
+        p.as_ref().is_some_and(|p| p.y == ptop && p.shown == want && p.consistent),
+        "{what}: the picture (top row {ptop}) should show rows {want:?}, the terminal shows {p:?}\n{}",
+        sc.text().join("\n")
+    );
+}
+
+/// The user's report (WezTerm over SSH, Claude Code in its fullscreen mode, a 20-row picture
+/// shorter than its block): the picture shows; a swipe scrolls the transcript a little toward
+/// newer lines, the picture's top rows go under the sticky prompt header, and the rest of it
+/// vanished for good: the agent's redraw reached the TUI in two reads, the frame in between
+/// moved the upper rows only (the line under the picture was on it twice), no move was found,
+/// the text no longer proved the picture where the terminal had it, and it was erased; its
+/// marker under the header, nothing could draw it again. Now what the terminal keeps of it stays
+/// where its text is. Both orders, ticks coalesced and trailing off: a move toward the cut side
+/// brings back rows the terminal dropped, so that one blanks it until it is whole again (what a
+/// full redraw shows too).
+fn fullscreen_agent_picture_cut_under_its_header_stays_after_a_small_scroll() {
+    let e = E2e::new("term-fs-cut");
+    let (mut t, mut app, area, block) = fullscreen_scene(&e);
+    let (x, top, bottom) = area;
+    let blocks = [block.clone()];
+    let wheel = |t: &mut PtyTui, app: &mut FsApp, older: bool, gaps: &[u64]| {
+        for g in gaps {
+            t.write(format!("\x1b[<{};{};{}M", if older { 64 } else { 65 }, x + 4, top + 4).as_bytes());
+            app.scroll(older, 3);
+            std::thread::sleep(Duration::from_millis(*g));
+        }
+    };
+    let rest = |t: &PtyTui| {
+        std::thread::sleep(Duration::from_millis(600));
+        quiet(t);
+        screen_of(&t.output())
+    };
+    app.split("0.03");
+    // Older: the picture whole in view (ticks trailing off like a swipe's momentum).
+    wheel(&mut t, &mut app, true, &[8, 15, 30, 60]);
+    let sc = rest(&t);
+    assert_pictures_follow_the_text(&sc, area, &blocks, true, "older 12 lines");
+    let whole_top = app.picture_top(top);
+    assert!(whole_top >= top as i32 && whole_top + 8 <= bottom as i32, "whole in view at {whole_top}");
+    assert!(sc.pictures().iter().any(|p| p.y == whole_top && p.whole()), "whole: {:?}", sc.pictures());
+    // A little newer (two ticks in one refresh, one more): its top rows go under the header.
+    wheel(&mut t, &mut app, false, &[3, 3, 40]);
+    let sc = rest(&t);
+    let ptop = app.picture_top(top);
+    assert!(ptop < top as i32 && ptop + 8 > top as i32, "cut under the header at {ptop}");
+    assert_pictures_follow_the_text(&sc, area, &blocks, true, "newer 9 lines");
+    assert_cut_picture_shown(&sc, area, &block, ptop, "swiped older, then a little newer");
+    // Newer again, one tick: less of it, still there.
+    wheel(&mut t, &mut app, false, &[40]);
+    let sc = rest(&t);
+    let ptop = app.picture_top(top);
+    assert_cut_picture_shown(&sc, area, &block, ptop, "one more tick newer");
+    // The other way, one tick: the rows that went under the header are gone in the terminal; the
+    // picture is blank until it is whole, as in a full redraw (its marker is out of view).
+    wheel(&mut t, &mut app, true, &[40]);
+    let sc = rest(&t);
+    let ptop = app.picture_top(top);
+    assert!(ptop < top as i32, "still cut at {ptop}");
+    assert_pictures_follow_the_text(&sc, area, &blocks, true, "back one tick");
+    assert!(sc.pictures().iter().all(|p| p.pic != block.pic), "no picture with a gap: {:?}", sc.pictures());
+    let a = assert_screen_matches_a_full_redraw(&t, "back one tick, still cut");
+    assert!(a.pictures().is_empty(), "{:?}", a.pictures());
+    // Older until whole: sent once, at its place.
+    let before = t.len();
+    wheel(&mut t, &mut app, true, &[8, 30]);
+    let sc = rest(&t);
+    assert_pictures_follow_the_text(&sc, area, &blocks, true, "whole again");
+    // (Once, or a few times when a frame read in parts showed it whole at an in-between place
+    // for longer than a wheel's settle time.)
+    let sends = count_of(&t.output()[before..], IMAGE);
+    eprintln!("[fs] whole again: {sends} picture send(s)");
+    assert!((1..=3).contains(&sends), "sent {sends} times");
+    let a = assert_screen_matches_a_full_redraw(&t, "whole again");
+    assert_pictures_follow_the_text(&a, area, &blocks, true, "whole again, full redraw");
+}
+
+/// A random session with [`FsApp`] (the agent scrolls its own transcript under a sticky header,
+/// its redraws in one write or in two parts): wheel ticks both ways (one, several within a
+/// refresh, or trailing off like a swipe's momentum), lines added, pauses. Each time the TUI has
+/// been still for 600 ms (longer than the settle, record and hold times): every picture is where
+/// its text is and shows every row of it in view; a block in view shows its picture whole (or
+/// smaller, over the rows above the box, when its placeholder rows run under it); and a picture
+/// cut under the header (its marker out of view: nothing but the terminal can show it) that the
+/// terminal still carries is still shown: it was shown at the last check and since then no step
+/// brought back a row of it that had gone under the header (the terminal drops those, and the
+/// rest is erased rather than shown with a gap) and no lines were added while redraws came in
+/// parts. At the end the screen is what a full redraw draws.
+fn random_fullscreen_session(seed: u64) {
+    let e = E2e::new(&format!("term-fs-random-{seed}"));
+    let (mut t, mut app, area, block) = fullscreen_scene(&e);
+    let (x, top, bottom) = area;
+    let blocks = [block.clone()];
+    let mut rng = Rng::new(seed);
+    let mut log: Vec<String> = Vec::new();
+    let view = |app: &FsApp| rows_in_view(app.picture_top(top), block.rows, top, bottom);
+    // The picture's rows (relative to its top) in view, while the terminal may still carry it: it
+    // was shown at the last check and no step since brought back a row it had lost.
+    let mut carried: Option<std::ops::Range<i32>> = None;
+    let mut split = "0.03";
+    app.split(split);
+    let mut reply = 0;
+    let mut carried_checks = 0;
+    for round in 0..16 {
+        for _ in 0..1 + rng.below(3) {
+            match rng.below(7) {
+                0..=2 => {
+                    // Mostly toward where the picture is partly under the header.
+                    let ptop = app.picture_top(top);
+                    let older = match rng.below(10) {
+                        0..=6 if ptop > top as i32 + 2 => false,
+                        0..=6 if ptop < top as i32 - 6 => true,
+                        _ => rng.below(2) == 0,
+                    };
+                    let gaps: Vec<u64> = match rng.below(4) {
+                        0 | 1 => vec![40],
+                        2 => vec![3; 1 + rng.below(3) as usize],
+                        _ => vec![8, 12, 20, 35, 60, 100][..2 + rng.below(5) as usize].to_vec(),
+                    };
+                    for g in &gaps {
+                        t.write(format!("\x1b[<{};{};{}M", if older { 64 } else { 65 }, x + 4, top + 4).as_bytes());
+                        app.scroll(older, 3);
+                        let v = view(&app);
+                        carried = carried.filter(|c| c.start <= v.start && v.end <= c.end).map(|_| v);
+                        std::thread::sleep(Duration::from_millis(*g));
+                    }
+                    log.push(format!("{} x{} {gaps:?}", if older { "older" } else { "newer" }, gaps.len()));
+                }
+                3 => {
+                    split = ["0", "0.01", "0.03", "0.03"][rng.below(4) as usize];
+                    app.split(split);
+                    log.push(format!("split {split}"));
+                }
+                4 => {
+                    let n = 1 + rng.below(3);
+                    let lines: Vec<String> = (0..n).map(|_| {
+                        reply += 1;
+                        format!("more {reply}")
+                    }).collect();
+                    app.add(&lines);
+                    if split != "0" {
+                        carried = None;
+                    }
+                    let v = view(&app);
+                    carried = carried.filter(|c| c.start <= v.start && v.end <= c.end).map(|_| v);
+                    log.push(format!("add {n}"));
+                }
+                _ => {
+                    let ms = rng.below(150);
+                    std::thread::sleep(Duration::from_millis(ms));
+                    log.push(format!("pause {ms} ms"));
+                }
+            }
+        }
+        if rng.below(10) < 7 || round == 15 {
+            std::thread::sleep(Duration::from_millis(600));
+            quiet(&t);
+            let what = format!("seed {seed}, after {log:?}");
+            let sc = screen_of(&t.output());
+            let ptop = app.picture_top(top);
+            let under_box = ptop + 1 + 12 > bottom as i32;
+            assert_pictures_follow_the_text_or_smaller(&sc, area, &blocks, true, under_box.then_some(ptop), &what);
+            let v = view(&app);
+            // (With its marker in view the matcher places it: checked above.)
+            if ptop < top as i32 && carried.as_ref().is_some_and(|c| !v.is_empty() && c.start <= v.start && v.end <= c.end) {
+                assert_cut_picture_shown(&sc, area, &block, ptop, &format!("{what}: carried by the terminal"));
+                carried_checks += 1;
+            }
+            let shown = sc.pictures().iter().any(|p| p.pic == block.pic);
+            carried = shown.then_some(v);
+            log.push(format!("checked (picture top {ptop}, {})", if shown { "shown" } else { "not shown" }));
+        }
+    }
+    let what = format!("seed {seed}, at the end of {log:?}");
+    let a = assert_screen_matches_a_full_redraw(&t, &what);
+    let ptop = app.picture_top(top);
+    assert_pictures_follow_the_text_or_smaller(&a, area, &blocks, true, (ptop + 1 + 12 > bottom as i32).then_some(ptop), &what);
+    assert_margins_reset(&t.output(), &what);
+    eprintln!(
+        "[random fullscreen] {what}: {} picture sends, {} region scrolls, {carried_checks} checks of a picture cut under the header",
+        count_of(&t.output(), IMAGE),
+        count_of(&t.output(), "\x1b[?69h")
+    );
+}
+
+/// [`random_fullscreen_session`] for several seeds (`AGSTEW_E2E_SCROLL_SEEDS` to choose others).
+fn random_fullscreen_agent_sessions_keep_pictures_where_the_text_is() {
+    for seed in scroll_seeds(&[31, 32, 33, 34]) {
+        random_fullscreen_session(seed);
     }
 }

@@ -36,7 +36,7 @@ use crate::inline::{
     decoration::{DrawOutcome, FrameMotion, PictureHit},
     InlineImages,
 };
-use crate::raw_image::{self, RawImages};
+use crate::raw_image::{self, Proof, RawImages, Relocation};
 use crate::scroll_region::{self, Shift};
 use crate::term;
 use ratatui::layout::Rect;
@@ -3253,7 +3253,42 @@ impl TuiApp {
             if !same_place || selected || !raw.raw_on_screen().any(|r| r.intersects(inner)) {
                 continue;
             }
-            out.extend(scroll_region::detect(prev, base, inner, &all));
+            // The move found between the last frame and this one, and the moves the pictures'
+            // own recorded text shows for those it no longer proves where they are (an app's
+            // redraw read in parts: the frame in between shows some rows moved, others not yet;
+            // a move found from rows that also match unmoved, blank and placeholder rows next to
+            // the rows that moved): the one that proves the most pictures of the pane where the
+            // terminal then shows them is taken (the found move on a tie; none if no move proves
+            // more than none).
+            let pics: Vec<&raw_image::RawImage> = raw.raw().filter(|g| inner.intersection(g.rect) == g.rect).collect();
+            // What the text says about a picture once the terminal did `s`.
+            let after = |g: &raw_image::RawImage, s: Option<&Shift>| match s.filter(|s| s.region.intersects(g.rect)) {
+                None => g.proof(base, inner),
+                Some(s) => g.moved_by(s).map_or(Proof::Disproven, |m| m.proof(base, inner)),
+            };
+            let score = |s: Option<&Shift>| {
+                pics.iter().map(|g| after(g, s)).fold((0, 0), |(p, u), v| (p + (v == Proof::Proven) as usize, u + (v == Proof::Unsure) as usize))
+            };
+            let detected = scroll_region::detect(prev, base, inner, &all);
+            let mut best = (detected, score(detected.as_ref()));
+            if pics.iter().any(|g| after(g, detected.as_ref()) != Proof::Proven) {
+                let none = score(None);
+                if none > best.1 {
+                    best = (None, none);
+                }
+                for g in pics.iter().filter(|g| !g.proven(base, inner)) {
+                    let Relocation::Moved(s) = g.relocate(base, inner) else { continue };
+                    // No other picture cut by the region's edge.
+                    if all.iter().any(|r| *r != g.rect && r.intersects(s.region) && s.region.intersection(*r) != *r) {
+                        continue;
+                    }
+                    let v = score(Some(&s));
+                    if v > best.1 {
+                        best = (Some(s), v);
+                    }
+                }
+            }
+            out.extend(best.0);
         }
         out
     }
@@ -3303,23 +3338,48 @@ impl TuiApp {
             raw_images.shift(&shifts);
             // A picture the terminal shows (moved with the text, or what is left of one it scrolled
             // partly out of a pane) stays only while the text proves it is where the text has it,
-            // with all its rows in view (`RawImage::proven`: the rows around it are the ones it had
-            // when last drawn whole), pictures are drawn at all, and nothing is drawn over it: the
-            // matcher no longer reports a picture whose placeholder runs out of the pane, or lays
-            // it out again when the row above its marker leaves (see `FrameMotion::remnants`).
-            // Anything not proven is erased by `finish` and drawn again from the frame (sent once
-            // when its marker places it whole).
+            // with all its rows in view (`RawImage::proof`: the rows around it are the ones it had
+            // when last drawn whole, up to a line that is on screen once), pictures are drawn at
+            // all, and nothing is drawn over it: the matcher no longer reports a picture whose
+            // placeholder runs out of the pane, or lays it out again when the row above its marker
+            // leaves (see `FrameMotion::remnants`). One the text does not prove while the pane's
+            // text is still changing, or does not disprove either, is kept as it is for at most
+            // `raw_image::HOLD` (a frame read in the middle of an app's redraw). Anything else is
+            // erased by `finish` and drawn again from the frame (sent once when its marker places
+            // it whole).
             let mut remnants: Vec<raw_image::RawImage> = Vec::new();
+            let mut hold_until: Option<Instant> = None;
             let same_rules = inline.has_rules() && inline.rev == self.drawn_rules_rev;
             if let (Some(b), true) = (base.as_ref(), same_rules) {
-                remnants = raw_images
-                    .raw()
-                    .filter(|g| {
-                        let pane = new_hit.panes.iter().map(|p| p.inner_rect).find(|p| p.intersection(g.rect) == g.rect);
-                        pane.is_some_and(|p| g.proven(b, p)) && !occluders.iter().any(|o| o.intersects(g.rect))
-                    })
-                    .cloned()
-                    .collect();
+                let now = Instant::now();
+                for g in raw_images.raw() {
+                    let Some(pane) = new_hit.panes.iter().map(|p| p.inner_rect).find(|p| p.intersection(g.rect) == g.rect) else { continue };
+                    if occluders.iter().any(|o| o.intersects(g.rect)) {
+                        continue;
+                    }
+                    // Not proven while the pane's text is changing, or not disproven either (a
+                    // redraw read in parts: the frame in between shows some rows moved, others
+                    // not yet): kept as it is for a moment, until the rest of the redraw tells.
+                    let changing = || {
+                        self.prev_base.as_ref().filter(|p| p.area == b.area).is_none_or(|p| {
+                            (pane.top()..pane.bottom()).any(|y| scroll_region::row_hash(p, y, pane.left(), pane.right()) != scroll_region::row_hash(b, y, pane.left(), pane.right()))
+                        })
+                    };
+                    let held = match g.proof(b, pane) {
+                        Proof::Proven => None,
+                        _ if changing() || g.relocate(b, pane) != Relocation::Lost => Some(g.held.unwrap_or(now)),
+                        _ => continue,
+                    };
+                    if let Some(t) = held {
+                        if now >= t + raw_image::HOLD {
+                            continue;
+                        }
+                        hold_until = Some(hold_until.map_or(t + raw_image::HOLD, |w: Instant| w.min(t + raw_image::HOLD)));
+                    }
+                    let mut g = g.clone();
+                    g.held = held;
+                    remnants.push(g);
+                }
             }
             let motion = FrameMotion {
                 shifts: shifts.clone(),
@@ -3330,6 +3390,9 @@ impl TuiApp {
                     .collect(),
             };
             outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref(), &motion);
+            if let Some(t) = hold_until {
+                outcome.wake_at = Some(outcome.wake_at.map_or(t, |w| w.min(t)));
+            }
             if let Some(o) = overlay.as_mut() {
                 // Headless (no frame loop): take what the worker finished before drawing.
                 if self.picker_source == PickerSource::Halfblocks {
@@ -3351,7 +3414,9 @@ impl TuiApp {
             let after = raw_images.finish(f.buffer_mut(), images).0;
             if let Some(b) = base.as_ref() {
                 let panes: Vec<Rect> = new_hit.panes.iter().map(|p| p.inner_rect).collect();
-                raw_images.remember_text(b, &panes);
+                if let Some(t) = raw_images.remember_text(b, &panes, Instant::now()) {
+                    outcome.wake_at = Some(outcome.wake_at.map_or(t, |w| w.min(t)));
+                }
             }
             Ok(after)
         })();

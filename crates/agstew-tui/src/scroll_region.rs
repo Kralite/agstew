@@ -13,9 +13,13 @@
 //! that moved, the TUI writes [`Shift::sequence`] before the frame's cells, models the result in
 //! its copy of what the terminal shows ([`Shift::apply`]) and writes only the cells that differ
 //! from it. Anything else falls back to drawing the frame as usual (pictures that moved are held
-//! back and sent again). Whatever the detection decided, a picture the terminal shows without its
-//! marker placing it this frame is kept only while the pane's text proves where it is
-//! ([`crate::raw_image::RawImage::proven`]); otherwise it is erased and sent again once whole.
+//! back and sent again). The move taken is the one that proves the most pictures of the pane where
+//! the terminal then shows them: the one found, none, or the move a picture's own recorded text
+//! shows ([`crate::raw_image::RawImage::relocate`]: an app's redraw read in parts, the frame in
+//! between moved only some rows). Whatever the detection decided, a picture the terminal shows
+//! without its marker placing it this frame is kept only while the pane's text proves where it is
+//! ([`crate::raw_image::RawImage::proof`]; for a moment while the text is still changing);
+//! otherwise it is erased and sent again once whole.
 //!
 //! The margins and `DECLRMM` are reset at the end of the same sequence (and by
 //! [`crate::term::restore_sequence`]). `DECLRMM` changes the meaning of `CSI s` (it sets the
