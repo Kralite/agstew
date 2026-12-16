@@ -145,7 +145,10 @@ unicode half blocks when nothing answers. The TUI log (~/.agstew/logs/tui.log) s
 chose it. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
 size, else 16x32. In the TUI's environment, AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks
 forces a protocol (it wins over detection) and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell
-size.
+size. When text scrolls under an iTerm2 / sixel picture, WezTerm (by TERM_PROGRAM or its XTVERSION
+name) is asked to scroll that pane's rectangle itself, so the picture moves with the text and is not
+sent again; elsewhere a moving picture is hidden and sent again once it is still.
+AGSTEW_IMAGE_SCROLL=1|0 turns that on or off for any terminal; the TUI log says which applies.
 
 Examples:
   agstew show diagram.svg

@@ -28,6 +28,10 @@ pub fn tests() -> Vec<Test> {
         inline_image_is_sent_once_and_repainted_when_it_moves,
         inline_images_cost_nothing_while_idle_and_are_sent_once_each,
         zoom_overlay_sends_one_picture_per_settled_view,
+        streaming_pane_scrolls_its_picture_in_the_terminal_over_ssh,
+        wheel_scroll_moves_the_picture_with_the_terminal_and_back,
+        popup_over_a_scrolling_pane_falls_back_and_leaves_a_correct_screen,
+        other_terminals_keep_holding_and_sending_moved_pictures,
     ]
 }
 
@@ -367,7 +371,9 @@ fn show_picks_iterm2_when_xtversion_names_wezterm_over_ssh() {
 /// timed out and fell back to 10x20 half blocks). The picture is sent at the real pixel size
 /// (Retina cells of 17x34 px), once while it stays in place; when the text scrolls, its old
 /// rectangle is erased and repainted (never the whole screen) and, once it has settled, it is sent
-/// again at its new place, inside a synchronized update (`?2026h` … `?2026l`).
+/// again at its new place, inside a synchronized update (`?2026h` … `?2026l`). That is the path
+/// when the terminal does not scroll pictures itself (`AGSTEW_IMAGE_SCROLL=0` here; WezTerm
+/// does by default: `streaming_pane_scrolls_its_picture_in_the_terminal_over_ssh`).
 fn inline_image_is_sent_once_and_repainted_when_it_moves() {
     let e = E2e::new("term-inline-image");
     let png = e.project.join("pic.png");
@@ -380,7 +386,7 @@ fn inline_image_is_sent_once_and_repainted_when_it_moves() {
         "marker.sh",
         r#"printf 'agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
     );
-    let mut t = PtyTui::spawn(&e, &[("TERM_PROGRAM", "WezTerm")]);
+    let mut t = PtyTui::spawn(&e, &[("TERM_PROGRAM", "WezTerm"), ("AGSTEW_IMAGE_SCROLL", "0")]);
     // Asked at startup (before the first frame), outside any synchronized update.
     t.wait_for("cell size query", |o| contains(o, "\x1b[16t") && contains(o, "\x1b[5n"));
     let o = t.output();
@@ -440,8 +446,9 @@ fn count_of(hay: &[u8], needle: &str) -> usize {
 /// Bytes written to the terminal with plugin pictures on screen (iTerm2 under WezTerm, two
 /// pictures in one pane): nothing at all while the screen is idle; a cell that changes after the
 /// pictures (row-major order) costs a few bytes, never the text after it or the pictures again;
-/// each picture goes out once, and when the pane scrolls continuously it is held back until it
-/// has been still for a moment, then sent once at its new place (no full-screen clear).
+/// each picture goes out once, and when the pane scrolls continuously the terminal scrolls the
+/// pane's rows with the pictures in them (WezTerm: scroll margins), so nothing is sent again and
+/// nothing is cleared.
 fn inline_images_cost_nothing_while_idle_and_are_sent_once_each() {
     let e = E2e::new("term-inline-bytes");
     let png = e.project.join("pic.png");
@@ -519,15 +526,18 @@ echo; for i in $(seq 1 15); do echo "line $i"; sleep 0.05; done; echo done-scrol
     let moved_images = count_of(&o[scrolling..], image);
     let moved_bytes = o.len() - scrolling;
     let clears = count_of(&o[scrolling..], "\x1b[2J");
+    let scrolls = count_of(&o[scrolling..], "\x1b[?69h");
     eprintln!(
-        "[bytes] scrolling ~1 s + settle: {moved_bytes} bytes, {moved_images} picture sends ({during} while scrolling), {clears} screen clears"
+        "[bytes] scrolling ~1 s + settle: {moved_bytes} bytes, {moved_images} picture sends ({during} while scrolling), {clears} screen clears, {scrolls} region scrolls"
     );
 
     assert_eq!(shown, 2, "each picture sent once");
     assert!(idle_bytes == 0, "idle screen wrote {idle_bytes} bytes: {:?}", tail(&o[idle..idle + idle_bytes]));
     assert_eq!(count_images, 0, "a changing cell re-sent a picture");
     assert!(count_bytes < 1500, "a changing cell cost {count_bytes} bytes");
-    assert_eq!(moved_images, 2, "each moved picture is sent once, after it settled");
+    assert_eq!(moved_images, 0, "a picture the terminal scrolled is sent again");
+    assert!(scrolls >= 5, "the terminal scrolled the pane only {scrolls} times");
+    assert_margins_reset(&o, "two pictures");
     assert_eq!(clears, 0, "a moving picture cleared the screen");
 
     let mark = t.len();
@@ -657,4 +667,347 @@ fn zoom_overlay_sends_one_picture_per_settled_view() {
     t.write(b"q");
     assert_eq!(t.wait_exit().code(), Some(0));
     assert_restored(&t.output(), mark, "Ctrl-b q after the overlay");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal-side scrolling of pictures (`crate::scroll_region` in agstew-tui).
+
+/// A WezTerm reply to the startup query, over SSH (no `TERM_PROGRAM`): its `XTVERSION` name and
+/// Retina cells of 17x34 px, then the end marker.
+const WEZTERM_SSH_REPLY: &str = "\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\\x1b[6;34;17t\x1b[0n";
+/// The end of every scroll-region sequence: margins back to the 140-column screen while `DECLRMM`
+/// is on, `DECLRMM` off, top/bottom margins reset, cursor restored.
+const MARGINS_RESET: &str = "\x1b[1;140s\x1b[?69l\x1b[r\x1b8";
+const IMAGE: &str = "\x1b]1337;File=";
+
+/// A TUI on a pty with the demo plugin enabled and a `sh` pane, its startup query answered with
+/// `reply`; returns the pane's task and the marker script (`sh marker.sh <png> <rows>`).
+fn picture_tui(e: &E2e, env: &[(&str, &str)], reply: &str, png_h: u32) -> (PtyTui, String, std::path::PathBuf, String) {
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 120, png_h);
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(e, "demo", crate::tui::DEMO_PLUGIN, &crate::tui::demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    let (_g, s) = e.group_new("pics", None, &["sh"]);
+    let marker = e.script(
+        "marker.sh",
+        r#"printf 'agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    let mut t = PtyTui::spawn(e, env);
+    t.wait_for("cell size query", |o| contains(o, "\x1b[16t") && contains(o, "\x1b[5n"));
+    t.write(reply.as_bytes());
+    t.ready();
+    (t, s, png, marker)
+}
+
+/// The terminal model after everything the TUI wrote.
+fn screen_of(out: &[u8]) -> crate::support::vt::Screen {
+    let mut sc = crate::support::vt::Screen::new(140, 40, (17, 34));
+    sc.feed(out);
+    sc
+}
+
+/// Every scroll-region sequence in `out` ends with the margins and `DECLRMM` reset, before the
+/// next one starts and before its synchronized update ends.
+fn assert_margins_reset(out: &[u8], what: &str) {
+    let mut at = 0;
+    let mut n = 0;
+    while let Some(i) = find(&out[at..], "\x1b[?69h") {
+        let start = at + i;
+        let rest = &out[start..];
+        let reset = find(rest, MARGINS_RESET).unwrap_or_else(|| panic!("{what}: margins never reset after a scroll: {:?}", tail(rest)));
+        if let Some(next) = find(&rest[6..], "\x1b[?69h") {
+            assert!(reset < next + 6, "{what}: a second scroll before the reset");
+        }
+        let end = find(rest, "\x1b[?2026l").unwrap_or_else(|| panic!("{what}: scroll outside a synchronized update"));
+        assert!(reset < end, "{what}: synchronized update ended with margins set");
+        at = start + reset + MARGINS_RESET.len();
+        n += 1;
+    }
+    assert_eq!(count_of(out, MARGINS_RESET), count_of(out, "\x1b[?69h"), "{what}: every DECLRMM on is turned off ({n} scrolls)");
+}
+
+/// The screen as the TUI drew it step by step matches a full redraw of the same state (the TUI
+/// suspended and resumed: everything cleared and drawn again): the same text in every cell no
+/// picture covers, and every picture of the full redraw at the same place, whole and untorn.
+/// What is left of a picture scrolled partly out of a pane exists only step by step (a full
+/// redraw shows the text under it). Returns the step-by-step screen.
+fn assert_screen_matches_a_full_redraw(t: &PtyTui, what: &str) -> crate::support::vt::Screen {
+    // The task's card turns from RUN to IDLE a moment after its output stops.
+    let idle = poll(WAIT, || !screen_of(&t.output()).text().iter().any(|l| l.contains("▶ RUN")));
+    assert!(idle, "{what}: the task never turned idle");
+    quiet(t);
+    let a = screen_of(&t.output());
+    let mark = t.len();
+    t.signal(libc::SIGTSTP);
+    t.wait_stopped();
+    t.signal(libc::SIGCONT);
+    t.wait_for("redrawn after SIGCONT", |o| contains(&o[mark..], "\x1b[?1049h") && contains(&o[mark..], "agstew"));
+    quiet(t);
+    let b = screen_of(&t.output());
+    let (ta, tb) = (a.text(), b.text());
+    for y in 0..40u16 {
+        for x in 0..140u16 {
+            let (ca, cb) = (a.cell(x, y), b.cell(x, y));
+            match (ca.img, cb.img) {
+                (None, None) => assert_eq!(
+                    ca.ch, cb.ch,
+                    "{what}: stale cell at ({x},{y}): step by step {:?} vs full redraw {:?}\nrow step by step: {:?}\nrow full redraw:  {:?}",
+                    ca.ch, cb.ch, ta[y as usize], tb[y as usize]
+                ),
+                (None, Some(_)) => panic!("{what}: picture missing at ({x},{y}); row: {:?}", ta[y as usize]),
+                _ => {}
+            }
+        }
+    }
+    let (pa, pb) = (a.pictures(), b.pictures());
+    for p in &pa {
+        assert!(p.consistent, "{what}: torn picture {p:?}");
+        let whole = p.cells == p.cols as usize * p.rows as usize;
+        assert!(!whole || pb.contains(p), "{what}: picture {p:?} not where a full redraw puts it: {pb:?}");
+    }
+    for p in &pb {
+        assert!(pa.contains(p), "{what}: picture {p:?} of the full redraw not shown step by step: {pa:?}");
+    }
+    a
+}
+
+/// An agent streaming 20 lines under a picture, WezTerm over SSH (identified by `XTVERSION`):
+/// the terminal scrolls the pane's rows with the picture in them (scroll margins), the picture
+/// is never sent again and never blanked, the margins are reset after each scroll, and the
+/// screen ends up exactly as a full redraw draws it. The same scene with
+/// `AGSTEW_IMAGE_SCROLL=0` (the hold-and-send path) is measured for comparison.
+fn streaming_pane_scrolls_its_picture_in_the_terminal_over_ssh() {
+    let mut results = Vec::new();
+    for (label, env) in [("scroll regions", vec![]), ("AGSTEW_IMAGE_SCROLL=0", vec![("AGSTEW_IMAGE_SCROLL", "0")])] {
+        let e = E2e::new(if env.is_empty() { "term-scroll-stream" } else { "term-scroll-stream-off" });
+        let (mut t, s, png, marker) = picture_tui(&e, &env, WEZTERM_SSH_REPLY, 60);
+        let tui_log = std::fs::read_to_string(e.home.join(".agstew/logs/tui.log")).unwrap_or_default();
+        let expect = if env.is_empty() {
+            "picture scrolling by the terminal on (XTVERSION WezTerm 20240203-110809-5046fc22)"
+        } else {
+            "picture scrolling by the terminal off (AGSTEW_IMAGE_SCROLL=0)"
+        };
+        assert!(tui_log.contains(expect), "{label}: {expect} not in {tui_log}");
+        let go = e.root.join("go");
+        let done = e.root.join("done");
+        let scene = e.script(
+            "scene.sh",
+            &format!(
+                "clear; seq 1 12; sh {marker} {png} 4; seq 1 3\nwhile [ ! -e {go} ]; do sleep 0.05; done\nfor i in $(seq 1 20); do echo \"streamed line $i\"; sleep 0.05; done; touch {done}",
+                marker = marker,
+                png = png.display(),
+                go = go.display(),
+                done = done.display()
+            ),
+        );
+        let mark = t.len();
+        e.send(&s, &format!("sh {scene}"));
+        t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+        t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+        quiet(&t);
+        let streaming = t.len();
+        std::fs::write(&go, "").unwrap();
+        assert!(poll(WAIT, || done.exists()), "the scene never finished");
+        quiet(&t);
+        let o = t.output();
+        let (bytes, sends, scrolls) = (o.len() - streaming, count_of(&o[streaming..], IMAGE), count_of(&o[streaming..], "\x1b[?69h"));
+        eprintln!("[bytes] {label}: 20 streamed lines under a picture: {bytes} bytes, {sends} picture sends, {scrolls} region scrolls");
+        results.push((bytes, sends, scrolls));
+        assert_margins_reset(&o, label);
+        if env.is_empty() {
+            assert_eq!(sends, 0, "picture sent again while the pane streamed");
+            assert!(scrolls >= 3, "the terminal scrolled the region only {scrolls} times");
+            assert!(contains(&o[streaming..], "S\x1b[1;140s"), "scrolled up (SU)");
+            // Frame by frame (each synchronized update), the picture moves up with the text and is
+            // cut at the pane's top row by row: never blanked, never back whole, seen clipped.
+            let mut sc = screen_of(&o[..streaming]);
+            let cells = |sc: &crate::support::vt::Screen| sc.pictures().iter().map(|p| p.cells).sum::<usize>();
+            let (full, mut last, mut clipped) = (cells(&sc), cells(&sc), false);
+            assert!(full > 0, "no picture before streaming");
+            let mut at = streaming;
+            while let Some(end) = find(&o[at..], "\x1b[?2026l") {
+                sc.feed(&o[at..at + end + 8]);
+                at += end + 8;
+                let now = cells(&sc);
+                assert!(now <= last, "picture grew back (sent again?): {last} -> {now}");
+                assert!(!(last >= 16 && now == 0), "picture blanked while on screen ({last} cells -> 0)");
+                assert!(sc.pictures().iter().all(|p| p.consistent), "torn picture: {:?}", sc.pictures());
+                clipped |= now > 0 && now < full;
+                last = now;
+            }
+            assert!(clipped, "never seen clipped at the pane's top");
+        } else {
+            assert_eq!(scrolls, 0, "scroll margins used although turned off");
+            assert!(sends >= 1, "the moved picture is sent again once it settled");
+        }
+        let a = assert_screen_matches_a_full_redraw(&t, label);
+        assert!(a.text().iter().any(|l| l.contains("streamed line 20")), "{:?}", a.text());
+        let mark = t.len();
+        t.write(b"\x02");
+        std::thread::sleep(Duration::from_millis(200));
+        t.write(b"q");
+        assert_eq!(t.wait_exit().code(), Some(0));
+        assert_restored(&t.output(), mark, label);
+        assert!(contains(&t.output()[mark..], "\x1b[?69l\x1b[r"), "restore resets the margins");
+    }
+    eprintln!("[bytes] streaming: scroll regions {:?} vs hold-and-send {:?} (bytes, sends, scrolls)", results[0], results[1]);
+}
+
+/// Wheel scrolls over a pane with a picture (the pane's scrollback): the terminal moves the
+/// picture down and back up with the text (SD, SU), nothing is sent; scrolled until it is partly
+/// out of the pane's bottom, what is left stays (clipped); back up, it is whole again: sent once
+/// (the rows that left the pane are gone in the terminal). The screen matches a full redraw
+/// after each step.
+fn wheel_scroll_moves_the_picture_with_the_terminal_and_back() {
+    let e = E2e::new("term-scroll-wheel");
+    let (mut t, s, png, marker) = picture_tui(&e, &[("TERM_PROGRAM", "WezTerm")], "\x1b[6;34;17t\x1b[0n", 130);
+    let mark = t.len();
+    // A 4-row picture 17 rows above the pane's bottom (5 lines of scrollback per wheel tick).
+    e.send(&s, &format!("seq 1 80; sh {marker} {} 4; seq 1 9", png.display()));
+    t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+    t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+    quiet(&t);
+    let (row, col) = last_picture_at(&t.output(), t.len());
+    let wheel = |t: &mut PtyTui, up: bool, ticks: usize| {
+        let b = if up { 64 } else { 65 };
+        for _ in 0..ticks {
+            t.write(format!("\x1b[<{b};{};{}M", col + 2, row).as_bytes());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let pic = |sc: &crate::support::vt::Screen| sc.pictures().into_iter().next().expect("a picture on screen");
+    let start = pic(&screen_of(&t.output()));
+
+    // One tick up (5 lines of scrollback): the picture moves down 5 rows, whole.
+    let step = t.len();
+    wheel(&mut t, true, 1);
+    quiet(&t);
+    let o = t.output();
+    eprintln!("[bytes] wheel up 1 tick: {} bytes, {} picture sends, {} region scrolls", o.len() - step, count_of(&o[step..], IMAGE), count_of(&o[step..], "\x1b[?69h"));
+    let a = assert_screen_matches_a_full_redraw(&t, "wheel up");
+    let o = t.output();
+    let p = pic(&a);
+    assert_eq!((p.x, p.y), (start.x, start.y + 5), "moved down with the text: {p:?}");
+    assert!(contains(&o[step..], "\x1b[5T"), "scrolled down (SD 5) in the terminal");
+    // (The suspend/resume of the check above sends it once: count only before it.)
+    let sigtstp = rfind(&o, "\x1b[?1049l").unwrap();
+    assert_eq!(count_of(&o[step..sigtstp], IMAGE), 0, "sent again on a wheel scroll");
+
+    // Back down: moved up 5 rows by the terminal, nothing sent.
+    let step = t.len();
+    wheel(&mut t, false, 1);
+    quiet(&t);
+    let o = t.output();
+    assert!(contains(&o[step..], "\x1b[5S"), "scrolled up (SU 5) in the terminal");
+    assert_eq!(count_of(&o[step..], IMAGE), 0, "sent again on a wheel scroll back");
+    let p = pic(&screen_of(&o));
+    assert_eq!((p.x, p.y), (start.x, start.y));
+
+    // Up until the picture is partly out of the pane's bottom: what is left stays, clipped.
+    let step = t.len();
+    let mut ticks = 0;
+    let clipped = loop {
+        wheel(&mut t, true, 1);
+        ticks += 1;
+        quiet(&t);
+        let sc = screen_of(&t.output());
+        if let Some(p) = sc.pictures().into_iter().next().filter(|p| p.cells < p.cols as usize * p.rows as usize) {
+            break p;
+        }
+        // (No further: agstew-core lets the offset pass the screen height, which a debug build
+        // of vt100 0.15 does not survive.)
+        assert!(ticks < 5, "the picture never reached the pane's bottom: {:?}", sc.pictures());
+    };
+    let o = t.output();
+    assert!(clipped.consistent && clipped.cells > 0, "{clipped:?}");
+    assert_eq!(count_of(&o[step..], IMAGE), 0, "sent while scrolling out");
+    assert_margins_reset(&o, "wheel");
+    // Back the same number of ticks: whole again, sent once, at its first place.
+    let back = t.len();
+    wheel(&mut t, false, ticks);
+    quiet(&t);
+    let o = t.output();
+    let sends = count_of(&o[back..], IMAGE);
+    eprintln!("[bytes] scrolled partly out ({ticks} ticks) and back: {} bytes, {sends} picture send(s)", o.len() - back);
+    assert_eq!(sends, 1, "a picture whole again is sent once");
+    let a = assert_screen_matches_a_full_redraw(&t, "scrolled back");
+    let p = pic(&a);
+    assert_eq!((p.x, p.y, p.cells), (start.x, start.y, start.cols as usize * start.rows as usize), "whole again: {p:?}");
+    assert_margins_reset(&t.output(), "wheel");
+}
+
+/// A context menu over a pane that streams under a picture: nothing over the region may move
+/// with it, so the terminal is not scrolled (hold-and-send instead); after the menu closes the
+/// screen is exactly what a full redraw draws.
+fn popup_over_a_scrolling_pane_falls_back_and_leaves_a_correct_screen() {
+    let e = E2e::new("term-scroll-popup");
+    let (mut t, s, png, marker) = picture_tui(&e, &[("TERM_PROGRAM", "WezTerm")], "\x1b[6;34;17t\x1b[0n", 60);
+    let (go, done) = (e.root.join("go"), e.root.join("done"));
+    let scene = e.script(
+        "scene.sh",
+        &format!(
+            "clear; seq 1 12; sh {marker} {png} 4; seq 1 3\nwhile [ ! -e {go} ]; do sleep 0.05; done\nfor i in $(seq 1 10); do echo \"streamed line $i\"; sleep 0.05; done; touch {done}",
+            marker = marker,
+            png = png.display(),
+            go = go.display(),
+            done = done.display()
+        ),
+    );
+    let mark = t.len();
+    e.send(&s, &format!("sh {scene}"));
+    t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+    t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+    quiet(&t);
+    let (row, col) = last_picture_at(&t.output(), t.len());
+    // Right-click on the pane, below the picture: its context menu opens over the pane.
+    let menu = t.len();
+    t.write(format!("\x1b[<2;{};{}M\x1b[<2;{};{}m", col + 3, row + 3, col + 3, row + 3).as_bytes());
+    quiet(&t);
+    assert!(t.len() > menu, "no context menu drawn");
+    let streaming = t.len();
+    std::fs::write(&go, "").unwrap();
+    assert!(poll(WAIT, || done.exists()), "the scene never finished");
+    quiet(&t);
+    let o = t.output();
+    assert_eq!(count_of(&o[streaming..], "\x1b[?69h"), 0, "terminal scrolled under a popup");
+    // Close the menu: the picture comes back (sent once) and the screen is right.
+    let closed = t.len();
+    t.write(b"\x1b");
+    quiet(&t);
+    let o = t.output();
+    assert!(count_of(&o[closed..], IMAGE) <= 1);
+    let a = assert_screen_matches_a_full_redraw(&t, "after a popup");
+    assert!(a.text().iter().any(|l| l.contains("streamed line 10")));
+    assert_margins_reset(&t.output(), "popup");
+}
+
+/// A terminal not known to move pictures with scrolled text (iTerm2 protocol, `TERM_PROGRAM`
+/// iTerm.app): never scroll margins; a moved picture is held back and sent again (the path
+/// before scroll regions), and the TUI log says why.
+fn other_terminals_keep_holding_and_sending_moved_pictures() {
+    let e = E2e::new("term-scroll-iterm");
+    let (mut t, s, png, marker) = picture_tui(&e, &[("TERM_PROGRAM", "iTerm.app")], "\x1b[6;34;17t\x1b[0n", 60);
+    let tui_log = std::fs::read_to_string(e.home.join(".agstew/logs/tui.log")).unwrap_or_default();
+    assert!(tui_log.contains("image protocol iterm2 (TERM_PROGRAM=iTerm.app)"), "{tui_log}");
+    assert!(tui_log.contains("picture scrolling by the terminal off (iTerm.app not known to move pictures with scrolled text)"), "{tui_log}");
+    let mark = t.len();
+    e.send(&s, &format!("clear; seq 1 12; sh {marker} {} 4; seq 1 3", png.display()));
+    t.wait_for("picture sent", |o| contains(&o[mark..], IMAGE));
+    t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+    quiet(&t);
+    let moved = t.len();
+    e.send(&s, "for i in $(seq 1 8); do echo \"streamed line $i\"; sleep 0.05; done");
+    t.wait_for("picture sent again after it settled", |o| contains(&o[moved..], IMAGE));
+    quiet(&t);
+    let o = t.output();
+    assert_eq!(count_of(&o, "\x1b[?69h"), 0, "scroll margins used on an unknown terminal");
+    assert_eq!(count_of(&o[moved..], IMAGE), 1, "sent once after it settled");
+    assert_screen_matches_a_full_redraw(&t, "iTerm.app");
+    let mark = t.len();
+    t.write(b"\x02");
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    assert_eq!(t.wait_exit().code(), Some(0));
+    assert_restored(&t.output(), mark, "iTerm.app");
 }

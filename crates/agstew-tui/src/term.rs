@@ -71,7 +71,9 @@ pub fn enter_sequence() -> String {
 /// Bytes that turn every TUI mode off again; mouse reporting goes first so no report can arrive
 /// after the screen switched back.
 pub fn restore_sequence(pop_keyboard_flags: bool) -> String {
-    let mut s = String::new();
+    // Scroll margins (`crate::scroll_region`) off, in case a frame was cut short: `DECLRMM` off
+    // (which also resets the left/right margins), top/bottom margins reset.
+    let mut s = String::from("\x1b[?69l\x1b[r");
     ansi(DisableMouseCapture, &mut s);
     if pop_keyboard_flags {
         ansi(PopKeyboardEnhancementFlags, &mut s);

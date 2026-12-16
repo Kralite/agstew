@@ -14,8 +14,10 @@
 //!   place ([`crate::raw_image`]); kitty / half blocks: draws it in the buffer (kitty ones are
 //!   reported too, so the rectangle they leave is repainted);
 //! - holds back an iTerm2 / sixel picture while it moves (a pane streaming output, a scroll):
-//!   its area stays blank until it has stayed in one place for [`SETTLE`], then it is sent
-//!   once, at full quality ([`DrawOutcome::wake_at`] says when to draw again);
+//!   its area stays blank until it has stayed in one place for [`SETTLE`], then it is sent once, at full quality
+//!   ([`DrawOutcome::wake_at`] says when to draw again); a picture the terminal itself moved
+//!   with the text ([`crate::scroll_region`], [`FrameMotion::shifts`]) has not moved for this:
+//!   it is not held back and not sent again;
 //! - skips a placement that intersects an occluder (popup, menu, preview overlay);
 //! - deletes a kitty image that is no longer shown from the terminal (encoded again when it
 //!   returns).
@@ -23,6 +25,7 @@
 use super::matcher::CellArea;
 use crate::image_load;
 use crate::raw_image::{self, RawImage};
+use crate::scroll_region::Shift;
 use agstew_proto::TransformSpec;
 use image::{DynamicImage, GenericImageView, RgbaImage};
 use ratatui::{
@@ -53,6 +56,19 @@ const MAX_ENTRIES: usize = 24;
 /// and is still short enough to read as immediate. While it moves, its area stays blank: no
 /// payload goes out per frame.
 pub const SETTLE: Duration = Duration::from_millis(120);
+
+/// How the screen moved under this frame's pictures.
+#[derive(Debug, Clone, Default)]
+pub struct FrameMotion {
+    /// Regions the terminal scrolled before this frame's cells ([`crate::scroll_region`]).
+    pub shifts: Vec<Shift>,
+    /// Pictures the terminal shows and keeps showing this frame (moved with the text, or what is
+    /// left of one it scrolled partly out of a pane): visible rectangle and the whole picture's
+    /// top row. A placement over one of them is not drawn (the matcher lays a picture out again
+    /// when the row above its marker leaves the pane: drawing that would send it again,
+    /// smaller), unless it is that picture, whole, at the same place.
+    pub remnants: Vec<(Rect, i32)>,
+}
 
 /// Decorators made so far (each one's pictures get their own ids).
 static GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -189,11 +205,11 @@ impl Prepared {
         match &self.drawn {
             Drawn::Raw(seq) => {
                 raw_image::reserve(f.buffer_mut(), rect);
-                Some(RawImage { rect, id, payload: Some(seq.clone()) })
+                Some(RawImage::new(rect, id, Some(seq.clone())))
             }
             Drawn::Buffer(proto) => {
                 f.render_widget(Image::new(proto), rect);
-                matches!(proto, Protocol::Kitty(_)).then_some(RawImage { rect, id, payload: None })
+                matches!(proto, Protocol::Kitty(_)).then(|| RawImage::new(rect, id, None))
             }
         }
     }
@@ -311,6 +327,8 @@ pub struct DrawOutcome {
     pub images: Vec<RawImage>,
     /// Pictures on screen (drawn, or held back while moving), for clicks.
     pub pictures: Vec<PictureHit>,
+    /// Rectangles the placements blanked (marker and placeholder), whatever they show.
+    pub covers: Vec<Rect>,
 }
 
 /// A picture on screen that a click opens in the zoomable overlay.
@@ -332,9 +350,9 @@ pub struct ImageDecorator {
     done_rx: Receiver<Done>,
     /// What the previous frame drew: (rect drawn, picture).
     shown: HashSet<(Rect, Key)>,
-    /// Where each picture (the n-th placement of a key) was last frame, and when it last moved
+    /// Where each placement of a picture was last frame (top to bottom), and when it last moved
     /// (`None`: never, since it appeared).
-    places: HashMap<(Key, usize), (Rect, Option<Instant>)>,
+    places: HashMap<Key, Vec<(Rect, Option<Instant>)>>,
     /// Ids of this decorator's pictures ([`raw_image::id_of`] of it and the key).
     generation: u64,
     raw_output: String,
@@ -459,15 +477,15 @@ impl ImageDecorator {
     }
 
     /// Draw `placements` (skipping those that intersect an occluder) on top of the frame.
-    pub fn draw(&mut self, f: &mut Frame<'_>, placements: &[Placement], occluders: &[Rect]) -> DrawOutcome {
+    pub fn draw(&mut self, f: &mut Frame<'_>, placements: &[Placement], occluders: &[Rect], motion: &FrameMotion) -> DrawOutcome {
         self.frame_no += 1;
         self.collect_done();
         let now = Instant::now();
         let raw = raw_image::is_raw(self.picker.protocol_type());
         let mut out = DrawOutcome::default();
         let mut now_shown = HashSet::new();
-        let mut now_places = HashMap::new();
-        let mut nth: HashMap<Key, usize> = HashMap::new();
+        let mut now_places: HashMap<Key, Vec<(Rect, Option<Instant>)>> = HashMap::new();
+        let mut prev_places = std::mem::take(&mut self.places);
         let screen = f.area();
         for p in placements {
             let cover = p.rect.intersection(screen);
@@ -481,9 +499,18 @@ impl ImageDecorator {
             // The marker and the placeholder never show through.
             f.render_widget(Clear, cover);
             if let Some(text) = &p.notice {
+                out.covers.push(cover);
                 badge(f, rect, &format!("{}: {text}", p.plugin));
                 continue;
             }
+            if let Some((r, _)) =
+                motion.remnants.iter().find(|(r, top)| r.intersects(rect) && (*top, r.x) != (rect.y as i32, rect.x))
+            {
+                // Still opens in the overlay when clicked.
+                out.pictures.push(PictureHit { rect: *r, path: p.path.clone(), transform: p.transform.clone(), bg: p.bg });
+                continue;
+            }
+            out.covers.push(cover);
             let mtime = match std::fs::metadata(&p.path) {
                 Ok(m) if m.is_file() => m.modified().ok(),
                 _ => {
@@ -496,15 +523,26 @@ impl ImageDecorator {
             if !self.entries.contains_key(&key) {
                 self.request(key.clone(), p.transform.clone());
             }
-            // Where this picture was (the n-th placement of the same picture, top to bottom).
-            let n = nth.entry(key.clone()).or_insert(0);
-            let place_key = (key.clone(), *n);
-            *n += 1;
-            let mut place = self.places.get(&place_key).copied().unwrap_or((rect, None));
+            // Where this placement was: at the same place, else where the terminal moved it
+            // from with the text, else the next placement of the same picture (top to bottom).
+            let carried = |was: Rect| {
+                (was.x, was.width, was.height) == (rect.x, rect.width, rect.height)
+                    && motion.shifts.iter().any(|s| s.carry(was) == Some(rect.y as i32))
+            };
+            let was = prev_places.get_mut(&key).and_then(|l| {
+                let i = l
+                    .iter()
+                    .position(|(r, _)| *r == rect)
+                    .or_else(|| l.iter().position(|(r, _)| carried(*r)))
+                    .or_else(|| (!l.is_empty()).then_some(0))?;
+                Some(l.remove(i))
+            });
+            let mut place = was.unwrap_or((rect, None));
             if place.0 != rect {
-                place = (rect, Some(now));
+                // Moved by the terminal with the text: where the terminal shows it now.
+                place = (rect, if carried(place.0) { place.1 } else { Some(now) });
             }
-            now_places.insert(place_key, place);
+            now_places.entry(key.clone()).or_default().push(place);
             let Some((slot, used)) = self.entries.get_mut(&key) else { continue };
             match slot {
                 Slot::Pending => {
@@ -586,7 +624,7 @@ mod tests {
 
     fn draw(d: &mut ImageDecorator, t: &mut Terminal<TestBackend>, pl: &[Placement], occ: &[Rect]) -> DrawOutcome {
         let mut out = DrawOutcome::default();
-        t.draw(|f| out = d.draw(f, pl, occ)).unwrap();
+        t.draw(|f| out = d.draw(f, pl, occ, &FrameMotion::default())).unwrap();
         out
     }
 
@@ -595,7 +633,7 @@ mod tests {
         let mut out = DrawOutcome::default();
         let mut buf = ratatui::buffer::Buffer::empty(Rect::default());
         t.draw(|f| {
-            out = d.draw(f, pl, &[]);
+            out = d.draw(f, pl, &[], &FrameMotion::default());
             buf = f.buffer_mut().clone();
         })
         .unwrap();
@@ -709,6 +747,49 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_the_terminal_scrolled_with_the_text_is_not_held_back() {
+        let dir = std::env::temp_dir().join(format!("agstew-deco-carry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = png(&dir, "a.png", 8, 8);
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let mut d = ImageDecorator::new(crate::image_preview::picker_with(ProtocolType::Iterm2, (10, 20)));
+        let at = |y| Placement { rect: Rect::new(0, y, 10, 2), picture: Rect::new(0, y, 10, 2), plugin: "p".into(), path: p.clone(), transform: None, bg: None, notice: None };
+        let first = settle(&mut d, &mut t, &[at(6)]);
+        let id = first.images[0].id;
+        let pane = Rect::new(0, 0, 30, 12);
+        let mut out = DrawOutcome::default();
+        // Up 2 rows (SU), then down 3 (SD): drawn at once at its new place each time, same id.
+        for (k, y) in [(2i16, 4u16), (-3, 7)] {
+            let motion = FrameMotion { shifts: vec![Shift { region: pane, k }], ..Default::default() };
+            t.draw(|f| out = d.draw(f, &[at(y)], &[], &motion)).unwrap();
+            assert_eq!(out.images.len(), 1, "not held back");
+            assert_eq!((out.images[0].rect.y, out.images[0].id), (y, id));
+            assert!(out.wake_at.is_none());
+        }
+        // A move the terminal did not make (wrong distance, or another region): held back.
+        let motion = FrameMotion { shifts: vec![Shift { region: pane, k: 1 }], ..Default::default() };
+        t.draw(|f| out = d.draw(f, &[at(9)], &[], &motion)).unwrap();
+        assert!(out.images.is_empty() && out.wake_at.is_some());
+        // What is left of a picture scrolled partly out of the pane (top row 3, whole from row
+        // 2) is on screen: a placement laid out again over it is not drawn (nor prepared) ...
+        let remnant = FrameMotion { remnants: vec![(Rect::new(0, 3, 8, 1), 2)], ..Default::default() };
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::default());
+        let smaller = Placement { rect: Rect::new(0, 3, 10, 1), picture: Rect::new(0, 3, 10, 1), ..at(3) };
+        t.draw(|f| {
+            out = d.draw(f, std::slice::from_ref(&smaller), &[], &remnant);
+            buf = f.buffer_mut().clone();
+        })
+        .unwrap();
+        assert!(out.images.is_empty() && !out.loading && out.covers.is_empty(), "{out:?}");
+        assert!(!buf[(0, 3)].skip, "its cells are left to the caller");
+        // ... but the picture whole again where the remnant's picture is, is.
+        t.draw(|f| out = d.draw(f, &[at(2)], &[], &remnant)).unwrap();
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.covers, vec![Rect::new(0, 2, 10, 2)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn two_identical_markers_are_two_pictures_each_tracked_on_its_own() {
         let dir = std::env::temp_dir().join(format!("agstew-deco-two-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -777,7 +858,7 @@ mod tests {
             for y in 0..8 {
                 f.render_widget(Paragraph::new("agstew-img ⟪agstew:img /x rows=3⟫"), Rect::new(0, y, 30, 1));
             }
-            d.draw(f, std::slice::from_ref(&place), &[])
+            d.draw(f, std::slice::from_ref(&place), &[], &FrameMotion::default())
         };
         let mut out = DrawOutcome::default();
         t.draw(|f| out = frame(f, &mut d)).unwrap();

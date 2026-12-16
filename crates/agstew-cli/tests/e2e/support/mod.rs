@@ -1,6 +1,7 @@
 pub mod env;
 pub mod fake_agent;
 pub mod runner;
+pub mod vt;
 
 pub use env::{As, E2e, BUILTIN_AGENTS, CUSTOM_AGENT, SUBMIT_PROFILE};
 

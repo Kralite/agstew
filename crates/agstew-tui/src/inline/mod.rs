@@ -8,7 +8,7 @@ pub mod matcher;
 
 use crate::render::PaneHitBox;
 use agstew_proto::{ScreenMatchRule, ScreenSnapshot, TaskId, TransformSpec};
-use decoration::{DrawOutcome, ImageDecorator, Placement};
+use decoration::{DrawOutcome, FrameMotion, ImageDecorator, Placement};
 use matcher::{CompiledRule, HitAction, ScreenHit};
 use ratatui::{layout::Rect, Frame};
 use ratatui_image::picker::Picker;
@@ -143,6 +143,7 @@ impl InlineImages {
         screens: &HashMap<TaskId, ScreenSnapshot>,
         occluders: &[Rect],
         picker: Option<&Picker>,
+        motion: &FrameMotion,
     ) -> DrawOutcome {
         if !self.active() {
             return DrawOutcome::default();
@@ -162,7 +163,7 @@ impl InlineImages {
             }
         }
         let d = self.decorator.get_or_insert_with(|| ImageDecorator::new(picker.clone()));
-        let mut out = d.draw(f, &placements, occluders);
+        let mut out = d.draw(f, &placements, occluders, motion);
         out.needs_clear |= replaced_showing;
         out
     }

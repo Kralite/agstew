@@ -7,7 +7,7 @@ use agstew_proto::{
     TermColor, WorkGroupInfo, CELL_BOLD, CELL_INVERSE, CELL_ITALIC, CELL_UNDERLINE,
 };
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
@@ -856,6 +856,8 @@ pub struct PaneHitBox {
 
 #[derive(Debug, Default, Clone)]
 pub struct HitMap {
+    /// Where the frame shows the terminal cursor (a focused pane's), if anywhere.
+    pub cursor: Option<Position>,
     pub tab_rects: Vec<(usize, Rect)>,
     pub new_tab_rect: Option<Rect>,
     pub keybindings_btn_rect: Option<Rect>,
@@ -1926,7 +1928,9 @@ fn render_lower_sessions(
                 let pane_sel = view
                     .selection
                     .filter(|sel| sel.task_id == slot.task_id && sel.is_non_empty());
-                render_vt100_screen(frame, pane_inner, scr, is_live_input, pane_sel);
+                if let Some(at) = render_vt100_screen(frame, pane_inner, scr, is_live_input, pane_sel) {
+                    hit.cursor = Some(at);
+                }
             }
         }
     }
@@ -2019,9 +2023,9 @@ fn render_vt100_screen(
     screen: &ScreenSnapshot,
     show_cursor: bool,
     selection: Option<&PaneSelection>,
-) {
+) -> Option<Position> {
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return None;
     }
     let max_rows = (rect.height as usize).min(screen.lines.len());
     let mut lines = Vec::with_capacity(max_rows);
@@ -2080,8 +2084,11 @@ fn render_vt100_screen(
         && screen.cursor_row < rect.height
         && screen.cursor_col < rect.width
     {
-        frame.set_cursor_position((rect.x + screen.cursor_col, rect.y + screen.cursor_row));
+        let at = Position { x: rect.x + screen.cursor_col, y: rect.y + screen.cursor_row };
+        frame.set_cursor_position(at);
+        return Some(at);
     }
+    None
 }
 
 fn run_to_style(run: &agstew_proto::ScreenRun) -> Style {

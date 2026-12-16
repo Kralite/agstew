@@ -75,6 +75,8 @@ pub struct PickerProbe {
     pub cell_source: &'static str,
     /// Time spent asking the terminal.
     pub elapsed: std::time::Duration,
+    /// The terminal's name from `XTVERSION`, when it answered one.
+    pub terminal_name: Option<String>,
 }
 
 impl PickerProbe {
@@ -151,11 +153,13 @@ pub fn make_picker(source: PickerSource) -> PickerProbe {
     let env = |k: &str| std::env::var(k).ok();
     let env_cell = env(ENV_IMAGE_CELL_PX);
     let t0 = std::time::Instant::now();
+    let mut terminal_name = None;
     let (protocol, protocol_source, queried, window, fallback) = match source {
         PickerSource::Query => {
             let replies = image_detect::query_terminal(image_detect::is_tmux(&env));
             let (protocol, why) =
                 image_detect::decide(forced_protocol(), image_detect::env_protocol(&env), replies.as_ref());
+            terminal_name = replies.as_ref().and_then(|r| r.xtversion.clone());
             let queried = replies.and_then(|r| r.cell);
             (protocol, why, queried, window_cell_px(), (DEFAULT_CELL_PX, "default"))
         }
@@ -170,7 +174,7 @@ pub fn make_picker(source: PickerSource) -> PickerProbe {
     let elapsed = t0.elapsed();
     let (cell, cell_source) = resolve_cell_px(env_cell.as_deref(), queried, window, fallback);
     let picker = picker_with(protocol, cell);
-    PickerProbe { picker, protocol_source, cell_source, elapsed }
+    PickerProbe { picker, protocol_source, cell_source, elapsed, terminal_name }
 }
 
 pub fn protocol_name(p: ProtocolType) -> &'static str {

@@ -22,7 +22,8 @@ use crossterm::{
     },
 };
 use ratatui::{
-    backend::{Backend, CrosstermBackend},
+    backend::{Backend, CrosstermBackend, TestBackend},
+    buffer::Buffer,
     Terminal,
 };
 use std::collections::HashMap;
@@ -32,10 +33,11 @@ use std::time::{Duration, Instant};
 
 use crate::image_preview::{self, make_picker, ImageOverlay, OverlayInput, OverlaySource, PickerSource};
 use crate::inline::{
-    decoration::{DrawOutcome, PictureHit},
+    decoration::{DrawOutcome, FrameMotion, PictureHit},
     InlineImages,
 };
-use crate::raw_image::RawImages;
+use crate::raw_image::{self, RawImages};
+use crate::scroll_region::{self, Shift};
 use crate::term;
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
@@ -118,6 +120,32 @@ pub struct TuiApp {
     picture_hits: Vec<PictureHit>,
     /// The left button went down on this picture (opened on release if no text was selected).
     picture_press: Option<PictureHit>,
+    /// The terminal moves pictures with the text when a region scrolls, and pictures are
+    /// written next to the buffer (see [`crate::scroll_region`]).
+    scroll_regions: bool,
+    /// While [`Self::scroll_regions`]: the last frame's cells before pictures were drawn (to
+    /// see how panes moved) and as written (what the terminal shows); `None` after anything
+    /// that makes them unknown (clear, resize, resume).
+    prev_base: Option<Buffer>,
+    prev_shown: Option<Buffer>,
+}
+
+/// Bytes written straight to the terminal between a frame's rendering and its cells.
+pub trait RawWrite {
+    fn write_raw(&mut self, s: &str) -> io::Result<()>;
+}
+
+impl<W: io::Write> RawWrite for CrosstermBackend<W> {
+    fn write_raw(&mut self, s: &str) -> io::Result<()> {
+        io::Write::write_all(self, s.as_bytes())
+    }
+}
+
+impl RawWrite for TestBackend {
+    /// The headless TUI never scrolls regions (no terminal behind it).
+    fn write_raw(&mut self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl TuiApp {
@@ -230,6 +258,9 @@ impl TuiApp {
             wake_at: None,
             picture_hits: Vec::new(),
             picture_press: None,
+            scroll_regions: false,
+            prev_base: None,
+            prev_shown: None,
         })
     }
 
@@ -3125,17 +3156,17 @@ impl TuiApp {
     /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
     /// Pictures written next to the buffer (iTerm2, sixel) are queued in `pending_raw_output`,
     /// for the caller to write right after the frame.
-    fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+    fn draw_frame<B: Backend + RawWrite>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
         self.dirty = false;
         self.wake_at = None;
         let size = terminal.size()?;
         let screen = Rect::new(0, 0, size.width, size.height);
         if std::mem::take(&mut self.needs_full_redraw) {
             terminal.clear()?;
-            self.raw_images.invalidate();
+            self.forget_screen();
         } else if self.last_screen.is_some_and(|s| s != screen) {
             // ratatui clears the terminal when it sees the new size (in `draw`).
-            self.raw_images.invalidate();
+            self.forget_screen();
         }
         self.last_screen = Some(screen);
         if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
@@ -3153,7 +3184,7 @@ impl TuiApp {
             // terminal (rare: font zoom, another display). What the first pass queued is void.
             self.pending_raw_output.truncate(before);
             terminal.clear()?;
-            self.raw_images.invalidate();
+            self.forget_screen();
             self.draw_once(terminal, screen)?;
         }
         if matches!(self.modal, Some(PromptModal::Notifications(_))) {
@@ -3182,11 +3213,43 @@ impl TuiApp {
 
     /// The terminal was cleared outside a frame (resume, re-enter): draw everything again.
     fn terminal_cleared(&mut self) {
-        self.raw_images.invalidate();
+        self.forget_screen();
         self.dirty = true;
     }
 
-    fn draw_once<B: Backend>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
+    /// Nothing the terminal showed is known any more (cleared, resized, resumed).
+    fn forget_screen(&mut self) {
+        self.raw_images.invalidate();
+        self.prev_base = None;
+        self.prev_shown = None;
+    }
+
+    /// The panes whose content the terminal can scroll this frame, carrying their pictures
+    /// (see [`crate::scroll_region`]): same place as in the last frame, no text selection, a
+    /// picture written next to the buffer on screen in it, and its rows moved uniformly
+    /// (`base`: this frame's cells before pictures).
+    fn find_shifts(&self, base: &Buffer, hit: &HitMap, raw: &RawImages) -> Vec<Shift> {
+        let (Some(prev), Some(shown)) = (self.prev_base.as_ref(), self.prev_shown.as_ref()) else {
+            return Vec::new();
+        };
+        if prev.area != base.area || shown.area != base.area {
+            return Vec::new();
+        }
+        let all: Vec<Rect> = raw.all_on_screen().collect();
+        let mut out = Vec::new();
+        for pane in &hit.panes {
+            let inner = pane.inner_rect;
+            let same_place = self.last_hit.panes.iter().any(|p| p.task_id == pane.task_id && p.inner_rect == inner);
+            let selected = self.selection.as_ref().is_some_and(|s| s.task_id == pane.task_id && s.is_non_empty());
+            if !same_place || selected || !raw.raw_on_screen().any(|r| r.intersects(inner)) {
+                continue;
+            }
+            out.extend(scroll_region::detect(prev, base, inner, &all));
+        }
+        out
+    }
+
+    fn draw_once<B: Backend + RawWrite>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
         let mut new_hit = HitMap::default();
         let mut outcome = DrawOutcome::default();
         // Taken out for the frame: the workspace view borrows `self` while the overlay's
@@ -3194,9 +3257,17 @@ impl TuiApp {
         let mut overlay = self.image_overlay.take();
         let mut inline = std::mem::take(&mut self.inline);
         let mut raw_images = std::mem::take(&mut self.raw_images);
-        let mut after = String::new();
         let picker = self.picker.clone();
-        let drawn = terminal.draw(|f| {
+        // Pictures move with the text by scrolling the terminal (see `crate::scroll_region`).
+        let scrolling = self.scroll_regions && picker.as_ref().is_some_and(|p| raw_image::is_raw(p.protocol_type()));
+        let mut shifts: Vec<Shift> = Vec::new();
+        let mut base: Option<Buffer> = None;
+        // The frame, drawn as `Terminal::draw` does, but with a place between rendering and the
+        // cells being written: a region the terminal scrolls first.
+        let rendered = (|| -> io::Result<String> {
+            terminal.autoresize()?;
+            let mut frame = terminal.get_frame();
+            let f = &mut frame;
             let mut view = self.render_view();
             // Under the picture overlay no pane takes keys: no pane cursor blinking over it.
             if overlay.is_some() && view.mode == InputMode::TerminalFocus {
@@ -3212,7 +3283,40 @@ impl TuiApp {
             if let Some(ind) = view.drop_preview.and_then(|d| d.indicator()) {
                 occluders.push(ind.rect);
             }
-            outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref());
+            if scrolling {
+                let b = f.buffer_mut().clone();
+                // Anything over the panes (popup, menu, overlay, drag): drawn as usual.
+                if occluders.is_empty() {
+                    shifts = self.find_shifts(&b, &new_hit, &raw_images);
+                }
+                base = Some(b);
+            }
+            raw_images.shift(&shifts);
+            // A picture the terminal shows (moved with the text, or what is left of one it scrolled
+            // partly out of a pane) stays while the text under it moved with it (or stayed put),
+            // pictures are drawn at all, and nothing is drawn over it: the matcher no longer
+            // reports a picture whose placeholder runs out of the pane, or lays it out again when
+            // the row above its marker leaves (see `FrameMotion::remnants`).
+            let mut remnants: Vec<raw_image::RawImage> = Vec::new();
+            if let (Some(b), Some(prev), true) =
+                (base.as_ref(), self.prev_base.as_ref().filter(|p| p.area == screen), inline.has_rules())
+            {
+                remnants = raw_images
+                    .raw()
+                    .filter(|g| {
+                        let r = g.rect;
+                        let moved = shifts.iter().any(|s| s.region.intersects(r));
+                        let still = (r.top()..r.bottom()).all(|y| (r.left()..r.right()).all(|x| b[(x, y)] == prev[(x, y)]));
+                        (moved || still) && !occluders.iter().any(|o| o.intersects(r))
+                    })
+                    .cloned()
+                    .collect();
+            }
+            let motion = FrameMotion {
+                shifts: shifts.clone(),
+                remnants: remnants.iter().map(|g| (g.rect, g.whole.0)).collect(),
+            };
+            outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref(), &motion);
             if let Some(o) = overlay.as_mut() {
                 // Headless (no frame loop): take what the worker finished before drawing.
                 if self.picker_source == PickerSource::Halfblocks {
@@ -3223,16 +3327,36 @@ impl TuiApp {
             if let Some(o) = overlay.as_mut() {
                 images.extend(o.draw(f));
             }
-            // What goes out next to the buffer, once ratatui has written the frame's cells.
-            after = raw_images.finish(f.buffer_mut(), images).0;
-        });
+            for g in remnants {
+                if outcome.covers.iter().any(|c| c.intersects(g.rect)) || images.iter().any(|i| i.rect.intersects(g.rect)) {
+                    continue;
+                }
+                raw_image::reserve(f.buffer_mut(), g.rect);
+                images.push(g);
+            }
+            // What goes out next to the buffer, once the frame's cells are written.
+            let after = raw_images.finish(f.buffer_mut(), images).0;
+            Ok(after)
+        })();
         self.image_overlay = overlay;
         self.inline = inline;
         self.raw_images = raw_images;
         for line in self.inline.take_logs() {
             append_log(&self.socket_path, LogFileKind::Tui, "INFO", &line);
         }
-        drawn?;
+        let after = match rendered {
+            Ok(after) => after,
+            Err(e) => {
+                self.forget_screen();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.present(terminal, &shifts, new_hit.cursor, scrolling.then_some(base).flatten()) {
+            // What reached the terminal is unknown: draw everything again next time.
+            self.forget_screen();
+            self.needs_full_redraw = true;
+            return Err(e);
+        }
         self.picture_hits = std::mem::take(&mut outcome.pictures);
         self.pending_raw_output.push_str(&after);
         if let Some(at) = outcome.wake_at {
@@ -3240,6 +3364,44 @@ impl TuiApp {
         }
         self.last_hit = new_hit;
         Ok(outcome)
+    }
+
+    /// Write the rendered frame (the end of `Terminal::draw`): with `shifts`, the terminal first
+    /// scrolls those regions, and the cells written are those that differ from what it then
+    /// shows (the last frame's cells, scrolled the same way); else ratatui's own diff. `base`
+    /// (the frame before pictures) is kept, with the cells written, for the next frame's
+    /// comparison.
+    fn present<B: Backend + RawWrite>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        shifts: &[Shift],
+        cursor: Option<ratatui::layout::Position>,
+        base: Option<Buffer>,
+    ) -> io::Result<()> {
+        let shown = base.is_some().then(|| terminal.current_buffer_mut().clone());
+        match (shifts.is_empty(), self.prev_shown.take(), shown.as_ref()) {
+            (false, Some(mut expected), Some(cur)) if expected.area == cur.area => {
+                let width = cur.area.width;
+                let seq: String = shifts.iter().map(|s| s.sequence(width)).collect();
+                terminal.backend_mut().write_raw(&seq)?;
+                for s in shifts {
+                    s.apply(&mut expected);
+                }
+                terminal.backend_mut().draw(expected.diff(cur).into_iter())?;
+            }
+            _ => terminal.flush()?,
+        }
+        match cursor {
+            None => terminal.hide_cursor()?,
+            Some(p) => {
+                terminal.show_cursor()?;
+                terminal.set_cursor_position(p)?;
+            }
+        }
+        self.prev_base = base;
+        self.prev_shown = shown;
+        terminal.swap_buffers();
+        Backend::flush(terminal.backend_mut())
     }
 
     /// Escape sequences to write to the real terminal before the next frame.
@@ -3298,6 +3460,31 @@ impl TuiApp {
     fn make_picker(&mut self) -> &Picker {
         let probe = make_picker(self.picker_source);
         append_log(&self.socket_path, LogFileKind::Tui, "INFO", &probe.describe());
+        let (on, why) = match self.picker_source {
+            PickerSource::Query => {
+                let env = |k: &str| std::env::var(k).ok();
+                scroll_region::decide(
+                    env(scroll_region::ENV_IMAGE_SCROLL).as_deref(),
+                    crate::image_detect::is_tmux(&env),
+                    probe.terminal_name.as_deref(),
+                    env("TERM_PROGRAM").as_deref(),
+                )
+            }
+            PickerSource::Halfblocks => (false, "headless".to_string()),
+        };
+        let raw = raw_image::is_raw(probe.picker.protocol_type());
+        self.scroll_regions = on && raw;
+        let why = if on && !raw {
+            format!("{why}, but {} pictures are drawn in the buffer", image_preview::protocol_name(probe.picker.protocol_type()))
+        } else {
+            why
+        };
+        append_log(
+            &self.socket_path,
+            LogFileKind::Tui,
+            "INFO",
+            &format!("picture scrolling by the terminal {} ({why})", if self.scroll_regions { "on" } else { "off" }),
+        );
         let tracks = self.picker_source == PickerSource::Query
             && probe.cell_source != image_preview::ENV_IMAGE_CELL_PX
             && image_preview::window_cell_px() == Some(probe.picker.font_size());
