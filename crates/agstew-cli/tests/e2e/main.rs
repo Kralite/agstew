@@ -13,6 +13,8 @@
 //! - `nested`: subtask → sub-subtask chains, sibling-to-sibling wakeup, routing isolation.
 //! - `layout`: card order / session columns / splits / weights / worktree via CLI.
 //! - `tui`: the real TUI rendered headlessly against a live daemon: display + interactions.
+//! - `tap`: touch-style taps on the WorkGroup tabs (row below, gap, jitter, release only, X10),
+//!   headless and as raw bytes on a pty.
 //! - `terminal`: the interactive TUI on a real pty restores every terminal mode on detach and
 //!   on SIGHUP / SIGTERM / SIGINT / SIGQUIT / SIGTSTP.
 //! - `screenshot`: `agstew screenshot` read-only contract and input-driving actions.
@@ -42,6 +44,7 @@ mod prefs;
 mod reboot;
 mod screenshot;
 mod single_instance;
+mod tap;
 mod terminal;
 mod tui;
 mod wakeup;
@@ -69,6 +72,7 @@ fn main() {
     tests.extend(layout::tests());
     tests.extend(tui::tests());
     tests.extend(terminal::tests());
+    tests.extend(tap::tests());
     tests.extend(screenshot::tests());
     tests.extend(reboot::tests());
     tests.extend(single_instance::tests());

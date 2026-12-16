@@ -2,7 +2,7 @@ use crate::clipboard::{copy_to_system_clipboard, extract_selected_text, PaneSele
 use crate::keymap::encode_key_to_pty;
 use crate::text_input::TextInput;
 use crate::render::{
-    card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, rect_contains, ConfirmCloseTarget, ContextAction,
+    card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, group_tab_at, rect_contains, ConfirmCloseTarget, ContextAction,
     ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, NotifPanel, PromptModal,
     ResizeHandle, ResizeKind, RestorePanel,
     RenderView, UiPreferences, AGENT_CHOICES,
@@ -120,6 +120,12 @@ pub struct TuiApp {
     picture_hits: Vec<PictureHit>,
     /// The left button went down on this picture (opened on release if no text was selected).
     picture_press: Option<PictureHit>,
+    /// The left button is down (a press was seen and its release not yet).
+    left_down: bool,
+    /// The left-button release being handled came without a press (see `track_left_button`).
+    release_without_press: bool,
+    /// When a click / tap on a WorkGroup tab last showed a group (see `TAB_AFTER_TAB_TAP`).
+    group_tab_tapped_at: Option<Instant>,
     /// The terminal moves pictures with the text when a region scrolls, and pictures are
     /// written next to the buffer (see [`crate::scroll_region`]).
     scroll_regions: bool,
@@ -264,6 +270,9 @@ impl TuiApp {
             wake_at: None,
             picture_hits: Vec::new(),
             picture_press: None,
+            left_down: false,
+            release_without_press: false,
+            group_tab_tapped_at: None,
             scroll_regions: false,
             prev_base: None,
             prev_shown: None,
@@ -1175,7 +1184,10 @@ impl TuiApp {
                 }
             }
             KeyCode::Tab => {
-                if !self.groups.is_empty() {
+                // Termius sends a double tap as a Tab keystroke: right after a tap on a group
+                // tab it is that gesture, not a request for the next group.
+                let double_tap = self.group_tab_tapped_at.take().is_some_and(|t| t.elapsed() < TAB_AFTER_TAB_TAP);
+                if !self.groups.is_empty() && !double_tap {
                     self.active_group_idx = (self.active_group_idx + 1) % self.groups.len();
                     self.card_scroll_col = 0;
                     self.session_page = 0;
@@ -2417,34 +2429,32 @@ impl TuiApp {
         };
 
         // 1. WorkGroup tab
-        for (tab_idx, rect) in &self.last_hit.tab_rects {
-            if rect_contains(*rect, x, y) {
-                if let Some(g) = self.groups.get(*tab_idx).cloned() {
-                    self.active_group_idx = *tab_idx;
-                    self.mode = InputMode::Normal;
-                    self.context_menu = Some(ContextMenu {
-                        anchor_x: x,
-                        anchor_y: y,
-                        title: g.name.clone(),
-                        items: vec![
-                            item(
-                                "New Task…",
-                                ContextAction::OpenNewSubtaskModal { placement: None },
-                            ),
-                            item(
-                                "Rename…",
-                                ContextAction::RenameGroup {
-                                    group_id: g.id.clone(),
-                                    current_name: g.name,
-                                },
-                            ),
-                            item("Close Group", ContextAction::CloseGroup { group_id: g.id }),
-                        ],
-                        selected: 0,
-                    });
-                }
-                return;
+        if let Some(tab_idx) = group_tab_at(&self.last_hit, x, y) {
+            if let Some(g) = self.groups.get(tab_idx).cloned() {
+                self.active_group_idx = tab_idx;
+                self.mode = InputMode::Normal;
+                self.context_menu = Some(ContextMenu {
+                    anchor_x: x,
+                    anchor_y: y,
+                    title: g.name.clone(),
+                    items: vec![
+                        item(
+                            "New Task…",
+                            ContextAction::OpenNewSubtaskModal { placement: None },
+                        ),
+                        item(
+                            "Rename…",
+                            ContextAction::RenameGroup {
+                                group_id: g.id.clone(),
+                                current_name: g.name,
+                            },
+                        ),
+                        item("Close Group", ContextAction::CloseGroup { group_id: g.id }),
+                    ],
+                    selected: 0,
+                });
             }
+            return;
         }
 
         let Some(g) = self.active_group().cloned() else {
@@ -2653,6 +2663,30 @@ impl TuiApp {
         }
     }
 
+    /// Follow the left button across every mouse event (the image overlay's too): a release
+    /// without a press is remembered for `handle_mouse`. Touch clients and lossy links can
+    /// deliver a tap as its release alone (the press dropped or merged into a scroll gesture).
+    fn track_left_button(&mut self, m: &MouseEvent) {
+        self.release_without_press = false;
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.left_down = true,
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.release_without_press = !std::mem::replace(&mut self.left_down, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// A click (or tap) on WorkGroup tab `idx`: show that group.
+    fn show_group_from_tab(&mut self, idx: usize) {
+        self.group_tab_tapped_at = Some(Instant::now());
+        self.active_group_idx = idx;
+        self.mode = InputMode::Normal;
+        self.card_scroll_col = 0;
+        self.session_page = 0;
+        self.selection = None;
+    }
+
     async fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
         let x = mouse.column;
         let y = mouse.row;
@@ -2782,8 +2816,12 @@ impl TuiApp {
                         self.execute_context_action(action).await?;
                         return Ok(());
                     }
-                    // Clicked outside the menu: dismiss menu
+                    // Clicked outside the menu: dismiss menu. A tap on a WorkGroup tab also
+                    // shows that group (one tap, not one to close the menu and another).
                     self.context_menu = None;
+                    if let Some(idx) = group_tab_at(&self.last_hit, x, y) {
+                        self.show_group_from_tab(idx);
+                    }
                     return Ok(());
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
@@ -2801,16 +2839,10 @@ impl TuiApp {
                 return Ok(());
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // 1. Top tab clicks
-                for (tab_idx, rect) in &self.last_hit.tab_rects {
-                    if rect_contains(*rect, x, y) {
-                        self.active_group_idx = *tab_idx;
-                        self.mode = InputMode::Normal;
-                        self.card_scroll_col = 0;
-                        self.session_page = 0;
-                        self.selection = None;
-                        return Ok(());
-                    }
+                // 1. Top tab clicks (with room for a finger: `group_tab_at`)
+                if let Some(idx) = group_tab_at(&self.last_hit, x, y) {
+                    self.show_group_from_tab(idx);
+                    return Ok(());
                 }
                 if let Some(plus_rect) = self.last_hit.new_tab_rect {
                     if rect_contains(plus_rect, x, y) {
@@ -2993,6 +3025,13 @@ impl TuiApp {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                // A release on a tab whose press never arrived is the tap itself.
+                if std::mem::take(&mut self.release_without_press) {
+                    if let Some(idx) = group_tab_at(&self.last_hit, x, y) {
+                        self.show_group_from_tab(idx);
+                        return Ok(());
+                    }
+                }
                 if self.resize_drag.take().is_some() {
                     return Ok(());
                 }
@@ -3665,6 +3704,9 @@ impl TuiApp {
     async fn dispatch_event(&mut self, ev: Event) -> bool {
         // Any input may change the screen (hover, focus, a key): draw the next frame.
         self.dirty = true;
+        if let Event::Mouse(m) = &ev {
+            self.track_left_button(m);
+        }
         if let Some(overlay) = self.image_overlay.as_mut() {
             // Every key and mouse event goes to the overlay while it is open (zoom, pan,
             // background, close); paste and focus are swallowed.
@@ -3879,6 +3921,10 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
     append_log(socket_path, LogFileKind::Tui, "INFO", "detached TUI cleanly");
     Ok(())
 }
+
+/// A Tab key this soon after a tap on a WorkGroup tab is a touch client's double-tap gesture
+/// (Termius: "Double-tap the terminal screen to send a Tab keystroke"), and is ignored.
+const TAB_AFTER_TAB_TAP: Duration = Duration::from_millis(500);
 
 /// Synchronized output (DEC mode 2026): terminals that know it show the frame at once.
 const SYNC_BEGIN: &str = "\x1b[?2026h";

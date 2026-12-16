@@ -61,7 +61,7 @@ Commands that change layout or create / close / rename things sit behind the tmu
 
 | Key / Mouse | Action |
 |---|---|
-| `Tab` / `Shift+Tab` / `1..9` / click a tab | Switch the top WorkGroup tab |
+| `Tab` / `Shift+Tab` / `1..9` / click a tab | Switch the top WorkGroup tab. A tap from a phone counts on the tab, the gap after it or the row just below the bar, also when only its release arrives or a right-click menu is open; a `Tab` within 0.5 s of a tap on a tab is ignored (Termius sends a double tap as `Tab`) |
 | `Ctrl-b g` / `Ctrl-b G` | Create a work group / rename the current work group |
 | `h` `j` `k` `l` or arrow keys | Move the selection in the upper-zone task card grid |
 | `Ctrl-b H` / `Ctrl-b L` | Move the selected card one position earlier / later in the card sequence |

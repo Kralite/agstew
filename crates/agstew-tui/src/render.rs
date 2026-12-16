@@ -3827,11 +3827,74 @@ pub fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
         && y < r.y.saturating_add(r.height)
 }
 
+/// The WorkGroup tab a press at `x, y` means, with room for a finger: besides the tab's own
+/// cells, the one-cell gap right after it and the row just below the bar (the Tasks box's top
+/// border, where nothing else can be clicked) count. A touch screen (Termius, Blink) reports a
+/// tap at the cell under the finger's centre, often a row too low or between two tabs, and the
+/// bar is a single row at the screen's top edge.
+pub fn group_tab_at(hit: &HitMap, x: u16, y: u16) -> Option<usize> {
+    if let Some(&(idx, _)) = hit.tab_rects.iter().find(|(_, r)| rect_contains(*r, x, y)) {
+        return Some(idx);
+    }
+    let below_bar = |r: Rect| {
+        hit.upper_zone_rect.height > 0 && y == hit.upper_zone_rect.y && y == r.y.saturating_add(r.height)
+    };
+    hit.tab_rects
+        .iter()
+        .find(|(_, r)| {
+            let touch = Rect { width: r.width.saturating_add(1), ..*r };
+            rect_contains(touch, x, r.y) && (rect_contains(touch, x, y) || below_bar(*r))
+        })
+        .map(|&(idx, _)| idx)
+}
+
 #[cfg(test)]
 static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    /// The bar as the renderer lays it out: ` agstew ` then ` 1:main ` / ` 2:dev ` with a gap
+    /// cell after each, `[+]`, and the Tasks box starting on the next row.
+    fn group_bar() -> HitMap {
+        HitMap {
+            tab_rects: vec![(0, Rect::new(9, 0, 8, 1)), (1, Rect::new(18, 0, 7, 1))],
+            new_tab_rect: Some(Rect::new(26, 0, 5, 1)),
+            upper_zone_rect: Rect::new(0, 1, 80, 9),
+            ..HitMap::default()
+        }
+    }
+
+    #[test]
+    fn group_tab_at_takes_the_tab_its_gap_and_the_row_below() {
+        let hit = group_bar();
+        // The tab's own cells.
+        assert_eq!(group_tab_at(&hit, 9, 0), Some(0));
+        assert_eq!(group_tab_at(&hit, 16, 0), Some(0));
+        assert_eq!(group_tab_at(&hit, 18, 0), Some(1));
+        // The gap cell after a tab belongs to it (between two tabs, and before `[+]`).
+        assert_eq!(group_tab_at(&hit, 17, 0), Some(0));
+        assert_eq!(group_tab_at(&hit, 25, 0), Some(1));
+        // A finger a row too low: the Tasks box border under a tab.
+        assert_eq!(group_tab_at(&hit, 12, 1), Some(0));
+        assert_eq!(group_tab_at(&hit, 17, 1), Some(0));
+        assert_eq!(group_tab_at(&hit, 20, 1), Some(1));
+    }
+
+    #[test]
+    fn group_tab_at_leaves_everything_else_alone() {
+        let hit = group_bar();
+        // The brand, `[+]` and the empty bar right of it.
+        assert_eq!(group_tab_at(&hit, 3, 0), None);
+        assert_eq!(group_tab_at(&hit, 27, 0), None);
+        assert_eq!(group_tab_at(&hit, 60, 0), None);
+        // Two rows down is a card, never a tab; nor is the border away from the tabs.
+        assert_eq!(group_tab_at(&hit, 12, 2), None);
+        assert_eq!(group_tab_at(&hit, 3, 1), None);
+        assert_eq!(group_tab_at(&hit, 40, 1), None);
+        // No Tasks box under the bar (no WorkGroup): no row below.
+        let bare = HitMap { upper_zone_rect: Rect::default(), ..group_bar() };
+        assert_eq!(group_tab_at(&bare, 12, 1), None);
+    }
     use super::*;
     use agstew_proto::{CardGridLayout, PaneSlot, SessionColumn};
     use ratatui::{backend::TestBackend, Terminal};
