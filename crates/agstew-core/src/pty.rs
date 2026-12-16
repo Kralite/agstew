@@ -436,10 +436,10 @@ impl PtySession {
     pub fn handoff(&self) -> PtyHandoff {
         set_cloexec(self.master_fd.as_raw_fd(), false);
         let (rows, cols, screen, log_lines) = match self.state.lock() {
-            Ok(g) => (
+            Ok(mut g) => (
                 g.rows,
                 g.cols,
-                g.parser.screen().state_formatted(),
+                live_state_formatted(&mut g.parser),
                 g.log_ring.export_lines(),
             ),
             Err(_) => (24, 80, Vec::new(), Vec::new()),
@@ -694,23 +694,15 @@ impl PtySession {
     }
 
     /// Adjust scrollback offset (`delta_lines > 0` scrolls UP into history, `< 0` scrolls DOWN,
-    /// `i32::MIN` jumps straight to `0` live bottom).
+    /// `i32::MIN` jumps straight to `0` live bottom). Returns the new offset: at most the
+    /// number of lines the scrollback holds ([`scrollback_limit`]), so the oldest screen of it
+    /// is as far back as it goes; it may be more than the screen's height (the vendored vt100
+    /// shows scrollback rows only then, see `vendor/vt100/PATCHED.md`).
     pub fn scroll(&self, delta_lines: i32) -> usize {
         let Ok(mut guard) = self.state.lock() else {
             return 0;
         };
-        if delta_lines == i32::MIN {
-            guard.parser.set_scrollback(0);
-            return 0;
-        }
-        let cur = guard.parser.screen().scrollback();
-        let target = if delta_lines >= 0 {
-            cur.saturating_add(delta_lines as usize)
-        } else {
-            cur.saturating_sub(delta_lines.unsigned_abs() as usize)
-        };
-        guard.parser.set_scrollback(target);
-        guard.parser.screen().scrollback()
+        scroll_parser(&mut guard.parser, delta_lines)
     }
 
     /// Current `(rows, cols)` of the PTY.
@@ -853,6 +845,43 @@ impl PtySession {
     }
 }
 
+/// [`PtySession::scroll`] on the parser.
+fn scroll_parser(parser: &mut vt100::Parser, delta_lines: i32) -> usize {
+    if delta_lines == i32::MIN {
+        parser.set_scrollback(0);
+        return 0;
+    }
+    let cur = parser.screen().scrollback();
+    let target = if delta_lines >= 0 {
+        cur.saturating_add(delta_lines as usize)
+    } else {
+        cur.saturating_sub(delta_lines.unsigned_abs() as usize)
+    };
+    let target = target.min(scrollback_limit(parser));
+    parser.set_scrollback(target);
+    parser.screen().scrollback()
+}
+
+/// How many lines `parser`'s scrollback holds (the largest scrollback offset). vt100 does not
+/// say directly: its `set_scrollback` clamps to it, and the offset is put back.
+fn scrollback_limit(parser: &mut vt100::Parser) -> usize {
+    let cur = parser.screen().scrollback();
+    parser.set_scrollback(usize::MAX);
+    let max = parser.screen().scrollback();
+    parser.set_scrollback(cur);
+    max
+}
+
+/// The live screen's state (what a re-exec'd daemon restores), whatever scrollback the user is
+/// looking at: vt100 formats the visible rows, which are the scrollback's while scrolled back.
+fn live_state_formatted(parser: &mut vt100::Parser) -> Vec<u8> {
+    let cur = parser.screen().scrollback();
+    parser.set_scrollback(0);
+    let state = parser.screen().state_formatted();
+    parser.set_scrollback(cur);
+    state
+}
+
 fn convert_color(color: vt100::Color) -> TermColor {
     match color {
         vt100::Color::Default => TermColor::Default,
@@ -882,6 +911,77 @@ mod cwd_tests {
         r.push(b"\nlast\n");
         assert!(r.truncated);
         assert_eq!(r.export(usize::MAX), b"last\n");
+    }
+
+    /// The rows a parser shows (trailing blanks trimmed), the way `screen_snapshot` reads them.
+    fn shown(p: &vt100::Parser) -> Vec<String> {
+        let (rows, cols) = p.screen().size();
+        (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| p.screen().cell(r, c).map(|x| if x.has_contents() { x.contents() } else { " ".into() }).unwrap_or_default())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scrolling_back_goes_through_the_whole_scrollback_and_stops_at_its_end() {
+        // A 5-row screen with 300 lines written: 296 lines of scrollback (the last row is the
+        // empty line after "line 300"), far more than one screen.
+        let mut p = vt100::Parser::new(5, 20, super::DEFAULT_SCROLLBACK_LINES);
+        for i in 1..=300 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(shown(&p), vec!["line 297", "line 298", "line 299", "line 300", ""]);
+        assert_eq!(super::scrollback_limit(&mut p), 296);
+        // One screen back, then several screens (the offset past the screen's height used to
+        // overflow in vt100's `visible_rows`: a panic in a debug build).
+        assert_eq!(super::scroll_parser(&mut p, 5), 5);
+        assert_eq!(shown(&p), vec!["line 292", "line 293", "line 294", "line 295", "line 296"]);
+        assert_eq!(super::scroll_parser(&mut p, 7), 12);
+        assert_eq!(shown(&p), vec!["line 285", "line 286", "line 287", "line 288", "line 289"]);
+        assert_eq!(super::scroll_parser(&mut p, 200), 212);
+        assert_eq!(shown(&p)[0], "line 85");
+        // Past the end of the scrollback: its oldest screen, and no further.
+        assert_eq!(super::scroll_parser(&mut p, 1000), 296);
+        assert_eq!(shown(&p), vec!["line 1", "line 2", "line 3", "line 4", "line 5"]);
+        assert_eq!(super::scroll_parser(&mut p, i32::MAX), 296);
+        assert_eq!(shown(&p), vec!["line 1", "line 2", "line 3", "line 4", "line 5"]);
+        // Every row reader agrees on exactly one screen of rows (no extra or wrapped rows).
+        assert_eq!(p.screen().contents().lines().count(), 5);
+        assert_eq!(p.screen().rows(0, 20).count(), 5);
+        // While scrolled back, new output keeps the view where it is (vt100 moves the offset).
+        p.process(b"line 301\r\n");
+        assert_eq!(p.screen().scrollback(), 297, "one more line of scrollback, same view");
+        assert_eq!(shown(&p)[0], "line 1");
+        // Back down, past the live screen: offset 0.
+        assert_eq!(super::scroll_parser(&mut p, -100), 197);
+        assert_eq!(super::scroll_parser(&mut p, -1000), 0);
+        assert_eq!(shown(&p)[..4], ["line 298", "line 299", "line 300", "line 301"]);
+        assert_eq!(super::scroll_parser(&mut p, 50), 50);
+        assert_eq!(super::scroll_parser(&mut p, i32::MIN), 0);
+        // No scrollback at all: nothing to scroll.
+        let mut empty = vt100::Parser::new(5, 20, super::DEFAULT_SCROLLBACK_LINES);
+        assert_eq!(super::scroll_parser(&mut empty, 10), 0);
+    }
+
+    #[test]
+    fn the_saved_state_is_the_live_screen_while_scrolled_back() {
+        let mut p = vt100::Parser::new(5, 20, super::DEFAULT_SCROLLBACK_LINES);
+        for i in 1..=50 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        let live = p.screen().state_formatted();
+        super::scroll_parser(&mut p, 30);
+        let saved = super::live_state_formatted(&mut p);
+        assert_eq!(saved, live);
+        assert_eq!(p.screen().scrollback(), 30, "the view stays scrolled back");
+        let mut restored = vt100::Parser::new(5, 20, 0);
+        restored.process(&saved);
+        assert_eq!(shown(&restored)[..4], ["line 47", "line 48", "line 49", "line 50"]);
     }
 
     #[test]

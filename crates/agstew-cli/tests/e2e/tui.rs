@@ -602,6 +602,30 @@ pub fn window_resize_scrollback_and_alternate_screen_apps() {
         t.key(KeyCode::PageUp).await.unwrap();
         see(&mut t, "[↑12]").await;
         assert_eq!(t.screen(&s).unwrap().scrollback_offset, 12);
+        // Further back than one screen (the offset once overflowed in vt100 past the screen's
+        // height: a debug daemon panicked), then past the end of the scrollback: its oldest
+        // screen, and no further.
+        let rows = t.screen(&s).unwrap().rows as usize;
+        let back = 12 * (rows / 12 + 2);
+        for _ in 0..back / 12 - 1 {
+            t.key(KeyCode::PageUp).await.unwrap();
+        }
+        see(&mut t, &format!("[↑{back}]")).await;
+        let scr = t.screen(&s).unwrap();
+        assert!(back > rows && scr.scrollback_offset == back && scr.lines.len() == rows, "{back} > {rows}");
+        // The bottom rows show the lines `back` lines above the live screen's bottom rows.
+        see(&mut t, &format!("SCROLL_{} ", 120 - back)).await;
+        assert!(!t.contains(&format!("SCROLL_{} ", 120 - back + 2)), "{}", t.text());
+        for _ in 0..60 {
+            t.key(KeyCode::PageUp).await.unwrap();
+        }
+        let end = t.screen(&s).unwrap().scrollback_offset;
+        assert!(end > back && end < back + 60 * 12, "clamped to the scrollback: {end}");
+        see(&mut t, &format!("[↑{end}]")).await;
+        t.key(KeyCode::PageUp).await.unwrap();
+        assert_eq!(t.screen(&s).unwrap().scrollback_offset, end, "no further than the oldest line");
+        t.key(KeyCode::PageDown).await.unwrap();
+        until(&mut t, "one page down from the end", |t| t.screen(&s).is_some_and(|x| x.scrollback_offset == end - 12)).await;
         t.key(KeyCode::End).await.unwrap();
         until(&mut t, "back to live", |t| t.screen(&s).is_some_and(|x| x.scrollback_offset == 0)).await;
         assert!(!t.contains("[↑"));

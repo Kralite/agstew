@@ -8,6 +8,7 @@ members = [
     "crates/agstew-cli",
     "plugins/inline-image",
 ]
+exclude = ["vendor/vt100"]
 
 [workspace.package]
 version = "0.1.10"
@@ -46,3 +47,7 @@ agstew-tui = { path = "crates/agstew-tui" }
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# vt100 0.15.2 with its scrollback-offset overflow fixed (see vendor/vt100/PATCHED.md).
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
