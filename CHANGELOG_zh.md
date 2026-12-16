@@ -11,6 +11,7 @@ _2026-12-16_
 - **发布始终包含 `dist-manifest.json`**：发布流程现在把刚写出的清单（以及因 Artifact 列表滞后而漏下载的任何资产）直接放进发布中。0.1.9 发布时缺少 `dist-manifest.json`，原因是 GitHub 的 Artifact 列表还没跟上几秒前的上传。
 - **每次发布后都要检查**：`scripts/release-macos.sh verify vX.Y.Z`（13 个资产、校验和一致、归档内容、二进制版本、安装脚本、从上一版本执行 `agstew update`）现在是两条发布路径上的必需步骤。
 - **修复一个不稳定的端到端测试**：重启 shell 测试现在先等待屏幕历史保存完毕再模拟崩溃，并使用该测试进程专属的 sleep 时长。仅涉及测试。
+- **本机 macOS 发布路径可用 macOS 自带的 Python 运行**：`scripts/release-notes.py` 在 `/usr/bin/python3` 3.9 上失败（一个需要 3.10 的类型注解），导致 `scripts/release-macos.sh stage` 在创建草稿前中止；`scripts/test-scripts.sh` 现在用手头所有的 `python3` 运行它。另外修复了一个 `agstew update` 测试：其他测试复用它的端口时可能失败。仅涉及维护脚本和测试。
 
 ## 0.1.9
 

@@ -13,7 +13,10 @@
 # 4. release.yml: the marked hand edits match what ci-local.sh requires, and the host job's
 #    Cleanup step (taken from the workflow) still fills artifacts/ when the artifact re-download
 #    missed files (the race that dropped dist-manifest.json from v0.1.9).
-# 5. On macOS: release-macos.sh (stage, verify, publish, discard) and ci-local.sh against a fake
+# 5. release-notes.py with every python3 at hand, macOS's /usr/bin/python3 (3.9) included: it
+#    swaps dist's notes for the CHANGELOG.md section (`stage v0.1.10` stopped on 3.9's
+#    `TypeError` for `str | None` before its draft).
+# 6. On macOS: release-macos.sh (stage, verify, publish, discard) and ci-local.sh against a fake
 #    `gh` (GitHub unreachable, commit not pushed, a CI run that will not stop, a normal run) and a
 #    no-op `sleep`, run with /bin/bash: each failure exits non-zero and each success exits 0.
 # Runs offline, writes only under a temporary directory, never touches GitHub.
@@ -135,6 +138,21 @@ if [ "$got" = "agstew-cli-x.tar.xz agstew-cli-x.tar.xz.sha256 dist-manifest.json
 else
   fail "release.yml Cleanup: artifacts/ holds '$got'"
 fi
+
+# 5. release-notes.py, with every python3 at hand.
+notes="$tmp/notes"
+mkdir -p "$notes"
+printf '# Changelog\n\n## 9.9.9\n\n- new notes\n\n## 9.9.8\n\n- old\n' > "$notes/CHANGELOG.md"
+printf '{"releases":[{"app_version":"9.9.9"}],"announcement_changelog":"- dist notes","announcement_github_body":"## Release Notes\\n\\n- dist notes\\n\\n## Install"}\n' > "$notes/m.json"
+pys=""
+for py in "$(command -v python3 || true)" /usr/bin/python3; do
+  [ -x "$py" ] || continue
+  case " $pys " in *" $py "*) continue ;; esac
+  pys="$pys $py"
+  expect 0 "- new notes" "release-notes.py, $("$py" --version 2>&1): CHANGELOG.md section replaces dist's notes" \
+    sh -c 'cd "$1" && exec "$2" -I "$3" m.json' _ "$notes" "$py" "$root/scripts/release-notes.py"
+done
+[ -n "$pys" ] || fail "release-notes.py: no python3 found"
 
 if [ "$(uname -s)" != Darwin ]; then
   echo "test-scripts: note: the release-macos.sh / ci-local.sh runs need macOS; skipped"

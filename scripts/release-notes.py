@@ -9,6 +9,8 @@ machines). This keeps dist's body (install instructions, download table) and swa
 for the `## <version>` section of CHANGELOG.md. The body defaults to the manifest's
 `announcement_github_body`. Run from the repository root.
 """
+from __future__ import annotations  # `str | None` on Python 3.9 (macOS's /usr/bin/python3)
+
 import json
 import re
 import sys

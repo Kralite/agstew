@@ -416,7 +416,8 @@ fn rate_limit_on_both_paths_explains_the_reset_and_how_to_get_around_it() {
 fn unreachable_endpoints_report_a_network_problem_not_a_rate_limit() {
     let d = tmp("offline");
     let bin = copy_bin(&d);
-    // A port that was just free: connections are refused.
+    // A port that was just free: connections are refused (curl 7). A test running in parallel can
+    // get the same port and reset the connection (curl 56), still a network error.
     let dead = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", l.local_addr().unwrap())
@@ -432,7 +433,7 @@ fn unreachable_endpoints_report_a_network_problem_not_a_rate_limit() {
     let (out, err) = text(&o);
     assert!(!o.status.success(), "{out}{err}");
     assert_eq!(
-        err.matches("): network error: curl: (7)").count(),
+        err.matches("): network error: curl: (").count(),
         2,
         "{err}"
     );

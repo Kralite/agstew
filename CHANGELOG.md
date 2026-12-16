@@ -11,6 +11,7 @@ No change to `agstew` itself: the binary behaves exactly like 0.1.9. This releas
 - **Releases always ship `dist-manifest.json`**: the release workflow now copies the manifest it just wrote (and any asset a lagging artifact listing missed) into the release itself. 0.1.9 was published without `dist-manifest.json` because GitHub's artifact listing had not caught up with the upload made seconds before.
 - **Every release is checked after publishing**: `scripts/release-macos.sh verify vX.Y.Z` (13 assets, matching checksums, archive contents, binary versions, installer, `agstew update` from the previous release) is now a required step on both release paths.
 - **A flaky end-to-end test is fixed**: the reboot shell test now waits for the saved screen history before simulating the crash, and uses sleep durations unique to the test process. Tests only.
+- **The local macOS release path runs on macOS's own Python**: `scripts/release-notes.py` failed on `/usr/bin/python3` 3.9 (a type annotation that needs 3.10), which stopped `scripts/release-macos.sh stage` before its draft; `scripts/test-scripts.sh` now runs it with every `python3` at hand. An `agstew update` test that could fail when another test reused its port is fixed too. Maintainer scripts and tests only.
 
 ## 0.1.9
 
