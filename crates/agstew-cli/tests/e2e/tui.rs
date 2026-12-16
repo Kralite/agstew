@@ -35,6 +35,7 @@ pub fn tests() -> Vec<Test> {
         show_opens_an_image_overlay_and_esc_closes_it,
         tui_on_a_daemon_without_plugins_never_asks_for_plugin_rules,
         plugin_markers_draw_inline_images_that_follow_the_text,
+        clicking_an_inline_picture_opens_a_zoomable_overlay,
     ]
 }
 
@@ -1266,11 +1267,14 @@ pub fn show_opens_an_image_overlay_and_esc_closes_it() {
         assert!(out.contains(&png.display().to_string()), "{out}");
         see(&mut t, " diagram.png ").await;
         assert!(t.contains("Esc/q close · halfblocks"), "{}", t.text());
-        assert!(t.contains("▀") || t.contains("▄"), "no half-block pixels:\n{}", t.text());
+        // Rendered on a worker thread: the picture follows.
+        until(&mut t, "half-block pixels", |t| t.contains("▀") || t.contains("▄")).await;
 
-        // Mouse and other keys do nothing while it is open.
+        // Other keys, and a click on the picture, do nothing while it is open (a click outside
+        // closes it: see `clicking_an_inline_picture_opens_a_zoomable_overlay`).
         t.key(KeyCode::Char('x')).await.unwrap();
-        t.click(1, 1).await.unwrap();
+        let (px, py) = t.find("▀").or_else(|| t.find("▄")).unwrap();
+        t.click(px, py).await.unwrap();
         assert!(t.contains(" diagram.png "), "{}", t.text());
 
         t.key(KeyCode::Esc).await.unwrap();
@@ -1287,7 +1291,7 @@ pub fn show_opens_an_image_overlay_and_esc_closes_it() {
         e.ok(&["show", broken.to_str().unwrap()]);
         see(&mut t, " broken.png ").await;
         see(&mut late, " broken.png ").await;
-        assert!(t.contains("Cannot show"), "{}", t.text());
+        see(&mut t, "Cannot show").await;
         t.key(KeyCode::Char('q')).await.unwrap();
         until(&mut t, "overlay closed", |t| !t.contains("Esc/q close")).await;
     });
@@ -1580,5 +1584,104 @@ pub fn plugin_markers_draw_inline_images_that_follow_the_text() {
         // Without the plugin the block is plain text again.
         see(&mut t, "⟪agstew:img").await;
         assert!(t.contains("agstew-img"), "{}", t.text());
+    });
+}
+
+/// A click on an inline picture opens it in the overlay (half blocks in the headless TUI): the
+/// marker's background is the default and has its own button next to transparent / white /
+/// black; the wheel zooms around the pointer, a drag pans, `0` fits again, the buttons and `b`
+/// switch the background, Esc / the close button / a click outside close it. A drag that starts
+/// on a picture still selects text (and opens nothing).
+pub fn clicking_an_inline_picture_opens_a_zoomable_overlay() {
+    use agstew_tui::image_preview::{Backdrop, View};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+    let e = E2e::new("tui-picture-zoom");
+    let (_g, s) = e.group_new("pics", None, &["sh"]);
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 800, 400);
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(&e, "demo", DEMO_PLUGIN, &demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    let marker = e.script(
+        "marker.sh",
+        r#"printf 'before\n  agstew-img\n⟪agstew:img %s rows=%s%s⟫\n' "$1" "$2" "${3:+ bg=$3}"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    block_on(async {
+        let mut t = attach(&e).await;
+        see(&mut t, " 1:pics ").await;
+        e.send(&s, &format!("clear; sh {marker} {} 6 '#232136'", png.display()));
+        see(&mut t, "after").await;
+        let (x, y) = t.find("before").map(|(x, y)| (x, y + 1)).unwrap();
+        until(&mut t, "picture drawn", |t| t.picture_at(x, y)).await;
+
+        // A drag that starts on the picture selects text, as anywhere in a pane.
+        t.drag((x + 1, y + 1), (x + 6, y + 2)).await.unwrap();
+        assert!(t.image_overlay().is_none(), "a drag opened the overlay");
+        assert!(t.selection().is_some_and(|s| s.is_non_empty()), "no selection");
+
+        // A click opens it.
+        t.click(x + 2, y + 1).await.unwrap();
+        until(&mut t, "overlay open", |t| t.image_overlay().is_some_and(|o| o.shown_view().is_some())).await;
+        assert!(t.contains(" pic.png ") && t.contains("Esc/q close · halfblocks"), "{}", t.text());
+        for label in [" transparent ", " white ", " black ", " #232136 "] {
+            assert!(t.contains(label), "button {label:?} missing:\n{}", t.text());
+        }
+        assert_eq!(t.image_overlay().unwrap().backdrop, Backdrop::Marker([0x23, 0x21, 0x36]));
+        see(&mut t, "zoom 100%").await;
+
+        // Wheel: zoom in around the pointer (near the picture's top-left corner).
+        let (_, title_y) = t.find(" pic.png ").unwrap();
+        let (px, py) = (title_y + 1..H)
+            .flat_map(|yy| (0..W).map(move |xx| (xx, yy)))
+            .find(|&(xx, yy)| t.picture_at(xx, yy))
+            .expect("overlay picture");
+        for _ in 0..3 {
+            t.mouse(MouseEventKind::ScrollUp, px + 5, py + 2, KeyModifiers::NONE).await.unwrap();
+        }
+        see(&mut t, "zoom 195%").await;
+        until(&mut t, "zoomed view rendered", |t| t.image_overlay().and_then(|o| o.shown_view()).is_some_and(|v| v.zoom > 1.9)).await;
+        let v = t.image_overlay().unwrap().shown_view().unwrap();
+        assert!(v.cx < 0.5 && v.cy < 0.5, "not zoomed around the pointer: {v:?}");
+
+        // Drag: pans (dragging left shows more of the right side).
+        let (mx, my) = (px + 30, py + 6);
+        t.drag((mx, my), (mx - 20, my)).await.unwrap();
+        until(&mut t, "panned view rendered", |t| t.image_overlay().and_then(|o| o.shown_view()).is_some_and(|p| p.cx > v.cx)).await;
+        assert!(t.image_overlay().is_some(), "a drag on the picture closed the overlay");
+
+        // `0` fits again; `+` zooms in.
+        t.key(KeyCode::Char('0')).await.unwrap();
+        until(&mut t, "fitted again", |t| t.image_overlay().and_then(|o| o.shown_view()) == Some(View::default())).await;
+        t.key(KeyCode::Char('+')).await.unwrap();
+        see(&mut t, "zoom 125%").await;
+
+        // Background buttons, and `b` to cycle.
+        let (bx, by) = t.find(" white ").unwrap();
+        t.click(bx + 1, by).await.unwrap();
+        assert_eq!(t.image_overlay().unwrap().backdrop, Backdrop::White);
+        t.key(KeyCode::Char('b')).await.unwrap();
+        assert_eq!(t.image_overlay().unwrap().backdrop, Backdrop::Black);
+        let (tx, ty) = t.find(" transparent ").unwrap();
+        t.click(tx + 1, ty).await.unwrap();
+        assert_eq!(t.image_overlay().unwrap().backdrop, Backdrop::Transparent);
+
+        // Esc closes; the picture in the pane is back.
+        t.key(KeyCode::Esc).await.unwrap();
+        assert!(t.image_overlay().is_none());
+        until(&mut t, "inline picture back", |t| t.picture_at(x, y)).await;
+
+        // The close button closes it.
+        t.click(x + 2, y + 1).await.unwrap();
+        until(&mut t, "overlay open again", |t| t.image_overlay().is_some()).await;
+        let (cx, cy) = t.find("[✕]").unwrap();
+        t.click(cx + 1, cy).await.unwrap();
+        assert!(t.image_overlay().is_none(), "close button");
+
+        // A click outside closes it, and does nothing else (no pane focused under it).
+        t.click(x + 2, y + 1).await.unwrap();
+        until(&mut t, "overlay open a third time", |t| t.image_overlay().is_some()).await;
+        t.mouse(MouseEventKind::Down(MouseButton::Left), 0, H - 1, KeyModifiers::NONE).await.unwrap();
+        assert!(t.image_overlay().is_none(), "click outside");
+        t.mouse(MouseEventKind::Up(MouseButton::Left), 0, H - 1, KeyModifiers::NONE).await.unwrap();
     });
 }

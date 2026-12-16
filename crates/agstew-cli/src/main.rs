@@ -124,7 +124,11 @@ enum ShotFormat {
 const SHOW_AFTER_HELP: &str = "\
 Panes cannot display images themselves (their output goes through a virtual screen), so the
 TUI draws the picture on the outer terminal: a centered overlay (about 80% of the screen) titled
-with the file name, the image scaled to fit. Esc or q closes it; the screen is restored.
+with the file name, the image scaled to fit. In it: the mouse wheel (two-finger scroll) or + / -
+zoom around the pointer (up to 1600%, 0 fits again), a drag or the arrow keys pan, and the
+buttons (or b) put the picture over a transparent / white / black background. Esc, q, the close
+button or a click outside the overlay closes it. A click on a picture a plugin draws in a pane
+opens the same overlay.
 
 Run it in any pane (or any shell that reaches the daemon through $AGSTEW_SOCKET): every attached
 TUI opens the preview. It never starts a daemon: without one it says so, and a daemon it may not
@@ -1880,7 +1884,7 @@ async fn async_main() -> Result<()> {
                 .await?
             {
                 RpcResponse::Ok => println!(
-                    "Showing {} in the attached agstew TUI (Esc or q closes it).",
+                    "Showing {} in the attached agstew TUI (wheel / + - zoom, drag pans, Esc or q closes it).",
                     path.display()
                 ),
                 RpcResponse::Error { message } => bail!(message),

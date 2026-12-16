@@ -2502,6 +2502,13 @@ fn keybindings_lines() -> Vec<Line<'static>> {
         row("Drag in terminal", "Select text (auto-copies)"),
         row("Cmd+C / C-S-c", "Copy selection (or Right-click)"),
         Line::from(""),
+        head("Pictures (plugins, agstew show)"),
+        row("Click a picture", "Open it large (drag in it still selects text)"),
+        row("Wheel / + - / 0", "Zoom around the pointer / fit again"),
+        row("Drag / Arrows", "Pan the zoomed picture"),
+        row("b  or  click a button", "Background: transparent / white / black"),
+        row("Esc / q / click ✕ or outside", "Close the picture"),
+        Line::from(""),
         Line::from(Span::styled(
             "Esc, ? or Enter to close",
             Style::default().fg(th().muted),

@@ -215,24 +215,9 @@ pub fn prepare(
     let t0 = Instant::now();
     let f = fit(source_px, cells, cell_px);
     let scaled = if f.px == source_px { img } else { img.resize_exact(f.px.0, f.px.1, FilterType::CatmullRom) };
-    // Padded (transparent) to whole cells: ratatui-image then sends it as it is.
-    let canvas_px = box_px(f.cells, cell_px);
-    let canvas = if canvas_px == f.px {
-        scaled
-    } else {
-        let mut c = RgbaImage::new(canvas_px.0, canvas_px.1);
-        image::imageops::overlay(&mut c, &scaled.to_rgba8(), 0, 0);
-        DynamicImage::ImageRgba8(c)
-    };
     let scale = t0.elapsed();
     let t0 = Instant::now();
-    let area = Rect { x: 0, y: 0, width: f.cells.0, height: f.cells.1 };
-    let proto = match kitty_id {
-        Some(id) => Kitty::new(canvas, area, id, false).map(Protocol::Kitty),
-        None => picker.new_protocol(canvas, area, Resize::Fit(None)),
-    }
-    .map_err(|e| format!("cannot encode image: {e}"))?;
-    let proto = Prepared::new(proto);
+    let proto = encode_cells(picker, scaled, f.cells, kitty_id)?;
     let stats = PrepareStats {
         transform: times.transform,
         decode: times.decode,
@@ -243,6 +228,28 @@ pub fn prepare(
         fit: f,
     };
     Ok((proto, stats))
+}
+
+/// Encode `img` (already at its final pixel size, at most `cells` cells of the picker's size) for
+/// `picker`'s protocol: padded (transparent) to whole cells from its top-left corner, so
+/// ratatui-image sends it as it is, never rescaled.
+pub fn encode_cells(picker: &Picker, img: DynamicImage, cells: (u16, u16), kitty_id: Option<u32>) -> Result<Prepared, String> {
+    let cell_px = picker.font_size();
+    let canvas_px = box_px(cells, cell_px);
+    let canvas = if canvas_px == img.dimensions() {
+        img
+    } else {
+        let mut c = RgbaImage::new(canvas_px.0, canvas_px.1);
+        image::imageops::overlay(&mut c, &img.to_rgba8(), 0, 0);
+        DynamicImage::ImageRgba8(c)
+    };
+    let area = Rect { x: 0, y: 0, width: cells.0, height: cells.1 };
+    let proto = match kitty_id {
+        Some(id) => Kitty::new(canvas, area, id, false).map(Protocol::Kitty),
+        None => picker.new_protocol(canvas, area, Resize::Fit(None)),
+    }
+    .map_err(|e| format!("cannot encode image: {e}"))?;
+    Ok(Prepared::new(proto))
 }
 
 fn ms(d: Duration) -> String {
@@ -302,6 +309,19 @@ pub struct DrawOutcome {
     pub wake_at: Option<Instant>,
     /// Pictures to write after the frame / track ([`crate::raw_image::RawImages::finish`]).
     pub images: Vec<RawImage>,
+    /// Pictures on screen (drawn, or held back while moving), for clicks.
+    pub pictures: Vec<PictureHit>,
+}
+
+/// A picture on screen that a click opens in the zoomable overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureHit {
+    /// Its cells.
+    pub rect: Rect,
+    pub path: PathBuf,
+    pub transform: Option<TransformSpec>,
+    /// Background the marker asked for.
+    pub bg: Option<[u8; 3]>,
 }
 
 pub struct ImageDecorator {
@@ -497,6 +517,9 @@ impl ImageDecorator {
                 }
                 Slot::Ready { proto, .. } => {
                     *used = frame_no;
+                    let a = proto.area;
+                    let at = Rect { width: a.width.min(rect.width), height: a.height.min(rect.height), ..rect };
+                    out.pictures.push(PictureHit { rect: at, path: p.path.clone(), transform: p.transform.clone(), bg: p.bg });
                     // Moving: blank until it has stayed put for SETTLE (one send, not one per frame).
                     if let Some(moved) = place.1.filter(|_| raw) {
                         let settled_at = moved + SETTLE;
@@ -507,7 +530,6 @@ impl ImageDecorator {
                     }
                     let id = raw_image::id_of(&(self.generation, &key));
                     let drawn = proto.draw(f, rect, id);
-                    let at = drawn.as_ref().map_or(rect, |d| d.rect);
                     out.images.extend(drawn);
                     now_shown.insert((at, key));
                 }

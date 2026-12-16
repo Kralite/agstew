@@ -366,6 +366,16 @@ impl HeadlessTui {
         self.app.screens.get(task_id)
     }
 
+    /// The picture overlay (`agstew show`, or a click on an inline picture), when open.
+    pub fn image_overlay(&self) -> Option<&crate::image_preview::ImageOverlay> {
+        self.app.image_overlay.as_ref()
+    }
+
+    /// The text selection in a pane, when there is one.
+    pub fn selection(&self) -> Option<&crate::clipboard::PaneSelection> {
+        self.app.selection.as_ref()
+    }
+
     pub fn should_quit(&self) -> bool {
         self.app.should_quit
     }

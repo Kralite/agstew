@@ -27,6 +27,7 @@ pub fn tests() -> Vec<Test> {
         show_picks_iterm2_when_xtversion_names_wezterm_over_ssh,
         inline_image_is_sent_once_and_repainted_when_it_moves,
         inline_images_cost_nothing_while_idle_and_are_sent_once_each,
+        zoom_overlay_sends_one_picture_per_settled_view,
     ]
 }
 
@@ -535,4 +536,125 @@ echo; for i in $(seq 1 15); do echo "line $i"; sleep 0.05; done; echo done-scrol
     t.write(b"q");
     assert_eq!(t.wait_exit().code(), Some(0));
     assert_restored(&t.output(), mark, "Ctrl-b q after inline images");
+}
+
+/// Where the last picture before `end` was written: the cursor move right before its sequence
+/// (1-based row, column).
+fn last_picture_at(out: &[u8], end: usize) -> (u16, u16) {
+    let image = "\x1b]1337;File=";
+    let at = out[..end].windows(image.len()).rposition(|w| w == image.as_bytes()).expect("a picture");
+    let before = String::from_utf8_lossy(&out[at.saturating_sub(2000)..at]).into_owned();
+    // The last `CSI row;col H` (the payload itself starts with relative moves).
+    before
+        .split("\x1b[")
+        .filter_map(|p| {
+            let (r, rest) = p.split_once(';')?;
+            let c = rest.strip_suffix('H').or_else(|| rest.split_once('H').map(|(c, _)| c))?;
+            Some((r.parse().ok()?, c.parse().ok()?))
+        })
+        .last()
+        .expect("cursor move before the picture")
+}
+
+/// Wait until the TUI has written nothing for 400 ms.
+fn quiet(t: &PtyTui) {
+    let ok = poll(WAIT, || {
+        let n = t.len();
+        std::thread::sleep(Duration::from_millis(400));
+        t.len() == n
+    });
+    assert!(ok, "the TUI never stopped writing: {:?}", tail(&t.output()));
+}
+
+/// The zoom overlay on a real terminal (iTerm2 under WezTerm): a click on an inline picture opens
+/// it and sends it once; nothing is written while it is idle; a burst of wheel ticks sends one
+/// picture once the zoom settles (not one per tick); `b` (background) sends one; Esc closes it
+/// without clearing the screen and the inline picture comes back, sent once.
+fn zoom_overlay_sends_one_picture_per_settled_view() {
+    let e = E2e::new("term-zoom-overlay");
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 800, 400);
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(&e, "demo", crate::tui::DEMO_PLUGIN, &crate::tui::demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    let (_g, s) = e.group_new("pics", None, &["sh"]);
+    let marker = e.script(
+        "marker.sh",
+        r#"printf 'agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    let mut t = PtyTui::spawn(&e, &[("TERM_PROGRAM", "WezTerm")]);
+    t.wait_for("cell size query", |o| contains(o, "\x1b[16t") && contains(o, "\x1b[5n"));
+    t.write(b"\x1b[6;34;17t\x1b[0n");
+    t.ready();
+    let mark = t.len();
+    e.send(&s, &format!("clear; sh {marker} {} 6", png.display()));
+    let image = "\x1b]1337;File=";
+    t.wait_for("inline picture sent", |o| count_of(&o[mark..], image) >= 1);
+    // The task's card turns IDLE a moment after its output stops (a real change on screen).
+    t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
+    quiet(&t);
+    let (row, col) = last_picture_at(&t.output(), t.len());
+
+    // Click (press + release, SGR mouse) on the picture.
+    let clicked = t.len();
+    t.write(format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", col + 2, row + 1, col + 2, row + 1).as_bytes());
+    t.wait_for("overlay picture sent", |o| count_of(&o[clicked..], image) >= 1);
+    t.wait_for("overlay drawn", |o| contains(&o[clicked..], "Esc/q close · iterm2"));
+    quiet(&t);
+    let opened = count_of(&t.output()[clicked..], image);
+
+    let idle = t.len();
+    std::thread::sleep(Duration::from_millis(1000));
+    let idle_bytes = t.len() - idle;
+
+    // Six wheel ticks at once over the overlay's picture.
+    let (orow, ocol) = last_picture_at(&t.output(), t.len());
+    let wheel = t.len();
+    let ticks: String = (0..6).map(|_| format!("\x1b[<64;{};{}M", ocol + 3, orow + 2)).collect();
+    t.write(ticks.as_bytes());
+    t.wait_for("zoomed picture sent", |o| count_of(&o[wheel..], image) >= 1);
+    quiet(&t);
+    let o = t.output();
+    let zoom_sends = count_of(&o[wheel..], image);
+    let zoom_bytes = o.len() - wheel;
+    // "zoom 100%" became "zoom 381%" (1.25^6): only the changed cells are written.
+    assert!(contains(&o[wheel..], "381"), "zoom label: {:?}", tail(&o[wheel..]));
+
+    // `b`: next background, one picture.
+    let bg = t.len();
+    t.write(b"b");
+    t.wait_for("picture with a white background", |o| count_of(&o[bg..], image) >= 1);
+    quiet(&t);
+    let bg_sends = count_of(&t.output()[bg..], image);
+
+    // Esc: closed without a screen clear; the inline picture comes back once.
+    let closed = t.len();
+    t.write(b"\x1b");
+    t.wait_for("inline picture back", |o| count_of(&o[closed..], image) >= 1);
+    quiet(&t);
+    let o = t.output();
+    let after = &o[closed..];
+    eprintln!(
+        "[bytes] overlay: opened with {opened} send(s); idle 1 s: {idle_bytes} bytes; 6 wheel ticks: {zoom_sends} send(s), {zoom_bytes} bytes; background: {bg_sends} send(s); after Esc: {} send(s), {} clears",
+        count_of(after, image),
+        count_of(after, "\x1b[2J")
+    );
+    assert_eq!(opened, 1, "overlay picture sent once");
+    assert_eq!(idle_bytes, 0, "idle overlay wrote bytes: {:?}", String::from_utf8_lossy(&o[idle..idle + idle_bytes]));
+    assert_eq!(zoom_sends, 1, "one picture for a burst of wheel ticks");
+    assert_eq!(bg_sends, 1);
+    assert_eq!(count_of(after, image), 1, "inline picture sent once after closing");
+    assert_eq!(count_of(after, "\x1b[2J"), 0, "screen cleared on close");
+    assert!(!contains(after, "Esc/q close"), "overlay drawn after Esc");
+    // (The press focuses the pane like any click, which shows its cursor; the overlay hides it.)
+    let shown = rfind(&o[..closed], "\x1b[?25h").unwrap_or(0);
+    let hidden = rfind(&o[..closed], "\x1b[?25l").unwrap_or(0);
+    assert!(hidden > shown, "pane cursor shown over the overlay: {:?}", String::from_utf8_lossy(&o[shown.saturating_sub(300)..(shown + 300).min(closed)]));
+
+    let mark = t.len();
+    t.write(b"\x02");
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    assert_eq!(t.wait_exit().code(), Some(0));
+    assert_restored(&t.output(), mark, "Ctrl-b q after the overlay");
 }

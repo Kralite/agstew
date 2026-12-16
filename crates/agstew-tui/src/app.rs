@@ -30,8 +30,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::image_preview::{self, make_picker, ImageOverlay, PickerSource};
-use crate::inline::{decoration::DrawOutcome, InlineImages};
+use crate::image_preview::{self, make_picker, ImageOverlay, OverlayInput, OverlaySource, PickerSource};
+use crate::inline::{
+    decoration::{DrawOutcome, PictureHit},
+    InlineImages,
+};
 use crate::raw_image::RawImages;
 use crate::term;
 use ratatui::layout::Rect;
@@ -111,6 +114,10 @@ pub struct TuiApp {
     /// Draw again at this time even if nothing else changed (a moved picture settling, the
     /// notification center's ages).
     wake_at: Option<Instant>,
+    /// Inline pictures of the last frame (a click on one opens it in the overlay).
+    picture_hits: Vec<PictureHit>,
+    /// The left button went down on this picture (opened on release if no text was selected).
+    picture_press: Option<PictureHit>,
 }
 
 impl TuiApp {
@@ -221,6 +228,8 @@ impl TuiApp {
             raw_images: RawImages::default(),
             dirty: true,
             wake_at: None,
+            picture_hits: Vec::new(),
+            picture_press: None,
         })
     }
 
@@ -2874,6 +2883,9 @@ impl TuiApp {
                         return Ok(());
                     }
                     if rect_contains(pane.inner_rect, x, y) {
+                        // A click (no text selected by the time the button is released) on an
+                        // inline picture opens it in the overlay.
+                        self.picture_press = self.picture_hits.iter().find(|p| rect_contains(p.rect, x, y)).cloned();
                         self.focused_pane_task_id = Some(pane.task_id.clone());
                         self.selected_task_id = Some(pane.task_id.clone());
                         self.mode = InputMode::TerminalFocus;
@@ -2945,9 +2957,19 @@ impl TuiApp {
                 if self.resize_drag.take().is_some() {
                     return Ok(());
                 }
+                let pressed_picture = self.picture_press.take();
                 if let Some(ref mut sel) = self.selection {
                     if sel.dragging {
                         sel.dragging = false;
+                        if let Some(pic) = pressed_picture.filter(|p| !sel.is_non_empty() && rect_contains(p.rect, x, y)) {
+                            self.selection = None;
+                            self.open_image(OverlaySource {
+                                path: pic.path,
+                                transforms: pic.transform.into_iter().collect(),
+                                bg: pic.bg,
+                            });
+                            return Ok(());
+                        }
                         if sel.is_non_empty() && self.prefs.auto_copy_selection {
                             if let Some(screen) = self.screens.get(&sel.task_id) {
                                 let text = extract_selected_text(screen, sel);
@@ -3117,9 +3139,7 @@ impl TuiApp {
         }
         self.last_screen = Some(screen);
         if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
-            if let Some(id) = overlay.refit(picker, screen) {
-                self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
-            }
+            overlay.refit(picker, screen);
         }
         // The headless TUI has no terminal to ask: its picker can be made here. A real one is
         // made by `ensure_picker` before the frame's synchronized update starts.
@@ -3140,6 +3160,9 @@ impl TuiApp {
             // "3m ago" ages move on.
             self.wake_after(Instant::now() + Duration::from_secs(1));
         }
+        if let Some(at) = self.image_overlay.as_ref().and_then(ImageOverlay::next_wake) {
+            self.wake_after(at);
+        }
         Ok(())
     }
 
@@ -3151,9 +3174,10 @@ impl TuiApp {
     /// Whether the interactive loop must draw a frame now: something changed (input, daemon
     /// state, a picture prepared, …) or a timer is due.
     fn frame_due(&mut self, now: Instant) -> bool {
-        // Always polled: it takes the pictures the worker finished.
+        // Always polled: they take the pictures their workers finished.
         let pictures = self.inline.poll();
-        self.dirty || pictures || self.needs_full_redraw || self.wake_at.is_some_and(|t| now >= t)
+        let overlay = self.image_overlay.as_mut().is_some_and(|o| o.poll(now));
+        self.dirty || pictures || overlay || self.needs_full_redraw || self.wake_at.is_some_and(|t| now >= t)
     }
 
     /// The terminal was cleared outside a frame (resume, re-enter): draw everything again.
@@ -3173,7 +3197,11 @@ impl TuiApp {
         let mut after = String::new();
         let picker = self.picker.clone();
         let drawn = terminal.draw(|f| {
-            let view = self.render_view();
+            let mut view = self.render_view();
+            // Under the picture overlay no pane takes keys: no pane cursor blinking over it.
+            if overlay.is_some() && view.mode == InputMode::TerminalFocus {
+                view.mode = InputMode::Normal;
+            }
             new_hit = draw_workspace(f, &view);
             // Pictures are hidden under anything drawn over the panes.
             let mut occluders: Vec<Rect> = Vec::new();
@@ -3185,6 +3213,12 @@ impl TuiApp {
                 occluders.push(ind.rect);
             }
             outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref());
+            if let Some(o) = overlay.as_mut() {
+                // Headless (no frame loop): take what the worker finished before drawing.
+                if self.picker_source == PickerSource::Halfblocks {
+                    o.poll(Instant::now());
+                }
+            }
             let mut images = std::mem::take(&mut outcome.images);
             if let Some(o) = overlay.as_mut() {
                 images.extend(o.draw(f));
@@ -3199,6 +3233,7 @@ impl TuiApp {
             append_log(&self.socket_path, LogFileKind::Tui, "INFO", &line);
         }
         drawn?;
+        self.picture_hits = std::mem::take(&mut outcome.pictures);
         self.pending_raw_output.push_str(&after);
         if let Some(at) = outcome.wake_at {
             self.wake_after(at);
@@ -3211,6 +3246,9 @@ impl TuiApp {
     fn take_raw_output(&mut self) -> String {
         let mut out = std::mem::take(&mut self.pending_raw_output);
         out.push_str(&self.inline.take_raw_output());
+        for id in self.image_overlay.as_mut().map(ImageOverlay::take_kitty_deletes).unwrap_or_default() {
+            out.push_str(&image_preview::kitty_delete_sequence(id));
+        }
         out
     }
 
@@ -3223,7 +3261,8 @@ impl TuiApp {
         };
         let Some(show) = show.filter(|s| s.seq > seen) else { return };
         self.image_seen_seq = Some(show.seq);
-        self.open_image(PathBuf::from(show.path));
+        let transforms = self.inline.transforms();
+        self.open_image(OverlaySource { path: PathBuf::from(show.path), transforms, bg: None });
     }
 
     /// Make the image picker (asking a real terminal for its graphics protocol and cell size)
@@ -3266,8 +3305,8 @@ impl TuiApp {
         self.picker.insert(probe.picker)
     }
 
-    /// Show `path` in the overlay (replacing the one already open).
-    fn open_image(&mut self, path: PathBuf) {
+    /// Show `src` in the overlay (replacing the one already open).
+    fn open_image(&mut self, src: OverlaySource) {
         self.close_image();
         if self.picker.is_none() {
             self.make_picker();
@@ -3275,8 +3314,7 @@ impl TuiApp {
         let Some(picker) = self.picker.as_ref() else { return };
         let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
         let screen = self.last_screen.unwrap_or(Rect::new(0, 0, w, h));
-        let transforms = self.inline.transforms();
-        let overlay = ImageOverlay::open(picker, path, screen, &transforms);
+        let overlay = ImageOverlay::open(picker, src, screen);
         append_log(
             &self.socket_path,
             LogFileKind::Tui,
@@ -3294,7 +3332,7 @@ impl TuiApp {
     /// Close the overlay and wipe the image from the terminal.
     fn close_image(&mut self) {
         if let Some(o) = self.image_overlay.take() {
-            if let Some(id) = o.kitty_image_id() {
+            for id in o.kitty_image_ids() {
                 self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
             }
             // Its picture's rectangle is repainted from the next frame (no full clear).
@@ -3357,23 +3395,22 @@ impl TuiApp {
     async fn dispatch_event(&mut self, ev: Event) -> bool {
         // Any input may change the screen (hover, focus, a key): draw the next frame.
         self.dirty = true;
-        if self.image_overlay.is_some() {
-            match ev {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    if matches!(k.code, KeyCode::Esc | KeyCode::Char('q'))
-                        || (k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL)
-                    {
-                        self.close_image();
-                    }
-                    return false;
-                }
+        if let Some(overlay) = self.image_overlay.as_mut() {
+            // Every key and mouse event goes to the overlay while it is open (zoom, pan,
+            // background, close); paste and focus are swallowed.
+            let input = match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => overlay.on_key(k),
+                Event::Mouse(m) => overlay.on_mouse(m),
                 Event::Resize(_, _) => {
                     self.needs_full_redraw = true;
                     return true;
                 }
-                // Everything else (mouse, paste, focus) is swallowed while the preview is open.
-                _ => return false,
+                _ => OverlayInput::Handled,
+            };
+            if input == OverlayInput::Close {
+                self.close_image();
             }
+            return false;
         }
         match ev {
             Event::Key(k) => {
