@@ -79,6 +79,12 @@ impl InlineImages {
         out
     }
 
+    /// Take the pictures the worker finished preparing: `true` when the screen must be drawn
+    /// again to show them.
+    pub fn poll(&mut self) -> bool {
+        self.decorator.as_mut().is_some_and(ImageDecorator::poll)
+    }
+
     /// Log lines for the TUI log (how each picture was prepared, and how long it took).
     pub fn take_logs(&mut self) -> Vec<String> {
         self.decorator.as_mut().map(ImageDecorator::take_logs).unwrap_or_default()

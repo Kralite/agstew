@@ -26,6 +26,7 @@ pub fn tests() -> Vec<Test> {
         show_draws_the_image_with_kitty_and_deletes_it,
         show_picks_iterm2_when_xtversion_names_wezterm_over_ssh,
         inline_image_is_sent_once_and_repainted_when_it_moves,
+        inline_images_cost_nothing_while_idle_and_are_sent_once_each,
     ]
 }
 
@@ -279,7 +280,7 @@ fn sigtstp_restores_then_sigcont_reenters() {
 /// kitty graphics, `XTVERSION`, DA1, `CSI 16 t`, then `CSI 5 n`; answered here like a terminal
 /// would, `replies` before the cell size), the picture goes out once in `proto` inside the
 /// overlay, the TUI log says how the protocol was chosen (`why`), and Esc removes the picture
-/// (kitty: an explicit delete) and repaints the whole screen.
+/// (kitty: an explicit delete) by erasing and repainting its rectangle only (no full clear).
 fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], replies: &str, proto: &str, why: &str) {
     let kitty = proto == "kitty";
     let e = E2e::new(name);
@@ -309,12 +310,18 @@ fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], replies: &str, prot
 
     let closed = t.len();
     t.write(b"\x1b");
-    t.wait_for("screen repainted after Esc", |o| contains(&o[closed..], "\x1b[2J"));
+    // 140x40 screen: the overlay's image area is 110x30 cells at (15, 5); the 200x100 px picture
+    // (10x20 px cells) takes 20x5 cells, centered at (60, 17). Each of its rows is erased (ECH)
+    // and drawn again; the rest of the screen is only what changed.
+    t.wait_for("picture rectangle erased after Esc", |o| {
+        (18..23).all(|row| contains(&o[closed..], &format!("\x1b[{row};61H\x1b[20X")))
+    });
     if kitty {
         t.wait_for("kitty image deleted", |o| contains(&o[closed..], "\x1b_Ga=d,d=I,i="));
     }
     std::thread::sleep(Duration::from_millis(300));
     let after = &t.output()[closed..];
+    assert!(!contains(after, "\x1b[2J"), "screen cleared: {:?}", tail(after));
     assert!(!contains(after, "Esc/q close"), "overlay drawn again: {:?}", tail(after));
     assert!(!contains(after, image), "image sent again: {:?}", tail(after));
 
@@ -357,9 +364,9 @@ fn show_picks_iterm2_when_xtversion_names_wezterm_over_ssh() {
 /// enabled the TUI asks the terminal for its cell size when it starts, before any synchronized
 /// update (WezTerm holds its answers until such an update ends: asked inside one, the query
 /// timed out and fell back to 10x20 half blocks). The picture is sent at the real pixel size
-/// (Retina cells of 17x34 px), once while it stays in place; when the text scrolls, the frame
-/// clears the screen and sends it again at its new place, all inside one synchronized update
-/// (`?2026h` … `?2026l`).
+/// (Retina cells of 17x34 px), once while it stays in place; when the text scrolls, its old
+/// rectangle is erased and repainted (never the whole screen) and, once it has settled, it is sent
+/// again at its new place, inside a synchronized update (`?2026h` … `?2026l`).
 fn inline_image_is_sent_once_and_repainted_when_it_moves() {
     let e = E2e::new("term-inline-image");
     let png = e.project.join("pic.png");
@@ -404,16 +411,123 @@ fn inline_image_is_sent_once_and_repainted_when_it_moves() {
     let moved = t.len();
     e.send(&s, "echo one");
     t.wait_for("picture sent again after scrolling", |o| contains(&o[moved..], image));
+    std::thread::sleep(Duration::from_millis(500));
     let o = t.output();
     let after = &o[moved..];
-    let find = |n: &str| after.windows(n.len()).position(|w| w == n.as_bytes());
-    let clear = find("\x1b[2J").expect("screen cleared");
-    let img = clear
-        + after[clear..].windows(image.len()).position(|w| w == image.as_bytes()).expect("picture sent after the clear");
-    // The frame that found the move, the clear and the repaint are one synchronized update.
-    let sync = after[..clear].windows(8).rposition(|w| w == b"\x1b[?2026h").expect("inside a synchronized update");
-    assert!(!after[sync..img].windows(8).any(|w| w == b"\x1b[?2026l"), "update ended before the repaint");
+    assert!(!contains(after, "\x1b[2J"), "screen cleared on a move");
+    assert_eq!(count(after), 1, "sent once at its new place");
+    // Its old rectangle (8 cells wide) was erased before.
+    let img = find(after, image).unwrap();
+    assert!(contains(&after[..img], "X\x1b") && contains(&after[..img], "[8X"), "old rectangle not erased: {:?}", tail(&after[..img]));
+    // Sent inside a synchronized update.
+    let sync = after[..img].windows(8).rposition(|w| w == b"\x1b[?2026h").expect("inside a synchronized update");
+    assert!(!after[sync..img].windows(8).any(|w| w == b"\x1b[?2026l"), "update ended before the picture");
     assert!(after[img..].windows(8).any(|w| w == b"\x1b[?2026l"), "update never ended");
+
+    let mark = t.len();
+    t.write(b"\x02");
+    std::thread::sleep(Duration::from_millis(200));
+    t.write(b"q");
+    assert_eq!(t.wait_exit().code(), Some(0));
+    assert_restored(&t.output(), mark, "Ctrl-b q after inline images");
+}
+
+fn count_of(hay: &[u8], needle: &str) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle.as_bytes()).count()
+}
+
+/// Bytes written to the terminal with plugin pictures on screen (iTerm2 under WezTerm, two
+/// pictures in one pane): nothing at all while the screen is idle; a cell that changes after the
+/// pictures (row-major order) costs a few bytes, never the text after it or the pictures again;
+/// each picture goes out once, and when the pane scrolls continuously it is held back until it
+/// has been still for a moment, then sent once at its new place (no full-screen clear).
+fn inline_images_cost_nothing_while_idle_and_are_sent_once_each() {
+    let e = E2e::new("term-inline-bytes");
+    let png = e.project.join("pic.png");
+    crate::support::write_png(&png, 120, 60);
+    let log = e.root.join("transform.log");
+    let dir = crate::support::write_plugin(&e, "demo", crate::tui::DEMO_PLUGIN, &crate::tui::demo_helper(&png, &log));
+    e.ok(&["plugin", "install", dir.to_str().unwrap(), "--enable"]);
+    let (_g, s) = e.group_new("pics", None, &["sh"]);
+    let marker = e.script(
+        "marker.sh",
+        r#"printf 'agstew-img\n⟪agstew:img %s rows=%s⟫\n' "$1" "$2"; i=0; while [ "$i" -lt "$2" ]; do echo; i=$((i+1)); done; echo after"#,
+    );
+    let (go, go2, done) = (e.root.join("go"), e.root.join("go2"), e.root.join("done"));
+    // Two pictures, then (on `go`) a counter rewriting one cell on the last row, then (on `go2`)
+    // 15 lines 50 ms apart: the pictures scroll up for about a second.
+    let script = e.script(
+        "scene.sh",
+        &format!(
+            r#"seq 1 60; sh {marker} {png} 4; sh {marker} {png} 4
+while [ ! -e {go} ]; do sleep 0.05; done
+i=0; while [ "$i" -lt 10 ]; do printf '\r%s' "$i"; i=$((i+1)); sleep 0.1; done
+while [ ! -e {go2} ]; do sleep 0.05; done
+echo; for i in $(seq 1 15); do echo "line $i"; sleep 0.05; done; echo done-scrolling; touch {done}"#,
+            png = png.display(),
+            go = go.display(),
+            go2 = go2.display(),
+            done = done.display(),
+        ),
+    );
+    let mut t = PtyTui::spawn(&e, &[("TERM_PROGRAM", "WezTerm")]);
+    t.wait_for("cell size query", |o| contains(o, "\x1b[16t") && contains(o, "\x1b[5n"));
+    t.write(b"\x1b[6;34;17t\x1b[0n");
+    t.ready();
+    let mark = t.len();
+    e.send(&s, &format!("sh {script}"));
+    let image = "\x1b]1337;File=";
+    t.wait_for("both pictures sent", |o| count_of(&o[mark..], image) >= 2);
+    // The screen still changes for a while (the task's card turns `IDLE`): wait until it is still.
+    let quiet = poll(WAIT, || {
+        let n = t.len();
+        std::thread::sleep(Duration::from_millis(400));
+        t.len() == n
+    });
+    assert!(quiet, "the TUI never stopped writing: {:?}", tail(&t.output()));
+
+    // 1. Idle: nothing changes on screen, so nothing is written.
+    let idle = t.len();
+    std::thread::sleep(Duration::from_millis(1000));
+    let o = t.output();
+    let (idle_bytes, idle_images) = (o.len() - idle, count_of(&o[idle..], image));
+    let shown = count_of(&o[mark..], image);
+    eprintln!(
+        "[bytes] idle 1 s: {idle_bytes} bytes, {idle_images} picture sends; pictures sent until idle: {shown}; idle output: {:?}",
+        String::from_utf8_lossy(&o[idle..idle + idle_bytes.min(400)])
+    );
+
+    // 2. One cell after both pictures changes 10 times in a second.
+    let counting = t.len();
+    std::fs::write(&go, "").unwrap();
+    std::thread::sleep(Duration::from_millis(1400));
+    let o = t.output();
+    let (count_bytes, count_images) = (o.len() - counting, count_of(&o[counting..], image));
+    eprintln!("[bytes] one changing cell, 1.4 s: {count_bytes} bytes, {count_images} picture sends");
+
+    // 3. The pane scrolls for about a second; then the pictures settle at their new places.
+    let scrolling = t.len();
+    std::fs::write(&go2, "").unwrap();
+    // (Text is not matched in the output: only the cells that changed are written.)
+    assert!(poll(WAIT, || done.exists()), "the scene never finished");
+    std::thread::sleep(Duration::from_millis(60));
+    let done_at = t.len();
+    std::thread::sleep(Duration::from_millis(800));
+    let o = t.output();
+    let during = count_of(&o[scrolling..done_at], image);
+    let moved_images = count_of(&o[scrolling..], image);
+    let moved_bytes = o.len() - scrolling;
+    let clears = count_of(&o[scrolling..], "\x1b[2J");
+    eprintln!(
+        "[bytes] scrolling ~1 s + settle: {moved_bytes} bytes, {moved_images} picture sends ({during} while scrolling), {clears} screen clears"
+    );
+
+    assert_eq!(shown, 2, "each picture sent once");
+    assert!(idle_bytes == 0, "idle screen wrote {idle_bytes} bytes: {:?}", tail(&o[idle..idle + idle_bytes]));
+    assert_eq!(count_images, 0, "a changing cell re-sent a picture");
+    assert!(count_bytes < 1500, "a changing cell cost {count_bytes} bytes");
+    assert_eq!(moved_images, 2, "each moved picture is sent once, after it settled");
+    assert_eq!(clears, 0, "a moving picture cleared the screen");
 
     let mark = t.len();
     t.write(b"\x02");

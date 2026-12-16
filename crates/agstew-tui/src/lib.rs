@@ -6,6 +6,7 @@ pub mod image_load;
 pub mod image_preview;
 pub mod inline;
 pub mod keymap;
+pub mod raw_image;
 pub mod render;
 pub mod snapshot;
 pub mod term;

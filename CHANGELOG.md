@@ -2,6 +2,10 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## Unreleased
+
+- **Pictures no longer make the TUI laggy (over SSH especially)**: with an iTerm2 or sixel picture on screen (WezTerm, iTerm2, also over SSH), the TUI re-sent every cell after the picture, and any second picture in full, on each of its ~55 frames per second, and a picture that moved was sent twice per frame along with two full-screen repaints. Measured on a pty with two small pictures: 234 KB per second while nothing changed, 40 picture sends per second. Now pictures are written next to ratatui's cell buffer, each once while it stays in place; the TUI draws a frame only when something changed, so an idle screen writes nothing; a moving picture stays blank until it has been still for 120 ms and is then sent once, and the rectangle it left is erased and redrawn instead of the whole screen. Same measurement: 0 bytes while idle, about 500 bytes for a counter ticking for a second next to the pictures, 2 picture sends for a second of scrolling (was 70, plus 16 screen clears). Picture quality is unchanged. The `agstew show` overlay uses the same path, and closing it no longer clears the screen.
+
 ## 0.1.10
 
 _2026-12-16_

@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use crate::image_preview::{self, make_picker, ImageOverlay, PickerSource};
 use crate::inline::{decoration::DrawOutcome, InlineImages};
+use crate::raw_image::RawImages;
 use crate::term;
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
@@ -101,6 +102,15 @@ pub struct TuiApp {
     last_screen: Option<Rect>,
     /// Plugin `screen.match` rules and the pictures they put in panes (see [`crate::inline`]).
     inline: InlineImages,
+    /// iTerm2 / sixel pictures the terminal shows, written next to ratatui's buffer
+    /// (see [`crate::raw_image`]).
+    raw_images: RawImages,
+    /// Something on screen may have changed: the interactive loop draws a frame only then
+    /// (an idle screen writes nothing to the terminal).
+    dirty: bool,
+    /// Draw again at this time even if nothing else changed (a moved picture settling, the
+    /// notification center's ages).
+    wake_at: Option<Instant>,
 }
 
 impl TuiApp {
@@ -208,6 +218,9 @@ impl TuiApp {
             needs_full_redraw: false,
             last_screen: None,
             inline: InlineImages::default(),
+            raw_images: RawImages::default(),
+            dirty: true,
+            wake_at: None,
         })
     }
 
@@ -731,7 +744,10 @@ impl TuiApp {
             self.active_group_idx = 0;
             self.selected_task_id = None;
             self.focused_pane_task_id = None;
-            self.screens.clear();
+            if !self.screens.is_empty() {
+                self.screens.clear();
+                self.dirty = true;
+            }
             return Ok(());
         }
         if self.active_group_idx >= self.groups.len() {
@@ -802,13 +818,15 @@ impl TuiApp {
                 })
                 .await
             {
-                self.screens.clear();
-                for s in screens {
-                    self.screens.insert(s.task_id.clone(), s);
+                let fresh: HashMap<TaskId, ScreenSnapshot> = screens.into_iter().map(|s| (s.task_id.clone(), s)).collect();
+                if fresh != self.screens {
+                    self.screens = fresh;
+                    self.dirty = true;
                 }
             }
-        } else {
+        } else if !self.screens.is_empty() {
             self.screens.clear();
+            self.dirty = true;
         }
 
         Ok(())
@@ -3079,32 +3097,69 @@ impl TuiApp {
 
     /// Whether frames draw plugin pictures (the caller wraps them in a synchronized update).
     fn decorations_active(&self) -> bool {
-        self.inline.active()
+        self.inline.active() || self.image_overlay.is_some() || self.raw_images.showing()
     }
 
     /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
+    /// Pictures written next to the buffer (iTerm2, sixel) are queued in `pending_raw_output`,
+    /// for the caller to write right after the frame.
     fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
-        if std::mem::take(&mut self.needs_full_redraw) {
-            terminal.clear()?;
-        }
+        self.dirty = false;
+        self.wake_at = None;
         let size = terminal.size()?;
         let screen = Rect::new(0, 0, size.width, size.height);
+        if std::mem::take(&mut self.needs_full_redraw) {
+            terminal.clear()?;
+            self.raw_images.invalidate();
+        } else if self.last_screen.is_some_and(|s| s != screen) {
+            // ratatui clears the terminal when it sees the new size (in `draw`).
+            self.raw_images.invalidate();
+        }
         self.last_screen = Some(screen);
         if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
-            overlay.refit(picker, screen);
+            if let Some(id) = overlay.refit(picker, screen) {
+                self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
+            }
         }
         // The headless TUI has no terminal to ask: its picker can be made here. A real one is
         // made by `ensure_picker` before the frame's synchronized update starts.
         if self.picker_source == PickerSource::Halfblocks {
             self.ensure_picker();
         }
-        if self.draw_once(terminal, screen)?.needs_clear {
-            // A picture moved or went away: the terminal still shows it under cells ratatui
-            // thinks are unchanged, so repaint everything.
+        let before = self.pending_raw_output.len();
+        let outcome = self.draw_once(terminal, screen)?;
+        if outcome.needs_clear {
+            // The pictures were made for another cell size / protocol: start from a clean
+            // terminal (rare: font zoom, another display). What the first pass queued is void.
+            self.pending_raw_output.truncate(before);
             terminal.clear()?;
+            self.raw_images.invalidate();
             self.draw_once(terminal, screen)?;
         }
+        if matches!(self.modal, Some(PromptModal::Notifications(_))) {
+            // "3m ago" ages move on.
+            self.wake_after(Instant::now() + Duration::from_secs(1));
+        }
         Ok(())
+    }
+
+    /// Draw again at `at` at the latest.
+    fn wake_after(&mut self, at: Instant) {
+        self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
+    }
+
+    /// Whether the interactive loop must draw a frame now: something changed (input, daemon
+    /// state, a picture prepared, …) or a timer is due.
+    fn frame_due(&mut self, now: Instant) -> bool {
+        // Always polled: it takes the pictures the worker finished.
+        let pictures = self.inline.poll();
+        self.dirty || pictures || self.needs_full_redraw || self.wake_at.is_some_and(|t| now >= t)
+    }
+
+    /// The terminal was cleared outside a frame (resume, re-enter): draw everything again.
+    fn terminal_cleared(&mut self) {
+        self.raw_images.invalidate();
+        self.dirty = true;
     }
 
     fn draw_once<B: Backend>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
@@ -3114,6 +3169,8 @@ impl TuiApp {
         // image state and the inline pictures are updated by rendering.
         let mut overlay = self.image_overlay.take();
         let mut inline = std::mem::take(&mut self.inline);
+        let mut raw_images = std::mem::take(&mut self.raw_images);
+        let mut after = String::new();
         let picker = self.picker.clone();
         let drawn = terminal.draw(|f| {
             let view = self.render_view();
@@ -3128,16 +3185,24 @@ impl TuiApp {
                 occluders.push(ind.rect);
             }
             outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref());
+            let mut images = std::mem::take(&mut outcome.images);
             if let Some(o) = overlay.as_mut() {
-                o.draw(f);
+                images.extend(o.draw(f));
             }
+            // What goes out next to the buffer, once ratatui has written the frame's cells.
+            after = raw_images.finish(f.buffer_mut(), images).0;
         });
         self.image_overlay = overlay;
         self.inline = inline;
+        self.raw_images = raw_images;
         for line in self.inline.take_logs() {
             append_log(&self.socket_path, LogFileKind::Tui, "INFO", &line);
         }
         drawn?;
+        self.pending_raw_output.push_str(&after);
+        if let Some(at) = outcome.wake_at {
+            self.wake_after(at);
+        }
         self.last_hit = new_hit;
         Ok(outcome)
     }
@@ -3172,6 +3237,7 @@ impl TuiApp {
                 return;
             }
             self.make_picker();
+            self.dirty = true;
             return;
         }
         let Some(checked) = self.picker_tracks_window else { return };
@@ -3180,6 +3246,7 @@ impl TuiApp {
         let (Some(px), Some(picker)) = (image_preview::window_cell_px(), self.picker.as_mut()) else { return };
         if px != picker.font_size() {
             *picker = image_preview::picker_with(picker.protocol_type(), px);
+            self.dirty = true;
             append_log(
                 &self.socket_path,
                 LogFileKind::Tui,
@@ -3221,7 +3288,7 @@ impl TuiApp {
             ),
         );
         self.image_overlay = Some(overlay);
-        self.needs_full_redraw = true;
+        self.dirty = true;
     }
 
     /// Close the overlay and wipe the image from the terminal.
@@ -3230,12 +3297,50 @@ impl TuiApp {
             if let Some(id) = o.kitty_image_id() {
                 self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
             }
-            self.needs_full_redraw = true;
+            // Its picture's rectangle is repainted from the next frame (no full clear).
+            self.dirty = true;
         }
     }
 
     /// Refresh daemon state + screens, surfacing failures in the status bar instead of aborting.
     async fn refresh_logging_errors(&mut self) {
+        let before = self.view_fingerprint();
+        self.refresh_logging_errors_inner().await;
+        if self.view_fingerprint() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// A hash of everything a frame shows except the pane screens (compared where they are
+    /// fetched): a refresh that changed it marks the screen dirty.
+    fn view_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!(
+            "{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}",
+            self.groups,
+            self.active_group_idx,
+            self.selected_task_id,
+            self.focused_pane_task_id,
+            self.mode,
+            self.card_scroll_col,
+            self.session_page,
+            self.selection,
+            self.prefs,
+            self.modal,
+            self.context_menu,
+            self.status_notice,
+            self.drag_source,
+            self.drop_preview,
+            self.image_overlay.is_some(),
+            self.inline.rev,
+            self.inline.problems.len(),
+        )
+        .hash(&mut h);
+        h.finish()
+    }
+
+    async fn refresh_logging_errors_inner(&mut self) {
         if let Err(err) = self.refresh_state_and_screens().await {
             append_log(
                 &self.socket_path,
@@ -3250,6 +3355,8 @@ impl TuiApp {
     /// Route one terminal input event. Returns `true` when the caller should force a refresh
     /// on the next tick (e.g. after a terminal resize).
     async fn dispatch_event(&mut self, ev: Event) -> bool {
+        // Any input may change the screen (hover, focus, a key): draw the next frame.
+        self.dirty = true;
         if self.image_overlay.is_some() {
             match ev {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
@@ -3395,6 +3502,7 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
                 term::suspend();
                 term::enter()?;
                 terminal.clear()?;
+                app.terminal_cleared();
                 last_refresh = Instant::now() - tick_rate;
             }
             Some(sig) => {
@@ -3406,6 +3514,7 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
         if term::take_needs_reenter() {
             term::enter()?;
             terminal.clear()?;
+            app.terminal_cleared();
         }
 
         if last_refresh.elapsed() >= tick_rate {
@@ -3413,30 +3522,34 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
             last_refresh = Instant::now();
         }
 
-        // With plugin pictures on screen the frame (and a repaint it may need) is one
-        // synchronized update, so a picture that moves never flickers through a cleared screen.
         // Ask the terminal (once) before the synchronized update below: it would not answer
         // inside one.
         app.ensure_picker();
-        let sync = app.decorations_active();
-        let mut raw = app.take_raw_output();
-        if sync {
-            raw.insert_str(0, SYNC_BEGIN);
-        }
-        if !raw.is_empty() {
-            use std::io::Write as _;
-            terminal.backend_mut().write_all(raw.as_bytes())?;
-            std::io::Write::flush(terminal.backend_mut())?;
-        }
-        app.draw_frame(&mut terminal)?;
-        let raw = app.take_raw_output();
-        if sync || !raw.is_empty() {
-            use std::io::Write as _;
-            terminal.backend_mut().write_all(raw.as_bytes())?;
+        // Only draw when something may have changed (input, daemon state, a picture ready, a
+        // timer): an idle screen writes nothing.
+        if app.frame_due(Instant::now()) {
+            // With plugin pictures on screen the frame and the pictures written after it are
+            // one synchronized update, so nothing flickers through half-drawn.
+            let sync = app.decorations_active();
+            let mut raw = app.take_raw_output();
             if sync {
-                terminal.backend_mut().write_all(SYNC_END.as_bytes())?;
+                raw.insert_str(0, SYNC_BEGIN);
             }
-            std::io::Write::flush(terminal.backend_mut())?;
+            if !raw.is_empty() {
+                use std::io::Write as _;
+                terminal.backend_mut().write_all(raw.as_bytes())?;
+                std::io::Write::flush(terminal.backend_mut())?;
+            }
+            app.draw_frame(&mut terminal)?;
+            let raw = app.take_raw_output();
+            if sync || !raw.is_empty() {
+                use std::io::Write as _;
+                terminal.backend_mut().write_all(raw.as_bytes())?;
+                if sync {
+                    terminal.backend_mut().write_all(SYNC_END.as_bytes())?;
+                }
+                std::io::Write::flush(terminal.backend_mut())?;
+            }
         }
 
         if event::poll(Duration::from_millis(16))? && app.dispatch_event(event::read()?).await {

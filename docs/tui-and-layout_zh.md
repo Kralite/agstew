@@ -146,7 +146,7 @@ add-zsh-hook precmd _mouse_reporting_off
 
 ### 图片预览（`agstew show`）
 
-子窗格无法显示图片：它们的输出经虚拟屏幕再由 TUI 重绘，内联图片转义序列（iTerm2、kitty、sixel）会被丢弃，且子窗格 PTY 不报告像素尺寸（`wezterm imgcat` 会提示 "no size information"）。在任意子窗格运行 `agstew show <文件>`，daemon 会让每个已连接的 TUI 弹出预览：居中覆盖层（约占屏幕 80%），标题为文件名，图片按比例缩放适配（不会放大，经插件转换的文件例外，例如 SVG：按覆盖层像素尺寸渲染），底部显示 `Esc/q close · <协议>`。打开期间 `Esc`、`q` 或 `Ctrl-C` 关闭，其余按键和点击都被忽略；关闭时显式删除 kitty 图片并整屏重绘（同时清掉 iTerm2 / sixel 的像素）。终端窗口尺寸变化时重新适配。
+子窗格无法显示图片：它们的输出经虚拟屏幕再由 TUI 重绘，内联图片转义序列（iTerm2、kitty、sixel）会被丢弃，且子窗格 PTY 不报告像素尺寸（`wezterm imgcat` 会提示 "no size information"）。在任意子窗格运行 `agstew show <文件>`，daemon 会让每个已连接的 TUI 弹出预览：居中覆盖层（约占屏幕 80%），标题为文件名，图片按比例缩放适配（不会放大，经插件转换的文件例外，例如 SVG：按覆盖层像素尺寸渲染），底部显示 `Esc/q close · <协议>`。打开期间 `Esc`、`q` 或 `Ctrl-C` 关闭，其余按键和点击都被忽略；关闭时显式删除 kitty 图片，并擦除图片所在的矩形（包括 iTerm2 / sixel 的像素），然后只重画这个矩形和覆盖层遮住的部分，屏幕其余部分不会重发。终端窗口尺寸变化时重新适配。
 
 - 格式：agstew 自己解码 `.png` 和 `.jpg`/`.jpeg`。其他格式要经过已启用插件的 `transform` helper（[插件](./plugins_zh.md)）：inline-image 插件把 `.svg`/`.svgz`（系统字体，含中文）、`.gif`、`.webp` 渲染成 PNG。没有这样的插件时，命令行会拒绝该文件并给出提示。
 - 图形协议（`ratatui-image`）在启用了插件的 TUI 启动时确定（否则在第一次显示图片时），且在任何同步更新之外，向终端发一次查询（kitty 图形协议、`XTVERSION`、DA1、字符格像素尺寸 `CSI 16 t`，以 `CSI 5 n` 结尾）：TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks` 优先；其次 `TERM_PROGRAM` 为 WezTerm / iTerm.app 等（tmux 内则看外层终端的环境变量）→ iTerm2；再次看终端 `XTVERSION` 回复中的名字：WezTerm / iTerm2 / mintty 等 → iTerm2（覆盖经 SSH 使用 WezTerm 的情况：SSH 不转发 `TERM_PROGRAM`，而 WezTerm 会应答 kitty 图形查询却不支持 kitty 的 Unicode 占位符）；然后 kitty 图形应答 → kitty，DA1 回复中有 sixel → sixel；2 秒内无应答则回退为 unicode 半块字符。TUI 日志记录所选协议及原因，例如 `image protocol iterm2 (XTVERSION WezTerm 20240203-…), cell 17x33 px (CSI 16t)`。字符格像素尺寸：`CSI 16 t`（设备像素），否则取窗口像素尺寸，再否则 16×32；`AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可强制指定。
@@ -154,4 +154,6 @@ add-zsh-hook precmd _mouse_reporting_off
 
 ### 窗格内嵌图片（插件）
 
-装了声明 `[[screen.match]]`、动作为 `image` 的插件（例如 inline-image）后，TUI 会扫描每个窗格的可见文字寻找标记，把图片画在每个标记下方的占位行上（空白或只含 `⠀`；比要求的少时按实际行数缩小），并跟随文字滚动；占位区域被窗格边缘截断，或被弹窗、菜单、拖拽、预览层遮住时不画；图片移动或消失时，这一帧在一次同步更新中整屏重画。终端的图形协议在第一个标记出现时探测。规则、标记格式和局限见 [插件](./plugins_zh.md#动作-image属于-screenmatch)。
+装了声明 `[[screen.match]]`、动作为 `image` 的插件（例如 inline-image）后，TUI 会扫描每个窗格的可见文字寻找标记，把图片画在每个标记下方的占位行上（空白或只含 `⠀`；比要求的少时按实际行数缩小），并跟随文字滚动；占位区域被窗格边缘截断，或被弹窗、菜单、拖拽、预览层遮住时不画。图片移动期间（窗格持续输出、滚动），其区域保持空白，不发送任何图片数据；在同一位置停留 120 ms 后按原画质发送一次，它离开的矩形被擦除并重画（从不整屏重画）。终端的图形协议在第一个标记出现时探测。
+
+**发往终端的数据**（经 SSH 时尤其重要）：只有屏幕内容可能变化时 TUI 才绘制一帧（输入、窗格输出、daemon 状态、图片准备完成、定时器，例如等待稳定的图片或通知中心里的时间）；屏幕静止时不向终端写任何字节。iTerm2 或 sixel 图片在帧之后单独写出，不经过 ratatui 的单元格缓冲区，并且只在终端上还没有它时才发送：首次显示、移动后稳定、文件 / 尺寸 / 底色改变、清屏或改变窗口尺寸之后，或被其他内容覆盖之后。其他位置的文字变化只发送变化的单元格，不会重发图片或其后的文字。kitty 图片只传输一次，用占位字符绘制；半块字符就是普通单元格。不会为了节省带宽而降低图片画质。规则、标记格式和局限见 [插件](./plugins_zh.md#动作-image属于-screenmatch)。

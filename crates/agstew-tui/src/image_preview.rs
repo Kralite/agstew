@@ -17,7 +17,9 @@
 //! of an enabled plugin (`inline-image`), asked for the pixel size of the overlay
 //! ([`crate::image_load`]).
 
-use crate::{image_detect, image_load};
+use crate::image_detect;
+use crate::inline::decoration::{self, Prepared};
+use crate::raw_image::{self, RawImage};
 use agstew_proto::TransformSpec;
 use ratatui::{
     layout::{Alignment, Rect},
@@ -26,12 +28,14 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
 };
-use ratatui_image::{
-    picker::{Picker, ProtocolType},
-    protocol::{StatefulProtocol, StatefulProtocolType},
-    FilterType, Resize, StatefulImage,
-};
+use ratatui_image::picker::{Picker, ProtocolType};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Kitty image ids of the overlay (apart from the inline pictures').
+static NEXT_KITTY_ID: AtomicU32 = AtomicU32::new(0x00A7_0000);
+/// Each prepared overlay picture gets its own id ([`RawImage::id`]).
+static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
 
 /// Environment variable that forces a graphics protocol.
 pub const ENV_IMAGE_PROTOCOL: &str = "AGSTEW_IMAGE_PROTOCOL";
@@ -176,10 +180,14 @@ pub fn protocol_name(p: ProtocolType) -> &'static str {
 pub struct ImageOverlay {
     pub path: PathBuf,
     pub title: String,
-    /// The decoded image (or why it could not be shown).
-    state: std::result::Result<StatefulProtocol, String>,
-    /// Pixel box a transformed image was made for (made again when the overlay changes size).
-    transformed_box: Option<(u32, u32)>,
+    /// The picture fitted to the overlay (or why it could not be shown), drawn like an inline
+    /// picture: iTerm2 / sixel next to ratatui's buffer, sent once ([`crate::raw_image`]).
+    state: std::result::Result<Prepared, String>,
+    /// Cells of the image area it was prepared for (prepared again when the overlay changes size).
+    prepared_for: (u16, u16),
+    /// Id of the prepared picture.
+    picture: u64,
+    kitty_id: Option<u32>,
     transforms: Vec<TransformSpec>,
     pub protocol: ProtocolType,
 }
@@ -201,14 +209,6 @@ fn inner_rect(area: Rect) -> Rect {
     Block::default().borders(Borders::ALL).inner(overlay_rect(area))
 }
 
-fn pixel_box(picker: &Picker, inner: Rect) -> (u32, u32) {
-    let (fw, fh) = picker.font_size();
-    (
-        (inner.width as u32 * fw as u32).max(1),
-        (inner.height as u32 * fh as u32).max(1),
-    )
-}
-
 impl ImageOverlay {
     /// Load `path` for a screen of `screen` cells.
     pub fn open(picker: &Picker, path: PathBuf, screen: Rect, transforms: &[TransformSpec]) -> Self {
@@ -220,7 +220,9 @@ impl ImageOverlay {
             path,
             title,
             state: Err(String::new()),
-            transformed_box: None,
+            prepared_for: (0, 0),
+            picture: 0,
+            kitty_id: None,
             transforms: transforms.to_vec(),
             protocol: picker.protocol_type(),
         };
@@ -228,33 +230,37 @@ impl ImageOverlay {
         me
     }
 
-    fn load(&mut self, picker: &Picker, screen: Rect) {
-        let px = pixel_box(picker, inner_rect(screen));
-        self.transformed_box = image_load::pick_transform(&self.path, &self.transforms).map(|_| px);
-        self.state = image_load::load(&self.path, &self.transforms, px)
-            .map(|img| picker.new_resize_protocol(img))
-            .map_err(|e| format!("{e:#}"));
+    /// Prepare the picture for the image area of `screen` (the transform, when there is one, is
+    /// asked for the area's real pixel size); returns the kitty image to delete, if any.
+    fn load(&mut self, picker: &Picker, screen: Rect) -> Option<u32> {
+        let inner = inner_rect(screen);
+        let cells = (inner.width.max(1), inner.height.max(1));
+        let old = self.kitty_id.take();
+        self.kitty_id = (picker.protocol_type() == ProtocolType::Kitty).then(|| NEXT_KITTY_ID.fetch_add(1, Ordering::Relaxed));
+        self.prepared_for = cells;
+        self.picture = NEXT_PICTURE.fetch_add(1, Ordering::Relaxed);
+        self.state = decoration::prepare(picker, &self.path, &self.transforms, None, cells, self.kitty_id).map(|(p, _)| p);
+        old
     }
 
-    /// Transform the image again when the overlay's pixel box changed (terminal resize).
-    pub fn refit(&mut self, picker: &Picker, screen: Rect) {
-        if let Some(old) = self.transformed_box {
-            if old != pixel_box(picker, inner_rect(screen)) {
-                self.load(picker, screen);
-            }
+    /// Prepare the picture again when the overlay changed size (terminal resize); returns the
+    /// kitty image to delete, if any.
+    pub fn refit(&mut self, picker: &Picker, screen: Rect) -> Option<u32> {
+        let inner = inner_rect(screen);
+        if (inner.width.max(1), inner.height.max(1)) != self.prepared_for {
+            return self.load(picker, screen);
         }
+        None
     }
 
     /// The kitty image id to delete when the overlay closes.
     pub fn kitty_image_id(&self) -> Option<u32> {
-        match self.state.as_ref().ok()?.protocol_type() {
-            StatefulProtocolType::Kitty(k) => Some(k.unique_id),
-            _ => None,
-        }
+        self.kitty_id
     }
 
-    /// Draw the overlay on top of whatever the frame already holds.
-    pub fn draw(&mut self, f: &mut Frame<'_>) {
+    /// Draw the overlay on top of whatever the frame already holds; returns its picture when it
+    /// is written next to the buffer (or tracked: kitty).
+    pub fn draw(&mut self, f: &mut Frame<'_>) -> Option<RawImage> {
         let outer = overlay_rect(f.area());
         f.render_widget(Clear, outer);
         let title = format!(" {} ", self.title);
@@ -267,23 +273,23 @@ impl ImageOverlay {
             .title_bottom(Line::from(hint).alignment(Alignment::Right));
         let inner = block.inner(outer);
         f.render_widget(block, outer);
-        match self.state.as_mut() {
-            Ok(proto) => {
-                let resize = Resize::Fit(Some(FilterType::CatmullRom));
-                let size = proto.size_for(resize.clone(), inner);
+        match &self.state {
+            Ok(prep) => {
+                let size = prep.area;
                 let area = Rect {
                     x: inner.x + inner.width.saturating_sub(size.width) / 2,
                     y: inner.y + inner.height.saturating_sub(size.height) / 2,
                     width: size.width.min(inner.width),
                     height: size.height.min(inner.height),
                 };
-                f.render_stateful_widget(StatefulImage::default().resize(resize), area, proto);
+                prep.draw(f, area, raw_image::id_of(&("overlay", self.picture)))
             }
             Err(msg) => {
                 let p = Paragraph::new(format!("Cannot show {}:\n{msg}", self.path.display()))
                     .style(Style::default().fg(Color::Red))
                     .wrap(ratatui::widgets::Wrap { trim: false });
                 f.render_widget(p, inner);
+                None
             }
         }
     }
