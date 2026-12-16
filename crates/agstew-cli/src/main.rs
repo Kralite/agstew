@@ -133,11 +133,15 @@ enabled plugin with a `transform` for it (the inline-image plugin renders .svg .
 to PNG, SVG with the system fonts, CJK included); without one the file is refused.
 
 Graphics protocol: detected by the TUI when it starts with plugins enabled (else when the first
-image is shown): iTerm2 for TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak
-it), otherwise the terminal is asked (kitty graphics, sixel); unicode half blocks when nothing
-answers. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
+image is shown), with one query to the terminal (kitty graphics, XTVERSION, sixel in DA1, cell
+size; up to 2 s): iTerm2 for TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak
+it), else iTerm2 when the terminal's XTVERSION reply names one of them (WezTerm reached over SSH,
+which does not forward TERM_PROGRAM), else kitty or sixel when the terminal answers for it;
+unicode half blocks when nothing answers. The TUI log (~/.agstew/logs/tui.log) says which rule
+chose it. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
 size, else 16x32. In the TUI's environment, AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks
-forces a protocol and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell size.
+forces a protocol (it wins over detection) and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell
+size.
 
 Examples:
   agstew show diagram.svg

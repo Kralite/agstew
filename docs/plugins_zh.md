@@ -74,7 +74,7 @@ about = "打印标记块"
 - 图片跟随文字：窗格滚动（新输出、回看历史）时，标记移动，图片画到新位置。占位区域被窗格上沿或下沿截断时整张不画（不画半张），被弹窗、菜单、拖拽或 `agstew show` 预览层遮住时也不画。
 - 只显示本地文件，不发任何网络请求。文件不存在、格式不支持或 transform 失败时，在区域第一行显示一行红色角标 `⚠ <plugin>: <原因>`，不画图（标记依然隐藏）。
 
-绘制方式（本体侧，`agstew-tui/src/inline/`）：匹配器（`matcher.rs`）只负责把窗格文字变成 `ScreenHit { area, cover, picture, action }`；装饰层（`decoration.rs`）负责清空屏幕矩形并在里面画图，对标记一无所知。图片使用 TUI 的图形协议（`ratatui-image`：WezTerm / iTerm 用 iTerm2，终端有应答时用 kitty 或 sixel，否则用 unicode 半块字符）和字符格像素尺寸（`CSI 16 t` 的应答，否则窗口像素尺寸，否则 16×32），在启用了插件的 TUI 启动时、任何同步更新之前探测一次（终端会把应答压到同步更新结束后才发）。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 和 `AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可覆盖探测结果；TUI 日志（`~/.agstew/logs/tui.log`）记录探测结果，以及每张图各步骤的耗时（transform、解码、缩放、编码）。每张图按（文件、mtime、格数、底色）在工作线程上准备一次，编码结果会缓存（按最近最少使用淘汰；kitty 图片只在显示期间保留）。图片下方的单元格标记为 *skip*，图片不动时 ratatui 不会覆盖它；图片移动或消失时，这一帧在一次同步更新（`CSI ? 2026 h/l`，支持的终端不会闪烁）里清屏并整屏重画，kitty 图片会被显式删除。
+绘制方式（本体侧，`agstew-tui/src/inline/`）：匹配器（`matcher.rs`）只负责把窗格文字变成 `ScreenHit { area, cover, picture, action }`；装饰层（`decoration.rs`）负责清空屏幕矩形并在里面画图，对标记一无所知。图片使用 TUI 的图形协议（`ratatui-image`：WezTerm / iTerm 用 iTerm2，依据 `TERM_PROGRAM`，经 SSH 时依据终端的 `XTVERSION` 回复；终端有应答时用 kitty 或 sixel；否则用 unicode 半块字符；见 [TUI 与布局](./tui-and-layout_zh.md)）和字符格像素尺寸（`CSI 16 t` 的应答，否则窗口像素尺寸，否则 16×32），在启用了插件的 TUI 启动时、任何同步更新之前探测一次（终端会把应答压到同步更新结束后才发）。TUI 环境中的 `AGSTEW_IMAGE_PROTOCOL` 和 `AGSTEW_IMAGE_CELL_PX=<W>x<H>` 可覆盖探测结果；TUI 日志（`~/.agstew/logs/tui.log`）记录探测结果，以及每张图各步骤的耗时（transform、解码、缩放、编码）。每张图按（文件、mtime、格数、底色）在工作线程上准备一次，编码结果会缓存（按最近最少使用淘汰；kitty 图片只在显示期间保留）。图片下方的单元格标记为 *skip*，图片不动时 ratatui 不会覆盖它；图片移动或消失时，这一帧在一次同步更新（`CSI ? 2026 h/l`，支持的终端不会闪烁）里清屏并整屏重画，kitty 图片会被显式删除。
 
 ## 4. `transform`：helper 调用约定
 

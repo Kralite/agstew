@@ -3,11 +3,13 @@
 //! Child panes cannot show images: their output goes through a vt100 screen and is redrawn by
 //! ratatui, so inline-image escape sequences are dropped, and their PTYs report no pixel size.
 //! The TUI therefore draws the picture itself, on the outer terminal, with
-//! [`ratatui_image`]: the graphics protocol and the font's pixel size come from
-//! [`Picker::from_query_stdio`] when the TUI starts (environment first: `TERM_PROGRAM=WezTerm` /
-//! `iTerm.app` → iTerm2, tmux; then terminal queries: kitty graphics, sixel in DA1, `CSI 16 t`
-//! cell size in device pixels, HiDPI included; the window's pixel size next; else
-//! [`DEFAULT_CELL_PX`]), falling back to unicode half blocks when nothing answers.
+//! [`ratatui_image`]. The graphics protocol and the font's pixel size are found once, when the
+//! TUI starts, by [`crate::image_detect`]: one query to the terminal (kitty graphics,
+//! `XTVERSION`, sixel in DA1, `CSI 16 t` cell size in device pixels, HiDPI included), then the
+//! protocol from the environment (`TERM_PROGRAM=WezTerm` / `iTerm.app` → iTerm2, tmux), else
+//! from the terminal's `XTVERSION` name (WezTerm & co. → iTerm2, also over SSH), else from its
+//! replies (kitty, sixel), else unicode half blocks. The cell size: `CSI 16 t`, else the window's
+//! pixel size, else [`DEFAULT_CELL_PX`].
 //! `AGSTEW_IMAGE_PROTOCOL` (`kitty` / `iterm2` / `sixel` / `halfblocks`) overrides the protocol,
 //! `AGSTEW_IMAGE_CELL_PX` (`WxH`) the cell size.
 //!
@@ -15,7 +17,7 @@
 //! of an enabled plugin (`inline-image`), asked for the pixel size of the overlay
 //! ([`crate::image_load`]).
 
-use crate::image_load;
+use crate::{image_detect, image_load};
 use agstew_proto::TransformSpec;
 use ratatui::{
     layout::{Alignment, Rect},
@@ -55,6 +57,9 @@ pub enum PickerSource {
 /// A picker and how it was found (logged by the TUI).
 pub struct PickerProbe {
     pub picker: Picker,
+    /// How the protocol was chosen (`AGSTEW_IMAGE_PROTOCOL`, `TERM_PROGRAM=WezTerm`,
+    /// `XTVERSION WezTerm …`, `kitty graphics reply`, …).
+    pub protocol_source: String,
     /// Where the cell size came from: `AGSTEW_IMAGE_CELL_PX`, `CSI 16t`, `TIOCGWINSZ`,
     /// `default`, `halfblocks`.
     pub cell_source: &'static str,
@@ -66,8 +71,9 @@ impl PickerProbe {
     pub fn describe(&self) -> String {
         let (w, h) = self.picker.font_size();
         format!(
-            "image protocol {}, cell {w}x{h} px ({}), terminal asked in {:.1} ms",
+            "image protocol {} ({}), cell {w}x{h} px ({}), terminal asked in {:.1} ms",
             protocol_name(self.picker.protocol_type()),
+            self.protocol_source,
             self.cell_source,
             self.elapsed.as_secs_f64() * 1000.0
         )
@@ -128,26 +134,33 @@ fn forced_protocol() -> Option<ProtocolType> {
     }
 }
 
-/// Build the picker: query the terminal (or not), resolve the cell size, then apply
-/// `AGSTEW_IMAGE_PROTOCOL` / `AGSTEW_IMAGE_CELL_PX`.
+/// Build the picker: query the terminal (or not), choose the protocol
+/// ([`image_detect::decide`]: `AGSTEW_IMAGE_PROTOCOL` first) and resolve the cell size
+/// (`AGSTEW_IMAGE_CELL_PX` first).
 pub fn make_picker(source: PickerSource) -> PickerProbe {
-    let env_cell = std::env::var(ENV_IMAGE_CELL_PX).ok();
+    let env = |k: &str| std::env::var(k).ok();
+    let env_cell = env(ENV_IMAGE_CELL_PX);
     let t0 = std::time::Instant::now();
-    let (protocol, queried, window, fallback) = match source {
+    let (protocol, protocol_source, queried, window, fallback) = match source {
         PickerSource::Query => {
-            let q = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-            let queried = q.capabilities().iter().find_map(|c| match c {
-                ratatui_image::picker::Capability::CellSize(Some(px)) => Some(*px),
-                _ => None,
-            });
-            (q.protocol_type(), queried, window_cell_px(), (DEFAULT_CELL_PX, "default"))
+            let replies = image_detect::query_terminal(image_detect::is_tmux(&env));
+            let (protocol, why) =
+                image_detect::decide(forced_protocol(), image_detect::env_protocol(&env), replies.as_ref());
+            let queried = replies.and_then(|r| r.cell);
+            (protocol, why, queried, window_cell_px(), (DEFAULT_CELL_PX, "default"))
         }
-        PickerSource::Halfblocks => (ProtocolType::Halfblocks, None, None, (HALFBLOCKS_CELL_PX, "halfblocks")),
+        PickerSource::Halfblocks => {
+            let (protocol, why) = match forced_protocol() {
+                Some(p) => (p, ENV_IMAGE_PROTOCOL.to_string()),
+                None => (ProtocolType::Halfblocks, "headless".to_string()),
+            };
+            (protocol, why, None, None, (HALFBLOCKS_CELL_PX, "halfblocks"))
+        }
     };
     let elapsed = t0.elapsed();
     let (cell, cell_source) = resolve_cell_px(env_cell.as_deref(), queried, window, fallback);
-    let picker = picker_with(forced_protocol().unwrap_or(protocol), cell);
-    PickerProbe { picker, cell_source, elapsed }
+    let picker = picker_with(protocol, cell);
+    PickerProbe { picker, protocol_source, cell_source, elapsed }
 }
 
 pub fn protocol_name(p: ProtocolType) -> &'static str {

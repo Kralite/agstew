@@ -24,6 +24,7 @@ pub fn tests() -> Vec<Test> {
         sigtstp_restores_then_sigcont_reenters,
         show_draws_the_image_with_iterm2_under_wezterm_and_clears_it,
         show_draws_the_image_with_kitty_and_deletes_it,
+        show_picks_iterm2_when_xtversion_names_wezterm_over_ssh,
         inline_image_is_sent_once_and_repainted_when_it_moves,
     ]
 }
@@ -274,10 +275,13 @@ fn sigtstp_restores_then_sigcont_reenters() {
     assert_restored(&t.output(), mark, "Ctrl-b q after SIGCONT");
 }
 
-/// `agstew show` on the real TUI: the terminal is asked for its cell size (answered here like a
-/// terminal would), the picture goes out once in the expected protocol inside the overlay, and
-/// Esc removes it (kitty: an explicit delete) and repaints the whole screen.
-fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], kitty: bool) {
+/// `agstew show` on the real TUI: the terminal is asked for its cell size and name (one query:
+/// kitty graphics, `XTVERSION`, DA1, `CSI 16 t`, then `CSI 5 n`; answered here like a terminal
+/// would, `replies` before the cell size), the picture goes out once in `proto` inside the
+/// overlay, the TUI log says how the protocol was chosen (`why`), and Esc removes the picture
+/// (kitty: an explicit delete) and repaints the whole screen.
+fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], replies: &str, proto: &str, why: &str) {
+    let kitty = proto == "kitty";
     let e = E2e::new(name);
     crate::support::write_png(&e.project.join("diagram.png"), 200, 100);
     let mut t = PtyTui::start_with(&e, env);
@@ -285,15 +289,16 @@ fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], kitty: bool) {
     let out = e.ok(&["show", "diagram.png"]);
     assert!(out.contains("diagram.png"), "{out}");
     t.wait_for("cell size query", |o| contains(&o[mark..], "\x1b[16t") && contains(&o[mark..], "\x1b[5n"));
-    let mut answer = String::from("\x1b[6;20;10t");
-    if kitty {
-        answer.push_str("\x1b_Gi=31;OK\x1b\\");
-    }
-    answer.push_str("\x1b[0n");
-    t.write(answer.as_bytes());
+    let o = t.output();
+    let q = &o[mark..];
+    let at = |n: &str| q.windows(n.len()).position(|w| w == n.as_bytes());
+    assert!(at("\x1b[>q").is_some_and(|x| x < at("\x1b[5n").unwrap()), "XTVERSION not asked: {:?}", tail(q));
+    t.write(format!("{replies}\x1b[6;20;10t\x1b[0n").as_bytes());
     let image = if kitty { "\x1b_Gq=2,i=" } else { "\x1b]1337;File=" };
     t.wait_for("image sent", |o| contains(&o[mark..], image));
-    let proto = if kitty { "kitty" } else { "iterm2" };
+    let tui_log = std::fs::read_to_string(e.home.join(".agstew/logs/tui.log")).unwrap_or_default();
+    let line = format!("image protocol {proto} ({why}), cell 10x20 px (CSI 16t)");
+    assert!(tui_log.contains(&line), "{line} not in {tui_log}");
     t.wait_for("overlay drawn", |o| {
         contains(&o[mark..], "diagram.png") && contains(&o[mark..], &format!("Esc/q close · {proto}"))
     });
@@ -322,11 +327,30 @@ fn show_on_a_real_terminal(name: &str, env: &[(&str, &str)], kitty: bool) {
 }
 
 fn show_draws_the_image_with_iterm2_under_wezterm_and_clears_it() {
-    show_on_a_real_terminal("term-show-iterm2", &[("TERM_PROGRAM", "WezTerm")], false);
+    show_on_a_real_terminal("term-show-iterm2", &[("TERM_PROGRAM", "WezTerm")], "", "iterm2", "TERM_PROGRAM=WezTerm");
 }
 
 fn show_draws_the_image_with_kitty_and_deletes_it() {
-    show_on_a_real_terminal("term-show-kitty", &[], true);
+    show_on_a_real_terminal(
+        "term-show-kitty",
+        &[],
+        "\x1b_Gi=31;OK\x1b\\\x1bP>|kitty(0.35.2)\x1b\\",
+        "kitty",
+        "kitty graphics reply, XTVERSION kitty(0.35.2)",
+    );
+}
+
+/// WezTerm reached over SSH: no `TERM_PROGRAM` in the environment, and WezTerm answers the kitty
+/// graphics query, but it does not draw kitty's Unicode placeholders (red boxes instead of the
+/// picture). Its `XTVERSION` name picks iTerm2.
+fn show_picks_iterm2_when_xtversion_names_wezterm_over_ssh() {
+    show_on_a_real_terminal(
+        "term-show-wezterm-ssh",
+        &[],
+        "\x1b_Gi=31;OK\x1b\\\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\\x1b[?65;4;6;18;22c",
+        "iterm2",
+        "XTVERSION WezTerm 20240203-110809-5046fc22",
+    );
 }
 
 /// A plugin marker in a pane on the real TUI (iTerm2 protocol under WezTerm): with a plugin
@@ -374,7 +398,7 @@ fn inline_image_is_sent_once_and_repainted_when_it_moves() {
         "terminal asked more than once"
     );
     let tui_log = std::fs::read_to_string(e.home.join(".agstew/logs/tui.log")).unwrap_or_default();
-    assert!(tui_log.contains("image protocol iterm2, cell 17x34 px (CSI 16t)"), "{tui_log}");
+    assert!(tui_log.contains("image protocol iterm2 (TERM_PROGRAM=WezTerm), cell 17x34 px (CSI 16t)"), "{tui_log}");
     assert!(tui_log.contains("inline image pic.png in "), "{tui_log}");
 
     let moved = t.len();
