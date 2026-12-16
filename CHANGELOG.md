@@ -2,6 +2,16 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## 0.1.10
+
+_2026-12-16_
+
+No change to `agstew` itself: the binary behaves exactly like 0.1.9. This release exercises the fixed release workflow.
+
+- **Releases always ship `dist-manifest.json`**: the release workflow now copies the manifest it just wrote (and any asset a lagging artifact listing missed) into the release itself. 0.1.9 was published without `dist-manifest.json` because GitHub's artifact listing had not caught up with the upload made seconds before.
+- **Every release is checked after publishing**: `scripts/release-macos.sh verify vX.Y.Z` (13 assets, matching checksums, archive contents, binary versions, installer, `agstew update` from the previous release) is now a required step on both release paths.
+- **A flaky end-to-end test is fixed**: the reboot shell test now waits for the saved screen history before simulating the crash, and uses sleep durations unique to the test process. Tests only.
+
 ## 0.1.9
 
 _2026-12-16_
