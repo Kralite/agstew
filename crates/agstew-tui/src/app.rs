@@ -128,6 +128,9 @@ pub struct TuiApp {
     /// that makes them unknown (clear, resize, resume).
     prev_base: Option<Buffer>,
     prev_shown: Option<Buffer>,
+    /// The plugin rules (`plugins_rev`) the last frame was drawn with: a picture the terminal
+    /// keeps showing without a placement does not outlive a change of rules.
+    drawn_rules_rev: Option<u64>,
     /// When the user last scrolled a pane with the wheel (a picture that moved because of it
     /// settles sooner, see [`crate::inline::decoration::settle_for`]).
     user_scroll_at: Option<Instant>,
@@ -264,6 +267,7 @@ impl TuiApp {
             scroll_regions: false,
             prev_base: None,
             prev_shown: None,
+            drawn_rules_rev: None,
             user_scroll_at: None,
         })
     }
@@ -3303,9 +3307,8 @@ impl TuiApp {
             // reports a picture whose placeholder runs out of the pane, or lays it out again when
             // the row above its marker leaves (see `FrameMotion::remnants`).
             let mut remnants: Vec<raw_image::RawImage> = Vec::new();
-            if let (Some(b), Some(prev), true) =
-                (base.as_ref(), self.prev_base.as_ref().filter(|p| p.area == screen), inline.has_rules())
-            {
+            let same_rules = inline.has_rules() && inline.rev == self.drawn_rules_rev;
+            if let (Some(b), Some(prev), true) = (base.as_ref(), self.prev_base.as_ref().filter(|p| p.area == screen), same_rules) {
                 remnants = raw_images
                     .raw()
                     .filter(|g| {
@@ -3345,6 +3348,7 @@ impl TuiApp {
             Ok(after)
         })();
         self.image_overlay = overlay;
+        self.drawn_rules_rev = inline.rev;
         self.inline = inline;
         self.raw_images = raw_images;
         for line in self.inline.take_logs() {
