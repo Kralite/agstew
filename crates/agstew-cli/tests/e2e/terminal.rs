@@ -12,7 +12,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn tests() -> Vec<Test> {
     crate::e2e_tests![
@@ -60,6 +60,8 @@ struct PtyTui {
     child: Child,
     master: File,
     out: Arc<Mutex<Vec<u8>>>,
+    /// When each read from the pty arrived: (length of `out` after it, time).
+    reads: Arc<Mutex<Vec<(usize, Instant)>>>,
 }
 
 impl PtyTui {
@@ -111,7 +113,8 @@ impl PtyTui {
         }
         let child = cmd.spawn().expect("spawn agstew tui on a pty");
         let out = Arc::new(Mutex::new(Vec::new()));
-        let (sink, mut reader) = (out.clone(), master.try_clone().unwrap());
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let (sink, mut reader, times) = (out.clone(), master.try_clone().unwrap(), reads.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             // EIO once the last slave fd is closed ends the loop.
@@ -119,10 +122,12 @@ impl PtyTui {
                 if n == 0 {
                     break;
                 }
-                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                let mut o = sink.lock().unwrap();
+                o.extend_from_slice(&buf[..n]);
+                times.lock().unwrap().push((o.len(), Instant::now()));
             }
         });
-        PtyTui { child, master, out }
+        PtyTui { child, master, out, reads }
     }
 
     /// Wait for the alternate screen and the first frame.
@@ -523,6 +528,11 @@ echo; for i in $(seq 1 15); do echo "line $i"; sleep 0.05; done; echo done-scrol
 
     // 3. The pane scrolls for about a second; then the pictures settle at their new places.
     let scrolling = t.len();
+    let pane = {
+        let sc = screen_of(&t.output());
+        let p = sc.pictures().into_iter().next().expect("a picture before scrolling");
+        pane_rows(&sc, p.x as u16, p.y as u16)
+    };
     std::fs::write(&go2, "").unwrap();
     // (Text is not matched in the output: only the cells that changed are written.)
     assert!(poll(WAIT, || done.exists()), "the scene never finished");
@@ -535,15 +545,22 @@ echo; for i in $(seq 1 15); do echo "line $i"; sleep 0.05; done; echo done-scrol
     let moved_bytes = o.len() - scrolling;
     let clears = count_of(&o[scrolling..], "\x1b[2J");
     let scrolls = count_of(&o[scrolling..], "\x1b[?69h");
+    let paused = pauses(&t, scrolling, pane, STREAM_STILL);
     eprintln!(
-        "[bytes] scrolling ~1 s + settle: {moved_bytes} bytes, {moved_images} picture sends ({during} while scrolling), {clears} screen clears, {scrolls} region scrolls"
+        "[bytes] scrolling ~1 s + settle: {moved_bytes} bytes, {moved_images} picture sends ({during} while scrolling), {clears} screen clears, {scrolls} region scrolls; pauses >= {STREAM_STILL:?}: {paused:?}"
     );
 
     assert_eq!(shown, 2, "each picture sent once");
     assert!(idle_bytes == 0, "idle screen wrote {idle_bytes} bytes: {:?}", tail(&o[idle..idle + idle_bytes]));
     assert_eq!(count_images, 0, "a changing cell re-sent a picture");
     assert!(count_bytes < 1500, "a changing cell cost {count_bytes} bytes");
-    assert_eq!(moved_images, 0, "a picture the terminal scrolled is sent again");
+    // Strict while the lines came at their pace; a pause long enough to settle (a slow machine)
+    // lets a moved picture be sent where it is, at most once per pause per picture.
+    if paused.is_empty() {
+        assert_eq!(moved_images, 0, "a picture the terminal scrolled is sent again");
+    } else {
+        assert!(moved_images <= 2 * paused.len(), "{moved_images} picture sends with {} pauses: {paused:?}", paused.len());
+    }
     assert!(scrolls >= 5, "the terminal scrolled the pane only {scrolls} times");
     assert_margins_reset(&o, "two pictures");
     assert_eq!(clears, 0, "a moving picture cleared the screen");
@@ -582,6 +599,39 @@ fn quiet(t: &PtyTui) {
         t.len() == n
     });
     assert!(ok, "the TUI never stopped writing: {:?}", tail(&t.output()));
+}
+
+/// A pause in pane output at least this long lets a moved picture settle and be sent where it
+/// is (`inline::decoration::SETTLE`, 120 ms, for streamed output), a little less for slack.
+const STREAM_STILL: Duration = Duration::from_millis(100);
+/// The same after the user's wheel (`inline::decoration::USER_SETTLE`, 55 ms).
+const WHEEL_STILL: Duration = Duration::from_millis(45);
+
+/// The pauses of at least `min` in what the TUI wrote from `from` until the rows `[top, bottom)`
+/// first showed the text they show now: the times a picture moving with that text could settle
+/// on the way (by design it is then sent where it is). A send counted against such a pause
+/// happens on a machine too slow to keep the scene's pace (a shell loop with `sleep 0.05`
+/// printing a line every 250 ms, the TUI drawing every 250 ms on a loaded CI runner); with no
+/// such pause the scene ran at its pace and the strict expectation holds.
+fn pauses(t: &PtyTui, from: usize, (top, bottom): (u16, u16), min: Duration) -> Vec<Duration> {
+    let o = t.output();
+    let rows = |sc: &crate::support::vt::Screen| sc.text()[top as usize..bottom as usize].to_vec();
+    let last = rows(&screen_of(&o));
+    let mut sc = screen_of(&o[..from]);
+    let mut end = from;
+    while rows(&sc) != last {
+        let Some(i) = find(&o[end..], "\x1b[?2026l") else {
+            end = o.len();
+            break;
+        };
+        sc.feed(&o[end..end + i + 8]);
+        end += i + 8;
+    }
+    // The reads after `from`, up to the one that brought the end of that frame.
+    let all = t.reads.lock().unwrap();
+    let upto = all.iter().position(|(n, _)| *n >= end).map_or(all.len(), |i| i + 1);
+    let reads: Vec<Instant> = all[..upto].iter().filter(|(n, _)| *n > from).map(|r| r.1).collect();
+    reads.windows(2).map(|w| w[1] - w[0]).filter(|d| *d >= min).collect()
 }
 
 /// The zoom overlay on a real terminal (iTerm2 under WezTerm): a click on an inline picture opens
@@ -815,15 +865,34 @@ fn streaming_pane_scrolls_its_picture_in_the_terminal_over_ssh() {
         t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
         quiet(&t);
         let streaming = t.len();
+        let pane = {
+            let sc = screen_of(&t.output());
+            let p = sc.pictures().into_iter().next().expect("a picture before streaming");
+            pane_rows(&sc, p.x as u16, p.y as u16)
+        };
         std::fs::write(&go, "").unwrap();
         assert!(poll(WAIT, || done.exists()), "the scene never finished");
         quiet(&t);
         let o = t.output();
         let (bytes, sends, scrolls) = (o.len() - streaming, count_of(&o[streaming..], IMAGE), count_of(&o[streaming..], "\x1b[?69h"));
-        eprintln!("[bytes] {label}: 20 streamed lines under a picture: {bytes} bytes, {sends} picture sends, {scrolls} region scrolls");
+        let paused = pauses(&t, streaming, pane, STREAM_STILL);
+        eprintln!(
+            "[bytes] {label}: 20 streamed lines under a picture: {bytes} bytes, {sends} picture sends, {scrolls} region scrolls; pauses >= {STREAM_STILL:?}: {paused:?}"
+        );
         results.push((bytes, sends, scrolls));
         assert_margins_reset(&o, label);
-        if env.is_empty() {
+        if env.is_empty() && !paused.is_empty() {
+            // A machine too slow for the scene's pace: the picture settled during a pause and was
+            // sent where it was (by design), at most once per pause; frames stay consistent.
+            assert!(sends <= paused.len(), "{sends} picture sends with {} pauses: {paused:?}", paused.len());
+            let mut sc = screen_of(&o[..streaming]);
+            let mut at = streaming;
+            while let Some(end) = find(&o[at..], "\x1b[?2026l") {
+                sc.feed(&o[at..at + end + 8]);
+                at += end + 8;
+                assert!(sc.pictures().iter().all(|p| p.consistent), "torn picture: {:?}", sc.pictures());
+            }
+        } else if env.is_empty() {
             assert_eq!(sends, 0, "picture sent again while the pane streamed");
             assert!(scrolls >= 3, "the terminal scrolled the region only {scrolls} times");
             assert!(contains(&o[streaming..], "S\x1b[1;140s"), "scrolled up (SU)");
@@ -1035,12 +1104,25 @@ fn other_terminals_keep_holding_and_sending_moved_pictures() {
     t.wait_for("task idle", |o| contains(&o[mark..], "IDLE"));
     quiet(&t);
     let moved = t.len();
+    let pane = {
+        let sc = screen_of(&t.output());
+        let p = sc.pictures().into_iter().next().expect("a picture before streaming");
+        pane_rows(&sc, p.x as u16, p.y as u16)
+    };
     e.send(&s, "for i in $(seq 1 8); do echo \"streamed line $i\"; sleep 0.05; done");
     t.wait_for("picture sent again after it settled", |o| contains(&o[moved..], IMAGE));
     quiet(&t);
     let o = t.output();
     assert_eq!(count_of(&o, "\x1b[?69h"), 0, "scroll margins used on an unknown terminal");
-    assert_eq!(count_of(&o[moved..], IMAGE), 1, "sent once after it settled");
+    // Once it settled; a pause long enough to settle while the lines came (a slow machine) lets
+    // it be sent at that place too, at most once per pause.
+    let (sends, paused) = (count_of(&o[moved..], IMAGE), pauses(&t, moved, pane, STREAM_STILL));
+    eprintln!("[bytes] iTerm.app: 8 streamed lines: {sends} picture sends; pauses >= {STREAM_STILL:?}: {paused:?}");
+    if paused.is_empty() {
+        assert_eq!(sends, 1, "sent once after it settled");
+    } else {
+        assert!((1..=1 + paused.len()).contains(&sends), "{sends} picture sends with {} pauses: {paused:?}", paused.len());
+    }
     assert_screen_matches_a_full_redraw(&t, "iTerm.app");
     let mark = t.len();
     t.write(b"\x02");
@@ -1628,9 +1710,12 @@ fn fullscreen_agent_picture_cut_under_its_header_stays_after_a_small_scroll() {
     assert_pictures_follow_the_text(&sc, area, &blocks, true, "whole again");
     // (Once, or a few times when a frame read in parts showed it whole at an in-between place
     // for longer than a wheel's settle time.)
+    // A pause after a tick longer than the wheel's settle time (a slow machine) lets it be sent
+    // at that in-between place too, at most once per pause.
     let sends = count_of(&t.output()[before..], IMAGE);
-    eprintln!("[fs] whole again: {sends} picture send(s)");
-    assert!((1..=3).contains(&sends), "sent {sends} times");
+    let paused = pauses(&t, before, (top, bottom), WHEEL_STILL);
+    eprintln!("[fs] whole again: {sends} picture send(s); pauses >= {WHEEL_STILL:?}: {paused:?}");
+    assert!((1..=3 + paused.len()).contains(&sends), "sent {sends} times with {} pauses: {paused:?}", paused.len());
     let a = assert_screen_matches_a_full_redraw(&t, "whole again");
     assert_pictures_follow_the_text(&a, area, &blocks, true, "whole again, full redraw");
 }
