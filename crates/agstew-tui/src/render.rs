@@ -7,7 +7,7 @@ use agstew_proto::{
     TermColor, WorkGroupInfo, CELL_BOLD, CELL_INVERSE, CELL_ITALIC, CELL_UNDERLINE,
 };
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
@@ -856,6 +856,8 @@ pub struct PaneHitBox {
 
 #[derive(Debug, Default, Clone)]
 pub struct HitMap {
+    /// Where the frame shows the terminal cursor (a focused pane's), if anywhere.
+    pub cursor: Option<Position>,
     pub tab_rects: Vec<(usize, Rect)>,
     pub new_tab_rect: Option<Rect>,
     pub keybindings_btn_rect: Option<Rect>,
@@ -1926,7 +1928,9 @@ fn render_lower_sessions(
                 let pane_sel = view
                     .selection
                     .filter(|sel| sel.task_id == slot.task_id && sel.is_non_empty());
-                render_vt100_screen(frame, pane_inner, scr, is_live_input, pane_sel);
+                if let Some(at) = render_vt100_screen(frame, pane_inner, scr, is_live_input, pane_sel) {
+                    hit.cursor = Some(at);
+                }
             }
         }
     }
@@ -2019,9 +2023,9 @@ fn render_vt100_screen(
     screen: &ScreenSnapshot,
     show_cursor: bool,
     selection: Option<&PaneSelection>,
-) {
+) -> Option<Position> {
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return None;
     }
     let max_rows = (rect.height as usize).min(screen.lines.len());
     let mut lines = Vec::with_capacity(max_rows);
@@ -2080,8 +2084,11 @@ fn render_vt100_screen(
         && screen.cursor_row < rect.height
         && screen.cursor_col < rect.width
     {
-        frame.set_cursor_position((rect.x + screen.cursor_col, rect.y + screen.cursor_row));
+        let at = Position { x: rect.x + screen.cursor_col, y: rect.y + screen.cursor_row };
+        frame.set_cursor_position(at);
+        return Some(at);
     }
+    None
 }
 
 fn run_to_style(run: &agstew_proto::ScreenRun) -> Style {
@@ -2501,6 +2508,13 @@ fn keybindings_lines() -> Vec<Line<'static>> {
         row("Drag border", "Resize columns / split panes"),
         row("Drag in terminal", "Select text (auto-copies)"),
         row("Cmd+C / C-S-c", "Copy selection (or Right-click)"),
+        Line::from(""),
+        head("Pictures (plugins, agstew show)"),
+        row("Click a picture", "Open it large (drag in it still selects text)"),
+        row("Wheel / + - / 0", "Zoom around the pointer / fit again"),
+        row("Drag / Arrows", "Pan the zoomed picture"),
+        row("b  or  click a button", "Background: transparent / white / black"),
+        row("Esc / q / click ✕ or outside", "Close the picture"),
         Line::from(""),
         Line::from(Span::styled(
             "Esc, ? or Enter to close",
@@ -3813,11 +3827,74 @@ pub fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
         && y < r.y.saturating_add(r.height)
 }
 
+/// The WorkGroup tab a press at `x, y` means, with room for a finger: besides the tab's own
+/// cells, the one-cell gap right after it and the row just below the bar (the Tasks box's top
+/// border, where nothing else can be clicked) count. A touch screen (Termius, Blink) reports a
+/// tap at the cell under the finger's centre, often a row too low or between two tabs, and the
+/// bar is a single row at the screen's top edge.
+pub fn group_tab_at(hit: &HitMap, x: u16, y: u16) -> Option<usize> {
+    if let Some(&(idx, _)) = hit.tab_rects.iter().find(|(_, r)| rect_contains(*r, x, y)) {
+        return Some(idx);
+    }
+    let below_bar = |r: Rect| {
+        hit.upper_zone_rect.height > 0 && y == hit.upper_zone_rect.y && y == r.y.saturating_add(r.height)
+    };
+    hit.tab_rects
+        .iter()
+        .find(|(_, r)| {
+            let touch = Rect { width: r.width.saturating_add(1), ..*r };
+            rect_contains(touch, x, r.y) && (rect_contains(touch, x, y) || below_bar(*r))
+        })
+        .map(|&(idx, _)| idx)
+}
+
 #[cfg(test)]
 static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    /// The bar as the renderer lays it out: ` agstew ` then ` 1:main ` / ` 2:dev ` with a gap
+    /// cell after each, `[+]`, and the Tasks box starting on the next row.
+    fn group_bar() -> HitMap {
+        HitMap {
+            tab_rects: vec![(0, Rect::new(9, 0, 8, 1)), (1, Rect::new(18, 0, 7, 1))],
+            new_tab_rect: Some(Rect::new(26, 0, 5, 1)),
+            upper_zone_rect: Rect::new(0, 1, 80, 9),
+            ..HitMap::default()
+        }
+    }
+
+    #[test]
+    fn group_tab_at_takes_the_tab_its_gap_and_the_row_below() {
+        let hit = group_bar();
+        // The tab's own cells.
+        assert_eq!(group_tab_at(&hit, 9, 0), Some(0));
+        assert_eq!(group_tab_at(&hit, 16, 0), Some(0));
+        assert_eq!(group_tab_at(&hit, 18, 0), Some(1));
+        // The gap cell after a tab belongs to it (between two tabs, and before `[+]`).
+        assert_eq!(group_tab_at(&hit, 17, 0), Some(0));
+        assert_eq!(group_tab_at(&hit, 25, 0), Some(1));
+        // A finger a row too low: the Tasks box border under a tab.
+        assert_eq!(group_tab_at(&hit, 12, 1), Some(0));
+        assert_eq!(group_tab_at(&hit, 17, 1), Some(0));
+        assert_eq!(group_tab_at(&hit, 20, 1), Some(1));
+    }
+
+    #[test]
+    fn group_tab_at_leaves_everything_else_alone() {
+        let hit = group_bar();
+        // The brand, `[+]` and the empty bar right of it.
+        assert_eq!(group_tab_at(&hit, 3, 0), None);
+        assert_eq!(group_tab_at(&hit, 27, 0), None);
+        assert_eq!(group_tab_at(&hit, 60, 0), None);
+        // Two rows down is a card, never a tab; nor is the border away from the tabs.
+        assert_eq!(group_tab_at(&hit, 12, 2), None);
+        assert_eq!(group_tab_at(&hit, 3, 1), None);
+        assert_eq!(group_tab_at(&hit, 40, 1), None);
+        // No Tasks box under the bar (no WorkGroup): no row below.
+        let bare = HitMap { upper_zone_rect: Rect::default(), ..group_bar() };
+        assert_eq!(group_tab_at(&bare, 12, 1), None);
+    }
     use super::*;
     use agstew_proto::{CardGridLayout, PaneSlot, SessionColumn};
     use ratatui::{backend::TestBackend, Terminal};

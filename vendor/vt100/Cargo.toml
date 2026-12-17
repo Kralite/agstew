@@ -1,0 +1,22 @@
+# vt100 0.15.2 (https://github.com/doy/vt100-rust, MIT), vendored with one fix, see PATCHED.md.
+[package]
+edition = "2021"
+name = "vt100"
+version = "0.15.2"
+authors = ["Jesse Luehrs <doy@tozt.net>"]
+description = "Library for parsing terminal data"
+homepage = "https://github.com/doy/vt100-rust"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/doy/vt100-rust"
+publish = false
+
+[dependencies]
+itoa = "1.0.5"
+log = "0.4.17"
+unicode-width = "0.1.10"
+vte = "0.11.0"
+
+# The published code as it is (one call deprecated since; not ours to rewrite).
+[lints.rust]
+deprecated = "allow"

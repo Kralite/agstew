@@ -8,9 +8,10 @@ members = [
     "crates/agstew-cli",
     "plugins/inline-image",
 ]
+exclude = ["vendor/vt100"]
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Kralite/agstew"
@@ -32,6 +33,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 ratatui-image = { version = "9.0", default-features = false, features = ["crossterm"] }
 resvg = "0.51"
 regex-lite = "0.1"
+# Already in the tree through `image` and `ratatui-image`: our own lossless iTerm2 payload.
+png = "0.18"
+base64-simd = "0.8"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 agstew-proto = { path = "crates/agstew-proto" }
@@ -43,3 +47,7 @@ agstew-tui = { path = "crates/agstew-tui" }
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# vt100 0.15.2 with its scrollback-offset overflow fixed (see vendor/vt100/PATCHED.md).
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }

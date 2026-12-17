@@ -124,7 +124,11 @@ enum ShotFormat {
 const SHOW_AFTER_HELP: &str = "\
 Panes cannot display images themselves (their output goes through a virtual screen), so the
 TUI draws the picture on the outer terminal: a centered overlay (about 80% of the screen) titled
-with the file name, the image scaled to fit. Esc or q closes it; the screen is restored.
+with the file name, the image scaled to fit. In it: the mouse wheel (two-finger scroll) or + / -
+zoom around the pointer (up to 1600%, 0 fits again), a drag or the arrow keys pan, and the
+buttons (or b) put the picture over a transparent / white / black background. Esc, q, the close
+button or a click outside the overlay closes it. A click on a picture a plugin draws in a pane
+opens the same overlay.
 
 Run it in any pane (or any shell that reaches the daemon through $AGSTEW_SOCKET): every attached
 TUI opens the preview. It never starts a daemon: without one it says so, and a daemon it may not
@@ -133,11 +137,18 @@ enabled plugin with a `transform` for it (the inline-image plugin renders .svg .
 to PNG, SVG with the system fonts, CJK included); without one the file is refused.
 
 Graphics protocol: detected by the TUI when it starts with plugins enabled (else when the first
-image is shown): iTerm2 for TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak
-it), otherwise the terminal is asked (kitty graphics, sixel); unicode half blocks when nothing
-answers. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
+image is shown), with one query to the terminal (kitty graphics, XTVERSION, sixel in DA1, cell
+size; up to 2 s): iTerm2 for TERM_PROGRAM=WezTerm / iTerm.app (and other terminals known to speak
+it), else iTerm2 when the terminal's XTVERSION reply names one of them (WezTerm reached over SSH,
+which does not forward TERM_PROGRAM), else kitty or sixel when the terminal answers for it;
+unicode half blocks when nothing answers. The TUI log (~/.agstew/logs/tui.log) says which rule
+chose it. The cell size in pixels comes from the terminal (CSI 16 t), else the window's pixel
 size, else 16x32. In the TUI's environment, AGSTEW_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblocks
-forces a protocol and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell size.
+forces a protocol (it wins over detection) and AGSTEW_IMAGE_CELL_PX=<W>x<H> (e.g. 17x34) a cell
+size. When text scrolls under an iTerm2 / sixel picture, WezTerm (by TERM_PROGRAM or its XTVERSION
+name) is asked to scroll that pane's rectangle itself, so the picture moves with the text and is not
+sent again; elsewhere a moving picture is hidden and sent again once it is still.
+AGSTEW_IMAGE_SCROLL=1|0 turns that on or off for any terminal; the TUI log says which applies.
 
 Examples:
   agstew show diagram.svg
@@ -1876,7 +1887,7 @@ async fn async_main() -> Result<()> {
                 .await?
             {
                 RpcResponse::Ok => println!(
-                    "Showing {} in the attached agstew TUI (Esc or q closes it).",
+                    "Showing {} in the attached agstew TUI (wheel / + - zoom, drag pans, Esc or q closes it).",
                     path.display()
                 ),
                 RpcResponse::Error { message } => bail!(message),

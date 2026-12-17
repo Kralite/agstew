@@ -2,7 +2,7 @@ use crate::clipboard::{copy_to_system_clipboard, extract_selected_text, PaneSele
 use crate::keymap::encode_key_to_pty;
 use crate::text_input::TextInput;
 use crate::render::{
-    card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, rect_contains, ConfirmCloseTarget, ContextAction,
+    card_flow, compute_drop_preview, set_theme, th, THEMES, compute_layout_drop, page_position, draw_workspace, group_tab_at, rect_contains, ConfirmCloseTarget, ContextAction,
     ContextMenu, ContextMenuItem, WorktreeClose, DragSource, DropPreview, HitMap, InputMode, NotifPanel, PromptModal,
     ResizeHandle, ResizeKind, RestorePanel,
     RenderView, UiPreferences, AGENT_CHOICES,
@@ -22,7 +22,8 @@ use crossterm::{
     },
 };
 use ratatui::{
-    backend::{Backend, CrosstermBackend},
+    backend::{Backend, CrosstermBackend, TestBackend},
+    buffer::Buffer,
     Terminal,
 };
 use std::collections::HashMap;
@@ -30,8 +31,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::image_preview::{self, make_picker, ImageOverlay, PickerSource};
-use crate::inline::{decoration::DrawOutcome, InlineImages};
+use crate::image_preview::{self, make_picker, ImageOverlay, OverlayInput, OverlaySource, PickerSource};
+use crate::inline::{
+    decoration::{DrawOutcome, FrameMotion, PictureHit},
+    InlineImages,
+};
+use crate::raw_image::{self, Proof, RawImages, Relocation};
+use crate::scroll_region::{self, Shift};
 use crate::term;
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
@@ -101,6 +107,57 @@ pub struct TuiApp {
     last_screen: Option<Rect>,
     /// Plugin `screen.match` rules and the pictures they put in panes (see [`crate::inline`]).
     inline: InlineImages,
+    /// iTerm2 / sixel pictures the terminal shows, written next to ratatui's buffer
+    /// (see [`crate::raw_image`]).
+    raw_images: RawImages,
+    /// Something on screen may have changed: the interactive loop draws a frame only then
+    /// (an idle screen writes nothing to the terminal).
+    dirty: bool,
+    /// Draw again at this time even if nothing else changed (a moved picture settling, the
+    /// notification center's ages).
+    wake_at: Option<Instant>,
+    /// Inline pictures of the last frame (a click on one opens it in the overlay).
+    picture_hits: Vec<PictureHit>,
+    /// The left button went down on this picture (opened on release if no text was selected).
+    picture_press: Option<PictureHit>,
+    /// The left button is down (a press was seen and its release not yet).
+    left_down: bool,
+    /// The left-button release being handled came without a press (see `track_left_button`).
+    release_without_press: bool,
+    /// When a click / tap on a WorkGroup tab last showed a group (see `TAB_AFTER_TAB_TAP`).
+    group_tab_tapped_at: Option<Instant>,
+    /// The terminal moves pictures with the text when a region scrolls, and pictures are
+    /// written next to the buffer (see [`crate::scroll_region`]).
+    scroll_regions: bool,
+    /// While [`Self::scroll_regions`]: the last frame's cells before pictures were drawn (to
+    /// see how panes moved) and as written (what the terminal shows); `None` after anything
+    /// that makes them unknown (clear, resize, resume).
+    prev_base: Option<Buffer>,
+    prev_shown: Option<Buffer>,
+    /// The plugin rules (`plugins_rev`) the last frame was drawn with: a picture the terminal
+    /// keeps showing without a placement does not outlive a change of rules.
+    drawn_rules_rev: Option<u64>,
+    /// When the user last scrolled a pane with the wheel (a picture that moved because of it
+    /// settles sooner, see [`crate::inline::decoration::settle_for`]).
+    user_scroll_at: Option<Instant>,
+}
+
+/// Bytes written straight to the terminal between a frame's rendering and its cells.
+pub trait RawWrite {
+    fn write_raw(&mut self, s: &str) -> io::Result<()>;
+}
+
+impl<W: io::Write> RawWrite for CrosstermBackend<W> {
+    fn write_raw(&mut self, s: &str) -> io::Result<()> {
+        io::Write::write_all(self, s.as_bytes())
+    }
+}
+
+impl RawWrite for TestBackend {
+    /// The headless TUI never scrolls regions (no terminal behind it).
+    fn write_raw(&mut self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl TuiApp {
@@ -208,6 +265,19 @@ impl TuiApp {
             needs_full_redraw: false,
             last_screen: None,
             inline: InlineImages::default(),
+            raw_images: RawImages::default(),
+            dirty: true,
+            wake_at: None,
+            picture_hits: Vec::new(),
+            picture_press: None,
+            left_down: false,
+            release_without_press: false,
+            group_tab_tapped_at: None,
+            scroll_regions: false,
+            prev_base: None,
+            prev_shown: None,
+            drawn_rules_rev: None,
+            user_scroll_at: None,
         })
     }
 
@@ -731,7 +801,10 @@ impl TuiApp {
             self.active_group_idx = 0;
             self.selected_task_id = None;
             self.focused_pane_task_id = None;
-            self.screens.clear();
+            if !self.screens.is_empty() {
+                self.screens.clear();
+                self.dirty = true;
+            }
             return Ok(());
         }
         if self.active_group_idx >= self.groups.len() {
@@ -802,13 +875,15 @@ impl TuiApp {
                 })
                 .await
             {
-                self.screens.clear();
-                for s in screens {
-                    self.screens.insert(s.task_id.clone(), s);
+                let fresh: HashMap<TaskId, ScreenSnapshot> = screens.into_iter().map(|s| (s.task_id.clone(), s)).collect();
+                if fresh != self.screens {
+                    self.screens = fresh;
+                    self.dirty = true;
                 }
             }
-        } else {
+        } else if !self.screens.is_empty() {
             self.screens.clear();
+            self.dirty = true;
         }
 
         Ok(())
@@ -1109,7 +1184,10 @@ impl TuiApp {
                 }
             }
             KeyCode::Tab => {
-                if !self.groups.is_empty() {
+                // Termius sends a double tap as a Tab keystroke: right after a tap on a group
+                // tab it is that gesture, not a request for the next group.
+                let double_tap = self.group_tab_tapped_at.take().is_some_and(|t| t.elapsed() < TAB_AFTER_TAB_TAP);
+                if !self.groups.is_empty() && !double_tap {
                     self.active_group_idx = (self.active_group_idx + 1) % self.groups.len();
                     self.card_scroll_col = 0;
                     self.session_page = 0;
@@ -2351,34 +2429,32 @@ impl TuiApp {
         };
 
         // 1. WorkGroup tab
-        for (tab_idx, rect) in &self.last_hit.tab_rects {
-            if rect_contains(*rect, x, y) {
-                if let Some(g) = self.groups.get(*tab_idx).cloned() {
-                    self.active_group_idx = *tab_idx;
-                    self.mode = InputMode::Normal;
-                    self.context_menu = Some(ContextMenu {
-                        anchor_x: x,
-                        anchor_y: y,
-                        title: g.name.clone(),
-                        items: vec![
-                            item(
-                                "New Task…",
-                                ContextAction::OpenNewSubtaskModal { placement: None },
-                            ),
-                            item(
-                                "Rename…",
-                                ContextAction::RenameGroup {
-                                    group_id: g.id.clone(),
-                                    current_name: g.name,
-                                },
-                            ),
-                            item("Close Group", ContextAction::CloseGroup { group_id: g.id }),
-                        ],
-                        selected: 0,
-                    });
-                }
-                return;
+        if let Some(tab_idx) = group_tab_at(&self.last_hit, x, y) {
+            if let Some(g) = self.groups.get(tab_idx).cloned() {
+                self.active_group_idx = tab_idx;
+                self.mode = InputMode::Normal;
+                self.context_menu = Some(ContextMenu {
+                    anchor_x: x,
+                    anchor_y: y,
+                    title: g.name.clone(),
+                    items: vec![
+                        item(
+                            "New Task…",
+                            ContextAction::OpenNewSubtaskModal { placement: None },
+                        ),
+                        item(
+                            "Rename…",
+                            ContextAction::RenameGroup {
+                                group_id: g.id.clone(),
+                                current_name: g.name,
+                            },
+                        ),
+                        item("Close Group", ContextAction::CloseGroup { group_id: g.id }),
+                    ],
+                    selected: 0,
+                });
             }
+            return;
         }
 
         let Some(g) = self.active_group().cloned() else {
@@ -2587,6 +2663,30 @@ impl TuiApp {
         }
     }
 
+    /// Follow the left button across every mouse event (the image overlay's too): a release
+    /// without a press is remembered for `handle_mouse`. Touch clients and lossy links can
+    /// deliver a tap as its release alone (the press dropped or merged into a scroll gesture).
+    fn track_left_button(&mut self, m: &MouseEvent) {
+        self.release_without_press = false;
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.left_down = true,
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.release_without_press = !std::mem::replace(&mut self.left_down, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// A click (or tap) on WorkGroup tab `idx`: show that group.
+    fn show_group_from_tab(&mut self, idx: usize) {
+        self.group_tab_tapped_at = Some(Instant::now());
+        self.active_group_idx = idx;
+        self.mode = InputMode::Normal;
+        self.card_scroll_col = 0;
+        self.session_page = 0;
+        self.selection = None;
+    }
+
     async fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
         let x = mouse.column;
         let y = mouse.row;
@@ -2716,8 +2816,12 @@ impl TuiApp {
                         self.execute_context_action(action).await?;
                         return Ok(());
                     }
-                    // Clicked outside the menu: dismiss menu
+                    // Clicked outside the menu: dismiss menu. A tap on a WorkGroup tab also
+                    // shows that group (one tap, not one to close the menu and another).
                     self.context_menu = None;
+                    if let Some(idx) = group_tab_at(&self.last_hit, x, y) {
+                        self.show_group_from_tab(idx);
+                    }
                     return Ok(());
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
@@ -2735,16 +2839,10 @@ impl TuiApp {
                 return Ok(());
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // 1. Top tab clicks
-                for (tab_idx, rect) in &self.last_hit.tab_rects {
-                    if rect_contains(*rect, x, y) {
-                        self.active_group_idx = *tab_idx;
-                        self.mode = InputMode::Normal;
-                        self.card_scroll_col = 0;
-                        self.session_page = 0;
-                        self.selection = None;
-                        return Ok(());
-                    }
+                // 1. Top tab clicks (with room for a finger: `group_tab_at`)
+                if let Some(idx) = group_tab_at(&self.last_hit, x, y) {
+                    self.show_group_from_tab(idx);
+                    return Ok(());
                 }
                 if let Some(plus_rect) = self.last_hit.new_tab_rect {
                     if rect_contains(plus_rect, x, y) {
@@ -2856,6 +2954,9 @@ impl TuiApp {
                         return Ok(());
                     }
                     if rect_contains(pane.inner_rect, x, y) {
+                        // A click (no text selected by the time the button is released) on an
+                        // inline picture opens it in the overlay.
+                        self.picture_press = self.picture_hits.iter().find(|p| rect_contains(p.rect, x, y)).cloned();
                         self.focused_pane_task_id = Some(pane.task_id.clone());
                         self.selected_task_id = Some(pane.task_id.clone());
                         self.mode = InputMode::TerminalFocus;
@@ -2924,12 +3025,29 @@ impl TuiApp {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                // A release on a tab whose press never arrived is the tap itself.
+                if std::mem::take(&mut self.release_without_press) {
+                    if let Some(idx) = group_tab_at(&self.last_hit, x, y) {
+                        self.show_group_from_tab(idx);
+                        return Ok(());
+                    }
+                }
                 if self.resize_drag.take().is_some() {
                     return Ok(());
                 }
+                let pressed_picture = self.picture_press.take();
                 if let Some(ref mut sel) = self.selection {
                     if sel.dragging {
                         sel.dragging = false;
+                        if let Some(pic) = pressed_picture.filter(|p| !sel.is_non_empty() && rect_contains(p.rect, x, y)) {
+                            self.selection = None;
+                            self.open_image(OverlaySource {
+                                path: pic.path,
+                                transforms: pic.transform.into_iter().collect(),
+                                bg: pic.bg,
+                            });
+                            return Ok(());
+                        }
                         if sel.is_non_empty() && self.prefs.auto_copy_selection {
                             if let Some(screen) = self.screens.get(&sel.task_id) {
                                 let text = extract_selected_text(screen, sel);
@@ -3001,6 +3119,7 @@ impl TuiApp {
                 // Vertical scroll inside a terminal session pane!
                 for pane in self.last_hit.panes.clone() {
                     if rect_contains(pane.outer_rect, x, y) {
+                        self.user_scroll_at = Some(Instant::now());
                         let wants_app_mouse = !self.prefs.mouse_wheel_always_scrollback
                             && !shift
                             && self
@@ -3079,16 +3198,24 @@ impl TuiApp {
 
     /// Whether frames draw plugin pictures (the caller wraps them in a synchronized update).
     fn decorations_active(&self) -> bool {
-        self.inline.active()
+        self.inline.active() || self.image_overlay.is_some() || self.raw_images.showing()
     }
 
     /// Draw one frame on any ratatui backend and remember the resulting mouse hit map.
-    fn draw_frame<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
-        if std::mem::take(&mut self.needs_full_redraw) {
-            terminal.clear()?;
-        }
+    /// Pictures written next to the buffer (iTerm2, sixel) are queued in `pending_raw_output`,
+    /// for the caller to write right after the frame.
+    fn draw_frame<B: Backend + RawWrite>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+        self.dirty = false;
+        self.wake_at = None;
         let size = terminal.size()?;
         let screen = Rect::new(0, 0, size.width, size.height);
+        if std::mem::take(&mut self.needs_full_redraw) {
+            terminal.clear()?;
+            self.forget_screen();
+        } else if self.last_screen.is_some_and(|s| s != screen) {
+            // ratatui clears the terminal when it sees the new size (in `draw`).
+            self.forget_screen();
+        }
         self.last_screen = Some(screen);
         if let (Some(overlay), Some(picker)) = (self.image_overlay.as_mut(), self.picker.as_ref()) {
             overlay.refit(picker, screen);
@@ -3098,25 +3225,137 @@ impl TuiApp {
         if self.picker_source == PickerSource::Halfblocks {
             self.ensure_picker();
         }
-        if self.draw_once(terminal, screen)?.needs_clear {
-            // A picture moved or went away: the terminal still shows it under cells ratatui
-            // thinks are unchanged, so repaint everything.
+        let before = self.pending_raw_output.len();
+        let outcome = self.draw_once(terminal, screen)?;
+        if outcome.needs_clear {
+            // The pictures were made for another cell size / protocol: start from a clean
+            // terminal (rare: font zoom, another display). What the first pass queued is void.
+            self.pending_raw_output.truncate(before);
             terminal.clear()?;
+            self.forget_screen();
             self.draw_once(terminal, screen)?;
+        }
+        if matches!(self.modal, Some(PromptModal::Notifications(_))) {
+            // "3m ago" ages move on.
+            self.wake_after(Instant::now() + Duration::from_secs(1));
+        }
+        if let Some(at) = self.image_overlay.as_ref().and_then(ImageOverlay::next_wake) {
+            self.wake_after(at);
         }
         Ok(())
     }
 
-    fn draw_once<B: Backend>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
+    /// Draw again at `at` at the latest.
+    fn wake_after(&mut self, at: Instant) {
+        self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
+    }
+
+    /// Whether the interactive loop must draw a frame now: something changed (input, daemon
+    /// state, a picture prepared, …) or a timer is due.
+    fn frame_due(&mut self, now: Instant) -> bool {
+        // Always polled: they take the pictures their workers finished.
+        let pictures = self.inline.poll();
+        let overlay = self.image_overlay.as_mut().is_some_and(|o| o.poll(now));
+        self.dirty || pictures || overlay || self.needs_full_redraw || self.wake_at.is_some_and(|t| now >= t)
+    }
+
+    /// The terminal was cleared outside a frame (resume, re-enter): draw everything again.
+    fn terminal_cleared(&mut self) {
+        self.forget_screen();
+        self.dirty = true;
+    }
+
+    /// Nothing the terminal showed is known any more (cleared, resized, resumed).
+    fn forget_screen(&mut self) {
+        self.raw_images.invalidate();
+        self.prev_base = None;
+        self.prev_shown = None;
+    }
+
+    /// The panes whose content the terminal can scroll this frame, carrying their pictures
+    /// (see [`crate::scroll_region`]): same place as in the last frame, no text selection, a
+    /// picture written next to the buffer on screen in it, and its rows moved uniformly
+    /// (`base`: this frame's cells before pictures).
+    fn find_shifts(&self, base: &Buffer, hit: &HitMap, raw: &RawImages) -> Vec<Shift> {
+        let (Some(prev), Some(shown)) = (self.prev_base.as_ref(), self.prev_shown.as_ref()) else {
+            return Vec::new();
+        };
+        if prev.area != base.area || shown.area != base.area {
+            return Vec::new();
+        }
+        let all: Vec<Rect> = raw.all_on_screen().collect();
+        let mut out = Vec::new();
+        for pane in &hit.panes {
+            let inner = pane.inner_rect;
+            let same_place = self.last_hit.panes.iter().any(|p| p.task_id == pane.task_id && p.inner_rect == inner);
+            let selected = self.selection.as_ref().is_some_and(|s| s.task_id == pane.task_id && s.is_non_empty());
+            if !same_place || selected || !raw.raw_on_screen().any(|r| r.intersects(inner)) {
+                continue;
+            }
+            // The move found between the last frame and this one, and the moves the pictures'
+            // own recorded text shows for those it no longer proves where they are (an app's
+            // redraw read in parts: the frame in between shows some rows moved, others not yet;
+            // a move found from rows that also match unmoved, blank and placeholder rows next to
+            // the rows that moved): the one that proves the most pictures of the pane where the
+            // terminal then shows them is taken (the found move on a tie; none if no move proves
+            // more than none).
+            let pics: Vec<&raw_image::RawImage> = raw.raw().filter(|g| inner.intersection(g.rect) == g.rect).collect();
+            // What the text says about a picture once the terminal did `s`.
+            let after = |g: &raw_image::RawImage, s: Option<&Shift>| match s.filter(|s| s.region.intersects(g.rect)) {
+                None => g.proof(base, inner),
+                Some(s) => g.moved_by(s).map_or(Proof::Disproven, |m| m.proof(base, inner)),
+            };
+            let score = |s: Option<&Shift>| {
+                pics.iter().map(|g| after(g, s)).fold((0, 0), |(p, u), v| (p + (v == Proof::Proven) as usize, u + (v == Proof::Unsure) as usize))
+            };
+            let detected = scroll_region::detect(prev, base, inner, &all);
+            let mut best = (detected, score(detected.as_ref()));
+            if pics.iter().any(|g| after(g, detected.as_ref()) != Proof::Proven) {
+                let none = score(None);
+                if none > best.1 {
+                    best = (None, none);
+                }
+                for g in pics.iter().filter(|g| !g.proven(base, inner)) {
+                    let Relocation::Moved(s) = g.relocate(base, inner) else { continue };
+                    // No other picture cut by the region's edge.
+                    if all.iter().any(|r| *r != g.rect && r.intersects(s.region) && s.region.intersection(*r) != *r) {
+                        continue;
+                    }
+                    let v = score(Some(&s));
+                    if v > best.1 {
+                        best = (Some(s), v);
+                    }
+                }
+            }
+            out.extend(best.0);
+        }
+        out
+    }
+
+    fn draw_once<B: Backend + RawWrite>(&mut self, terminal: &mut Terminal<B>, screen: Rect) -> io::Result<DrawOutcome> {
         let mut new_hit = HitMap::default();
         let mut outcome = DrawOutcome::default();
         // Taken out for the frame: the workspace view borrows `self` while the overlay's
         // image state and the inline pictures are updated by rendering.
         let mut overlay = self.image_overlay.take();
         let mut inline = std::mem::take(&mut self.inline);
+        let mut raw_images = std::mem::take(&mut self.raw_images);
         let picker = self.picker.clone();
-        let drawn = terminal.draw(|f| {
-            let view = self.render_view();
+        // Pictures move with the text by scrolling the terminal (see `crate::scroll_region`).
+        let scrolling = self.scroll_regions && picker.as_ref().is_some_and(|p| raw_image::is_raw(p.protocol_type()));
+        let mut shifts: Vec<Shift> = Vec::new();
+        let mut base: Option<Buffer> = None;
+        // The frame, drawn as `Terminal::draw` does, but with a place between rendering and the
+        // cells being written: a region the terminal scrolls first.
+        let rendered = (|| -> io::Result<String> {
+            terminal.autoresize()?;
+            let mut frame = terminal.get_frame();
+            let f = &mut frame;
+            let mut view = self.render_view();
+            // Under the picture overlay no pane takes keys: no pane cursor blinking over it.
+            if overlay.is_some() && view.mode == InputMode::TerminalFocus {
+                view.mode = InputMode::Normal;
+            }
             new_hit = draw_workspace(f, &view);
             // Pictures are hidden under anything drawn over the panes.
             let mut occluders: Vec<Rect> = Vec::new();
@@ -3127,25 +3366,173 @@ impl TuiApp {
             if let Some(ind) = view.drop_preview.and_then(|d| d.indicator()) {
                 occluders.push(ind.rect);
             }
-            outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref());
-            if let Some(o) = overlay.as_mut() {
-                o.draw(f);
+            if scrolling {
+                let b = f.buffer_mut().clone();
+                // Anything over the panes (popup, menu, overlay, drag): drawn as usual.
+                if occluders.is_empty() {
+                    shifts = self.find_shifts(&b, &new_hit, &raw_images);
+                }
+                base = Some(b);
             }
-        });
+            raw_images.shift(&shifts);
+            // A picture the terminal shows (moved with the text, or what is left of one it scrolled
+            // partly out of a pane) stays only while the text proves it is where the text has it,
+            // with all its rows in view (`RawImage::proof`: the rows around it are the ones it had
+            // when last drawn whole, up to a line that is on screen once), pictures are drawn at
+            // all, and nothing is drawn over it: the matcher no longer reports a picture whose
+            // placeholder runs out of the pane, or lays it out again when the row above its marker
+            // leaves (see `FrameMotion::remnants`). One the text does not prove while the pane's
+            // text is still changing, or does not disprove either, is kept as it is for at most
+            // `raw_image::HOLD` (a frame read in the middle of an app's redraw). Anything else is
+            // erased by `finish` and drawn again from the frame (sent once when its marker places
+            // it whole).
+            let mut remnants: Vec<raw_image::RawImage> = Vec::new();
+            let mut hold_until: Option<Instant> = None;
+            let same_rules = inline.has_rules() && inline.rev == self.drawn_rules_rev;
+            if let (Some(b), true) = (base.as_ref(), same_rules) {
+                let now = Instant::now();
+                for g in raw_images.raw() {
+                    let Some(pane) = new_hit.panes.iter().map(|p| p.inner_rect).find(|p| p.intersection(g.rect) == g.rect) else { continue };
+                    if occluders.iter().any(|o| o.intersects(g.rect)) {
+                        continue;
+                    }
+                    // Not proven while the pane's text is changing, or not disproven either (a
+                    // redraw read in parts: the frame in between shows some rows moved, others
+                    // not yet): kept as it is for a moment, until the rest of the redraw tells.
+                    let changing = || {
+                        self.prev_base.as_ref().filter(|p| p.area == b.area).is_none_or(|p| {
+                            (pane.top()..pane.bottom()).any(|y| scroll_region::row_hash(p, y, pane.left(), pane.right()) != scroll_region::row_hash(b, y, pane.left(), pane.right()))
+                        })
+                    };
+                    let held = match g.proof(b, pane) {
+                        Proof::Proven => None,
+                        _ if changing() || g.relocate(b, pane) != Relocation::Lost => Some(g.held.unwrap_or(now)),
+                        _ => continue,
+                    };
+                    if let Some(t) = held {
+                        if now >= t + raw_image::HOLD {
+                            continue;
+                        }
+                        hold_until = Some(hold_until.map_or(t + raw_image::HOLD, |w: Instant| w.min(t + raw_image::HOLD)));
+                    }
+                    let mut g = g.clone();
+                    g.held = held;
+                    remnants.push(g);
+                }
+            }
+            let motion = FrameMotion {
+                shifts: shifts.clone(),
+                user_scroll: self.user_scroll_at,
+                remnants: remnants
+                    .iter()
+                    .map(|g| crate::inline::decoration::Remnant { rect: g.rect, top: g.whole.0, moved: g.moved })
+                    .collect(),
+            };
+            outcome = inline.draw(f, &new_hit.panes, &self.screens, &occluders, picker.as_ref(), &motion);
+            if let Some(t) = hold_until {
+                outcome.wake_at = Some(outcome.wake_at.map_or(t, |w| w.min(t)));
+            }
+            if let Some(o) = overlay.as_mut() {
+                // Headless (no frame loop): take what the worker finished before drawing.
+                if self.picker_source == PickerSource::Halfblocks {
+                    o.poll(Instant::now());
+                }
+            }
+            let mut images = std::mem::take(&mut outcome.images);
+            if let Some(o) = overlay.as_mut() {
+                images.extend(o.draw(f));
+            }
+            for g in remnants {
+                if outcome.covers.iter().any(|c| c.intersects(g.rect)) || images.iter().any(|i| i.rect.intersects(g.rect)) {
+                    continue;
+                }
+                raw_image::reserve(f.buffer_mut(), g.rect);
+                images.push(g);
+            }
+            // What goes out next to the buffer, once the frame's cells are written.
+            let after = raw_images.finish(f.buffer_mut(), images).0;
+            if let Some(b) = base.as_ref() {
+                let panes: Vec<Rect> = new_hit.panes.iter().map(|p| p.inner_rect).collect();
+                if let Some(t) = raw_images.remember_text(b, &panes, Instant::now()) {
+                    outcome.wake_at = Some(outcome.wake_at.map_or(t, |w| w.min(t)));
+                }
+            }
+            Ok(after)
+        })();
         self.image_overlay = overlay;
+        self.drawn_rules_rev = inline.rev;
         self.inline = inline;
+        self.raw_images = raw_images;
         for line in self.inline.take_logs() {
             append_log(&self.socket_path, LogFileKind::Tui, "INFO", &line);
         }
-        drawn?;
+        let after = match rendered {
+            Ok(after) => after,
+            Err(e) => {
+                self.forget_screen();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.present(terminal, &shifts, new_hit.cursor, scrolling.then_some(base).flatten()) {
+            // What reached the terminal is unknown: draw everything again next time.
+            self.forget_screen();
+            self.needs_full_redraw = true;
+            return Err(e);
+        }
+        self.picture_hits = std::mem::take(&mut outcome.pictures);
+        self.pending_raw_output.push_str(&after);
+        if let Some(at) = outcome.wake_at {
+            self.wake_after(at);
+        }
         self.last_hit = new_hit;
         Ok(outcome)
+    }
+
+    /// Write the rendered frame (the end of `Terminal::draw`): with `shifts`, the terminal first
+    /// scrolls those regions, and the cells written are those that differ from what it then
+    /// shows (the last frame's cells, scrolled the same way); else ratatui's own diff. `base`
+    /// (the frame before pictures) is kept, with the cells written, for the next frame's
+    /// comparison.
+    fn present<B: Backend + RawWrite>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        shifts: &[Shift],
+        cursor: Option<ratatui::layout::Position>,
+        base: Option<Buffer>,
+    ) -> io::Result<()> {
+        let shown = base.is_some().then(|| terminal.current_buffer_mut().clone());
+        match (shifts.is_empty(), self.prev_shown.take(), shown.as_ref()) {
+            (false, Some(mut expected), Some(cur)) if expected.area == cur.area => {
+                let width = cur.area.width;
+                let seq: String = shifts.iter().map(|s| s.sequence(width)).collect();
+                terminal.backend_mut().write_raw(&seq)?;
+                for s in shifts {
+                    s.apply(&mut expected);
+                }
+                terminal.backend_mut().draw(expected.diff(cur).into_iter())?;
+            }
+            _ => terminal.flush()?,
+        }
+        match cursor {
+            None => terminal.hide_cursor()?,
+            Some(p) => {
+                terminal.show_cursor()?;
+                terminal.set_cursor_position(p)?;
+            }
+        }
+        self.prev_base = base;
+        self.prev_shown = shown;
+        terminal.swap_buffers();
+        Backend::flush(terminal.backend_mut())
     }
 
     /// Escape sequences to write to the real terminal before the next frame.
     fn take_raw_output(&mut self) -> String {
         let mut out = std::mem::take(&mut self.pending_raw_output);
         out.push_str(&self.inline.take_raw_output());
+        for id in self.image_overlay.as_mut().map(ImageOverlay::take_kitty_deletes).unwrap_or_default() {
+            out.push_str(&image_preview::kitty_delete_sequence(id));
+        }
         out
     }
 
@@ -3158,7 +3545,8 @@ impl TuiApp {
         };
         let Some(show) = show.filter(|s| s.seq > seen) else { return };
         self.image_seen_seq = Some(show.seq);
-        self.open_image(PathBuf::from(show.path));
+        let transforms = self.inline.transforms();
+        self.open_image(OverlaySource { path: PathBuf::from(show.path), transforms, bg: None });
     }
 
     /// Make the image picker (asking a real terminal for its graphics protocol and cell size)
@@ -3172,6 +3560,7 @@ impl TuiApp {
                 return;
             }
             self.make_picker();
+            self.dirty = true;
             return;
         }
         let Some(checked) = self.picker_tracks_window else { return };
@@ -3180,6 +3569,7 @@ impl TuiApp {
         let (Some(px), Some(picker)) = (image_preview::window_cell_px(), self.picker.as_mut()) else { return };
         if px != picker.font_size() {
             *picker = image_preview::picker_with(picker.protocol_type(), px);
+            self.dirty = true;
             append_log(
                 &self.socket_path,
                 LogFileKind::Tui,
@@ -3192,6 +3582,31 @@ impl TuiApp {
     fn make_picker(&mut self) -> &Picker {
         let probe = make_picker(self.picker_source);
         append_log(&self.socket_path, LogFileKind::Tui, "INFO", &probe.describe());
+        let (on, why) = match self.picker_source {
+            PickerSource::Query => {
+                let env = |k: &str| std::env::var(k).ok();
+                scroll_region::decide(
+                    env(scroll_region::ENV_IMAGE_SCROLL).as_deref(),
+                    crate::image_detect::is_tmux(&env),
+                    probe.terminal_name.as_deref(),
+                    env("TERM_PROGRAM").as_deref(),
+                )
+            }
+            PickerSource::Halfblocks => (false, "headless".to_string()),
+        };
+        let raw = raw_image::is_raw(probe.picker.protocol_type());
+        self.scroll_regions = on && raw;
+        let why = if on && !raw {
+            format!("{why}, but {} pictures are drawn in the buffer", image_preview::protocol_name(probe.picker.protocol_type()))
+        } else {
+            why
+        };
+        append_log(
+            &self.socket_path,
+            LogFileKind::Tui,
+            "INFO",
+            &format!("picture scrolling by the terminal {} ({why})", if self.scroll_regions { "on" } else { "off" }),
+        );
         let tracks = self.picker_source == PickerSource::Query
             && probe.cell_source != image_preview::ENV_IMAGE_CELL_PX
             && image_preview::window_cell_px() == Some(probe.picker.font_size());
@@ -3199,8 +3614,8 @@ impl TuiApp {
         self.picker.insert(probe.picker)
     }
 
-    /// Show `path` in the overlay (replacing the one already open).
-    fn open_image(&mut self, path: PathBuf) {
+    /// Show `src` in the overlay (replacing the one already open).
+    fn open_image(&mut self, src: OverlaySource) {
         self.close_image();
         if self.picker.is_none() {
             self.make_picker();
@@ -3208,8 +3623,7 @@ impl TuiApp {
         let Some(picker) = self.picker.as_ref() else { return };
         let (w, h) = crossterm::terminal::size().unwrap_or((120, 40));
         let screen = self.last_screen.unwrap_or(Rect::new(0, 0, w, h));
-        let transforms = self.inline.transforms();
-        let overlay = ImageOverlay::open(picker, path, screen, &transforms);
+        let overlay = ImageOverlay::open(picker, src, screen);
         append_log(
             &self.socket_path,
             LogFileKind::Tui,
@@ -3221,21 +3635,59 @@ impl TuiApp {
             ),
         );
         self.image_overlay = Some(overlay);
-        self.needs_full_redraw = true;
+        self.dirty = true;
     }
 
     /// Close the overlay and wipe the image from the terminal.
     fn close_image(&mut self) {
         if let Some(o) = self.image_overlay.take() {
-            if let Some(id) = o.kitty_image_id() {
+            for id in o.kitty_image_ids() {
                 self.pending_raw_output.push_str(&image_preview::kitty_delete_sequence(id));
             }
-            self.needs_full_redraw = true;
+            // Its picture's rectangle is repainted from the next frame (no full clear).
+            self.dirty = true;
         }
     }
 
     /// Refresh daemon state + screens, surfacing failures in the status bar instead of aborting.
     async fn refresh_logging_errors(&mut self) {
+        let before = self.view_fingerprint();
+        self.refresh_logging_errors_inner().await;
+        if self.view_fingerprint() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// A hash of everything a frame shows except the pane screens (compared where they are
+    /// fetched): a refresh that changed it marks the screen dirty.
+    fn view_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!(
+            "{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{}",
+            self.groups,
+            self.active_group_idx,
+            self.selected_task_id,
+            self.focused_pane_task_id,
+            self.mode,
+            self.card_scroll_col,
+            self.session_page,
+            self.selection,
+            self.prefs,
+            self.modal,
+            self.context_menu,
+            self.status_notice,
+            self.drag_source,
+            self.drop_preview,
+            self.image_overlay.is_some(),
+            self.inline.rev,
+            self.inline.problems.len(),
+        )
+        .hash(&mut h);
+        h.finish()
+    }
+
+    async fn refresh_logging_errors_inner(&mut self) {
         if let Err(err) = self.refresh_state_and_screens().await {
             append_log(
                 &self.socket_path,
@@ -3250,23 +3702,27 @@ impl TuiApp {
     /// Route one terminal input event. Returns `true` when the caller should force a refresh
     /// on the next tick (e.g. after a terminal resize).
     async fn dispatch_event(&mut self, ev: Event) -> bool {
-        if self.image_overlay.is_some() {
-            match ev {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    if matches!(k.code, KeyCode::Esc | KeyCode::Char('q'))
-                        || (k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL)
-                    {
-                        self.close_image();
-                    }
-                    return false;
-                }
+        // Any input may change the screen (hover, focus, a key): draw the next frame.
+        self.dirty = true;
+        if let Event::Mouse(m) = &ev {
+            self.track_left_button(m);
+        }
+        if let Some(overlay) = self.image_overlay.as_mut() {
+            // Every key and mouse event goes to the overlay while it is open (zoom, pan,
+            // background, close); paste and focus are swallowed.
+            let input = match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => overlay.on_key(k),
+                Event::Mouse(m) => overlay.on_mouse(m),
                 Event::Resize(_, _) => {
                     self.needs_full_redraw = true;
                     return true;
                 }
-                // Everything else (mouse, paste, focus) is swallowed while the preview is open.
-                _ => return false,
+                _ => OverlayInput::Handled,
+            };
+            if input == OverlayInput::Close {
+                self.close_image();
             }
+            return false;
         }
         match ev {
             Event::Key(k) => {
@@ -3395,6 +3851,7 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
                 term::suspend();
                 term::enter()?;
                 terminal.clear()?;
+                app.terminal_cleared();
                 last_refresh = Instant::now() - tick_rate;
             }
             Some(sig) => {
@@ -3406,6 +3863,7 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
         if term::take_needs_reenter() {
             term::enter()?;
             terminal.clear()?;
+            app.terminal_cleared();
         }
 
         if last_refresh.elapsed() >= tick_rate {
@@ -3413,30 +3871,34 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
             last_refresh = Instant::now();
         }
 
-        // With plugin pictures on screen the frame (and a repaint it may need) is one
-        // synchronized update, so a picture that moves never flickers through a cleared screen.
         // Ask the terminal (once) before the synchronized update below: it would not answer
         // inside one.
         app.ensure_picker();
-        let sync = app.decorations_active();
-        let mut raw = app.take_raw_output();
-        if sync {
-            raw.insert_str(0, SYNC_BEGIN);
-        }
-        if !raw.is_empty() {
-            use std::io::Write as _;
-            terminal.backend_mut().write_all(raw.as_bytes())?;
-            std::io::Write::flush(terminal.backend_mut())?;
-        }
-        app.draw_frame(&mut terminal)?;
-        let raw = app.take_raw_output();
-        if sync || !raw.is_empty() {
-            use std::io::Write as _;
-            terminal.backend_mut().write_all(raw.as_bytes())?;
+        // Only draw when something may have changed (input, daemon state, a picture ready, a
+        // timer): an idle screen writes nothing.
+        if app.frame_due(Instant::now()) {
+            // With plugin pictures on screen the frame and the pictures written after it are
+            // one synchronized update, so nothing flickers through half-drawn.
+            let sync = app.decorations_active();
+            let mut raw = app.take_raw_output();
             if sync {
-                terminal.backend_mut().write_all(SYNC_END.as_bytes())?;
+                raw.insert_str(0, SYNC_BEGIN);
             }
-            std::io::Write::flush(terminal.backend_mut())?;
+            if !raw.is_empty() {
+                use std::io::Write as _;
+                terminal.backend_mut().write_all(raw.as_bytes())?;
+                std::io::Write::flush(terminal.backend_mut())?;
+            }
+            app.draw_frame(&mut terminal)?;
+            let raw = app.take_raw_output();
+            if sync || !raw.is_empty() {
+                use std::io::Write as _;
+                terminal.backend_mut().write_all(raw.as_bytes())?;
+                if sync {
+                    terminal.backend_mut().write_all(SYNC_END.as_bytes())?;
+                }
+                std::io::Write::flush(terminal.backend_mut())?;
+            }
         }
 
         if event::poll(Duration::from_millis(16))? && app.dispatch_event(event::read()?).await {
@@ -3459,6 +3921,10 @@ pub async fn run_tui(socket_path: &Path, initial_dir: String) -> Result<()> {
     append_log(socket_path, LogFileKind::Tui, "INFO", "detached TUI cleanly");
     Ok(())
 }
+
+/// A Tab key this soon after a tap on a WorkGroup tab is a touch client's double-tap gesture
+/// (Termius: "Double-tap the terminal screen to send a Tab keystroke"), and is ignored.
+const TAB_AFTER_TAB_TAP: Duration = Duration::from_millis(500);
 
 /// Synchronized output (DEC mode 2026): terminals that know it show the frame at once.
 const SYNC_BEGIN: &str = "\x1b[?2026h";

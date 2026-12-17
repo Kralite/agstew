@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agstew-cli"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-core",
  "agstew-proto",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "agstew-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-proto",
  "anyhow",
@@ -54,14 +54,14 @@ dependencies = [
 
 [[package]]
 name = "agstew-proto"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "agstew-server"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-core",
  "agstew-proto",
@@ -74,13 +74,15 @@ dependencies = [
 
 [[package]]
 name = "agstew-tui"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-proto",
  "agstew-server",
  "anyhow",
+ "base64-simd",
  "crossterm",
  "image",
+ "png",
  "ratatui",
  "ratatui-image",
  "regex-lite",
@@ -1686,8 +1688,6 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.15.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
 dependencies = [
  "itoa",
  "log",

@@ -28,6 +28,9 @@ rows that are there; none: a one-line notice says so. Plain empty rows still cou
   decoding (and again any helper output, so it works whatever the helper does). Terminals are
   mostly dark: a transparent picture needs light text and lines, or `bg=white`. A marker with
   `bg=` needs this version of agstew and of the plugin; markers without it work everywhere.
+- Click a picture in the TUI to open it large (zoom with the wheel or `+` / `-`, pan by dragging,
+  transparent / white / black background buttons). An SVG is rendered again by the helper at the
+  zoomed size (up to its 4096 px limit per side), so it stays sharp.
 - `agstew inline-image block <file> [--rows N] [--bg COLOUR]` prints the block.
 - The plugin adds a short paragraph to the guide agents get, so they know the format.
 
