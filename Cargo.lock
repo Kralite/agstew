@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agstew-cli"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-core",
  "agstew-proto",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "agstew-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-proto",
  "anyhow",
@@ -54,14 +54,14 @@ dependencies = [
 
 [[package]]
 name = "agstew-proto"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "agstew-server"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-core",
  "agstew-proto",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "agstew-tui"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "agstew-proto",
  "agstew-server",
