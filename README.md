@@ -197,7 +197,7 @@ Task ids are group-scoped (`g2.t3`); the short form `t3` works everywhere inside
 | `agstew resume [--list] [--json] [--yes] [-g <group>] [--task <id>]` / `--discard` | After a reboot: list, restore (all or some) or archive the session the old daemon left |
 | `agstew update [--check]` | Self-upgrade to the latest release and hot-reload the daemon |
 | `agstew group list` / `new --name <n> [--agent <id>]` / `rename` / `close` | Manage WorkGroup tabs; a new group follows its Main terminal's directory |
-| `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <name>] [--pin\|--no-pin] [-- <cmd>]` | Spawn a subtask (unpinned when spawned from inside a task) |
+| `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <name>] [--pin\|--no-pin] [-- <cmd>]` | Spawn a subtask (unpinned when spawned from inside a task); `--prompt` without `--agent` runs the parent's agent, and a prompt a plain shell would drop is refused; the output names the `agent=` that runs |
 | `agstew report [-s working\|blocked\|done] "<msg>"` | Report to the parent's mailbox |
 | `agstew card [--title …] [--status …] [--summary …]` | Edit a task card (formerly `agstew update`, which still forwards card flags) |
 | `agstew watch` / `agstew wait --any` | Stream events (Claude `Monitor`) / block until the next event (`agy` Background Task) |

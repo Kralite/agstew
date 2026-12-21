@@ -383,15 +383,19 @@ impl AgentRegistry {
             return Ok(None);
         }
         self.resolve(trimmed).map(Some).ok_or_else(|| {
-            let known: Vec<&str> = std::iter::once("shell")
-                .chain(self.adapters.iter().map(|a| a.id()))
-                .collect();
             anyhow!(
                 "unknown agent '{}'; registered agents: {}",
                 trimmed,
-                known.join(", ")
+                self.agent_choices().join(", ")
             )
         })
+    }
+
+    /// Every value `--agent` accepts: `shell`, then each registered adapter id.
+    pub fn agent_choices(&self) -> Vec<&str> {
+        std::iter::once("shell")
+            .chain(self.adapters.iter().map(|a| a.id()))
+            .collect()
     }
 }
 
@@ -399,6 +403,10 @@ impl AgentRegistry {
 /// every adapter guide and placed first in it. [`STEWARD_TURN_REMINDER`] repeats its core with
 /// every user prompt where the agent has a per-prompt hook.
 pub const STEWARD_DELEGATION_RULE: &str = "Delegation first: you are the coordinator. Before acting on a request, and again whenever the work turns out bigger than it looked, decide whether to spawn. Spawn by default when any of these holds: it will take more than about 3 tool calls; it repeats over a list of items (files, documents, links, PRs, hosts), however simple each one is; it has two or more independent parts; it will keep you busy for more than a few minutes; or it changes the system (installs, uninstalls, upgrades). This applies equally to non-code work: lookups, reading or extracting from documents, research, writing. Keep your own scouting to 1–2 calls that size the job; once it shows a list or more work than that, stop and spawn with what you found (paths, ids), even if you have already started. Do it yourself only for a single short answer, or a step that strictly needs the previous result in your own context. Right after spawning, tell the user what you spawned. Your own part is splitting the work, combining the results and making the judgment calls. Spawning also fits a long command (run it as a subtask with `-- <cmd>`), work that would flood your context with output you only need a conclusion from, work that needs another agent (`--agent ...`) or isolation (`--worktree <name>` whenever subtasks may edit the same files), and work the user would want to watch or step into in its own pane. Split by independently checkable deliverables, not sequential steps, and run independent ones in parallel. A subtask sees only its `--prompt`: state the goal, scope, what is ruled out, how to verify, and what its final `agstew report --status done` must contain (workers' own guides already tell them to keep long waits in the background, so you need not repeat that). After spawning, keep working or talking to the user; do not redo delegated work, but spot-check results that matter.";
+
+/// How `agstew spawn` picks the agent for a `--prompt`; follows the spawn command in every steward
+/// guide (and the generic one), so agents never rely on a prompt that a plain shell would drop.
+pub const SPAWN_AGENT_RULE: &str = "Without `--agent`, a subtask spawned with `--prompt` runs the agent you are running yourself (its parent's). A `--prompt` needs an agent: a spawn that would start a plain shell with it (`--agent shell`, a `-- <cmd>`, or no `--agent` while you run in a plain shell) is refused with an error and creates nothing; for a command, pass `-- <cmd>` without `--prompt`. The `spawned task=...` line names the `agent=` that runs.";
 
 /// The one line added to every prompt the user sends Main (the steward), through the agent's
 /// per-prompt hook (`agstew hook user-prompt-submit`), unless `delegation_reminder` is off.
@@ -455,7 +463,7 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
         TaskRole::Steward => format!(
             "[agstew steward] group={} task={}\n\
              - {STEWARD_DELEGATION_RULE}\n\
-             - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
+             - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
              - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`, `BypassSandbox: true`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
              - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`\n\
              - Dispatching to an existing subtask (check `agstew status` first):\n\

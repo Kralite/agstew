@@ -297,7 +297,7 @@ enum Commands {
     },
 
     /// Spawn a new subtask (Worker) inside a WorkGroup
-    #[command(after_help = "Examples:\n  agstew spawn -t \"Run Tests\" -- cargo test\n  agstew spawn -t \"Refactor\" --agent claude --prompt \"Clean up RPC layer\" --worktree feat-rpc --pin")]
+    #[command(after_help = "Examples:\n  agstew spawn -t \"Run Tests\" -- cargo test\n  agstew spawn -t \"Refactor\" --agent claude --prompt \"Clean up RPC layer\" --worktree feat-rpc --pin\n  agstew spawn -t \"Audit\" --prompt \"Audit the RPC layer\"   # runs the parent's agent\n  agstew spawn -t \"Shell\"                                 # interactive shell\n\nWhich process runs:\n  -- <cmd>                  the command, as given (no --prompt allowed)\n  --agent <id> [--prompt]   that agent (an explicit --agent always wins)\n  --prompt, no --agent      the parent task's running agent (--parent, else $AGSTEW_TASK_ID, else the group's steward)\n  nothing                   an interactive shell ($SHELL), as does --agent shell\nA non-empty --prompt is never dropped: with --agent shell|sh|bash|zsh, with `-- <cmd>`, or with no --agent while the parent runs a plain shell, spawn fails and creates no task. An empty or blank --prompt counts as no prompt.\nOutput: `spawned task=<id> group=<id> title=\"...\" worktree=<name|-> agent=<id|shell> cwd=<dir>` (agent = the agent that actually runs).")]
     Spawn {
         /// Human-readable title displayed on the task card
         #[arg(long, short = 't')]
@@ -315,11 +315,13 @@ enum Commands {
         #[arg(long)]
         parent: Option<String>,
 
-        /// Agent adapter ID (shell | claude | agy | codex | opencode, or custom ~/.agstew/agents/<id>.json)
+        /// Agent adapter ID (shell | claude | agy | codex | opencode, or custom ~/.agstew/agents/<id>.json).
+        /// Defaults to the parent task's running agent when --prompt is given, else a plain shell
         #[arg(long)]
         agent: Option<String>,
 
-        /// Initial task prompt passed when launching an Agent adapter
+        /// Initial task prompt for the agent (needs an agent: refused with --agent shell, with
+        /// `-- <cmd>`, or without --agent when the parent runs a plain shell)
         #[arg(long)]
         prompt: Option<String>,
 
@@ -1578,9 +1580,12 @@ async fn async_main() -> Result<()> {
                     println!("{}", serde_json::to_string(&task)?);
                 } else {
                     let wt = task.worktree_name.as_deref().unwrap_or("-");
+                    // The agent that actually runs (inherited from the parent when --agent was
+                    // omitted); `shell` for a plain shell or a command that is not an agent.
+                    let agent = task.agent_id.as_deref().unwrap_or("shell");
                     println!(
-                        "spawned task={} group={} title=\"{}\" worktree={} cwd={}",
-                        task.id, task.group_id, task.title, wt, task.cwd
+                        "spawned task={} group={} title=\"{}\" worktree={} agent={} cwd={}",
+                        task.id, task.group_id, task.title, wt, agent, task.cwd
                     );
                 }
             }

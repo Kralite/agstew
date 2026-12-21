@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -175,7 +175,7 @@ impl AgentAdapter for OpenCodeAdapter {
                 "# agstew Steward Coordination Protocol (OpenCode)\n\
                  - Context: `group={}` `task={}` `role=steward`\n\
                  - {delegation}\n\
-                 - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`\n\
+                 - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  - Receive events: run `agstew wait --any --timeout 300` when waiting on subtasks, or `agstew inbox` between user turns.\n\
                  - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`.\n\
                  - Communicating with an existing subtask:\n\

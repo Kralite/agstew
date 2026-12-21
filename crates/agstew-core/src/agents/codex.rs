@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_codex_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -23,7 +23,7 @@ pub fn steward_guide(ctx: &TaskSessionEnv, queue_wake: bool) -> String {
     let wait = if queue_wake { STEWARD_QUEUE_WAKE_STEP } else { STEWARD_WAIT_STEP };
     format!(
         "[agstew steward · codex] group={} task={}\n\
-         1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
+         1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
          2. {wait}\n\
          3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
          4. Communicating with an existing subtask:\n\
