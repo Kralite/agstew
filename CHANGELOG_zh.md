@@ -2,6 +2,14 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## 0.1.12
+
+_2026-12-21_
+
+- **`agstew spawn --prompt` 省略 `--agent` 时运行父任务的 Agent，而不是空 Shell**：只给 `--prompt`（不给 `--agent`、不给 `-- <cmd>`）派生的子任务，以前会启动普通 Shell 并静默丢弃 prompt、以 0 退出。现在它运行父任务正在运行的 Agent（`--parent`，否则 `$AGSTEW_TASK_ID`，否则该组的 steward），Main 不写 Agent 名也能派给同类 Agent；显式 `--agent` 仍然优先。`-- <cmd>`、不带任何参数（交互式 Shell）以及不带 prompt 的 `--agent shell` 行为不变。
+- **Shell 会丢弃的 prompt 直接报错**：非空 `--prompt` 与 `--agent shell|sh|bash|zsh` 同用、与 `-- <cmd>` 同用，或不给 `--agent` 而父任务是普通 Shell 时，现在会报错，说明 `--prompt` 需要 Agent 适配器（`--agent <id>`，列出已注册的 Agent），或去掉 `--prompt` 以启动 Shell / 执行命令。daemon 在分配任务编号之前检查，被拒绝的派生不留下任务、也不占用编号。空的或纯空白的 `--prompt` 视为没有 prompt。
+- **`spawned` 输出写明实际运行的 Agent**：`spawned task=<id> group=<id> title="..." worktree=<name|-> agent=<id|shell> cwd=<dir>`（其前的字段和行尾的 `cwd` 不变；`--json` 本来就有 `agent_id`）。steward 指南、`agstew spawn --help` 和文档都写明了这条规则。
+
 ## 0.1.11
 
 _2026-12-17_
