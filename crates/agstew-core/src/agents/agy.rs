@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_agy_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -198,7 +198,7 @@ impl AgentAdapter for AgyAdapter {
             TaskRole::Steward => format!(
                 "[agstew steward · agy] group={} task={}\n\
                  0. {sandbox}\n\
-                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent agy|claude|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`.\n\
+                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent agy|claude|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  2. Arm non-blocking wakeup using Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500` and `BypassSandbox: true`) running `agstew wait --any`. \
                     Do NOT poll; end your turn normally. When any subtask reports or exits, `agstew wait --any` exits 0 and Reactive Wakeup wakes you. Re-arm if active subtasks remain.\n\
                  3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\

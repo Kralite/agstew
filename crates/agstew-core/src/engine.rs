@@ -8,7 +8,7 @@ use crate::layout::{
     remove_card_keep_preference, unpin_task,
 };
 use crate::logging::{append_log, LogFileKind};
-use crate::presets::resolve_launch_plan;
+use crate::presets::{resolve_launch_plan, resolve_spawn_agent};
 use crate::pty::{PtyHandoff, PtySession, SpawnExtras};
 use serde::{Deserialize, Serialize};
 use crate::shims::{build_pty_path, ensure_shim_dir, ensure_zdotdir_proxy};
@@ -1324,7 +1324,12 @@ impl StewardEngine {
     }
 
     pub fn spawn_task(self: &Arc<Self>, params: SpawnTaskParams) -> Result<TaskInfo> {
-        let (group_id, group_root, steward_id, task_id, created_at) = {
+        let runtime_dir = self
+            .socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let registry = AgentRegistry::with_runtime_dir(runtime_dir);
+        let (group_id, group_root, steward_id, task_id, created_at, agent) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let resolved_gid = match params.group_id.clone() {
                 Some(gid) => gid,
@@ -1350,13 +1355,30 @@ impl StewardEngine {
                 .ok_or_else(|| anyhow!("workgroup not found: {resolved_gid}"))?;
             let root = Self::group_dir(&guard, g);
             let st_id = g.steward_id.clone();
+            // Which agent runs (an explicit --agent, else the parent's own agent when a prompt
+            // needs one): decided before the task id is taken, so a refused spawn leaves no task
+            // behind and does not use up a task number.
+            let parent_for_agent = params.parent_id.as_deref().unwrap_or(&st_id);
+            let parent_agent = guard
+                .tasks
+                .get(parent_for_agent)
+                .map(|t| t.active_agent_id());
+            let agent = resolve_spawn_agent(
+                &registry,
+                params.agent.as_deref(),
+                &params.command,
+                params.prompt.as_deref(),
+                parent_agent
+                    .as_ref()
+                    .map(|a| (parent_for_agent, a.as_deref())),
+            )?;
             let g = guard
                 .groups
                 .get_mut(&resolved_gid)
                 .ok_or_else(|| anyhow!("workgroup not found: {resolved_gid}"))?;
             g.task_seq += 1;
             let tid = format!("{resolved_gid}.t{}", g.task_seq);
-            (resolved_gid, root, st_id, tid, now_ms())
+            (resolved_gid, root, st_id, tid, now_ms(), agent)
         };
 
         let parent_id = params.parent_id.or_else(|| Some(steward_id.clone()));
@@ -1371,11 +1393,6 @@ impl StewardEngine {
             (None, None, dir)
         };
 
-        let runtime_dir = self
-            .socket_path
-            .parent()
-            .unwrap_or_else(|| Path::new("/tmp"));
-        let registry = AgentRegistry::with_runtime_dir(runtime_dir);
         let session_ctx = TaskSessionEnv {
             group_id: group_id.clone(),
             task_id: task_id.clone(),
@@ -1386,7 +1403,7 @@ impl StewardEngine {
         };
         let (launch_plan, guide) = resolve_launch_plan(
             &registry,
-            params.agent.as_deref(),
+            agent.as_deref(),
             &params.command,
             params.prompt.as_deref(),
             &session_ctx,
@@ -1425,7 +1442,7 @@ impl StewardEngine {
             .summary
             .unwrap_or_else(|| cmd.join(" "));
 
-        let worker_agent_id = Self::infer_agent_id(&registry, params.agent.as_deref(), &cmd);
+        let worker_agent_id = Self::infer_agent_id(&registry, agent.as_deref(), &cmd);
         let will_pin = params.pin || params.placement.is_some();
         let worker_session = launch_session
             .zip(worker_agent_id.clone())

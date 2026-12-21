@@ -2,7 +2,7 @@
 //! agent (`mybot`): direct launch, in-pane PATH shim, context injection (exactly once), agent
 //! registration, passthrough subcommands and submit-key discovery / encoding.
 
-use crate::support::{as_task, runner::Test, E2e, BUILTIN_AGENTS, CUSTOM_AGENT, SUBMIT_PROFILE};
+use crate::support::{as_task, runner::Test, As, E2e, BUILTIN_AGENTS, CUSTOM_AGENT, SUBMIT_PROFILE};
 use serde_json::Value;
 
 pub fn tests() -> Vec<Test> {
@@ -17,6 +17,12 @@ pub fn tests() -> Vec<Test> {
         agy_prompt_is_bare_once_session_hook_is_installed,
         first_launch_auto_registers_the_agy_hook,
         card_labels_are_friendly_names_with_custom_id_fallback,
+        spawn_command_without_prompt_runs_the_command,
+        spawn_without_agent_prompt_or_command_starts_a_shell,
+        spawn_agent_shell_without_prompt_starts_a_shell,
+        spawn_explicit_agent_wins_over_the_parent_agent,
+        spawn_prompt_without_agent_inherits_the_parent_agent,
+        spawn_prompt_that_a_shell_would_drop_is_refused_without_leftovers,
     ]
 }
 
@@ -427,4 +433,202 @@ pub fn card_labels_are_friendly_names_with_custom_id_fallback() {
     assert_eq!(e.task(&w.id).agent_id, None);
     let t = register("mb");
     assert_eq!(t.agent_id.as_deref(), Some(CUSTOM_AGENT));
+}
+
+// --- `agstew spawn`: which process runs (`--agent` / `--prompt` / `-- <cmd>`) ---------------
+
+/// Plain-text `spawn` output (no `--json`): the line now names the agent that actually runs.
+fn spawn_line(e: &E2e, who: As<'_>, args: &[&str]) -> String {
+    let mut full = vec!["spawn"];
+    full.extend(args);
+    let out = e.ok_as(Some(who), &full);
+    assert!(out.starts_with("spawned task="), "{out}");
+    out
+}
+
+fn spawn_fails(e: &E2e, who: As<'_>, args: &[&str]) -> String {
+    let mut full = vec!["spawn"];
+    full.extend(args);
+    let out = e.run_as(Some(who), &full);
+    assert_ne!(out.code, Some(0), "`agstew {}` must fail: {}", full.join(" "), out.stdout);
+    assert!(out.stdout.trim().is_empty(), "nothing may be spawned: {}", out.stdout);
+    out.stderr
+}
+
+/// The error every refused `--prompt` explains itself with.
+fn assert_prompt_error(err: &str) {
+    assert!(err.contains("--prompt needs an agent adapter"), "{err}");
+    assert!(err.contains("`--agent <id>`") && err.contains("claude"), "names the agents: {err}");
+    assert!(err.contains("drop --prompt") && err.contains("`-- <cmd>`"), "{err}");
+}
+
+/// Matrix 1: `-- <cmd>` without a prompt runs the command as given, even under an agent parent
+/// (no agent is inherited without a prompt).
+pub fn spawn_command_without_prompt_runs_the_command() {
+    let e = E2e::new("spawn-cmd");
+    let (g, s) = e.group_new("cmd", Some("claude"), &[]);
+    e.wait_log(&s, "[fake:claude] READY");
+    let who = as_task(&g, &s, None);
+    let t = e.spawn(Some(who), &["-t", "cmd", "--", "/bin/sh", "-c", "echo CMD_RAN; sleep 30"]);
+    assert_eq!(t.command, vec!["/bin/sh", "-c", "echo CMD_RAN; sleep 30"]);
+    assert_eq!(t.agent_id, None);
+    e.wait_log(&t.id, "CMD_RAN");
+    let line = spawn_line(&e, who, &["-t", "cmd2", "--", "/bin/sh", "-c", "sleep 30"]);
+    assert!(line.contains(" agent=shell cwd="), "{line}");
+    // An empty or blank --prompt counts as no prompt: the command still runs.
+    let blank = e.spawn(Some(who), &["-t", "blank", "--prompt", "  ", "--", "/bin/sh", "-c", "sleep 30"]);
+    assert_eq!(blank.command[0], "/bin/sh");
+}
+
+/// Matrix 2: no `--agent`, `--prompt` or command starts an interactive shell (`$SHELL`), under an
+/// agent parent as under a shell one (Main spawning a shell; the TUI's plain terminal).
+pub fn spawn_without_agent_prompt_or_command_starts_a_shell() {
+    let e = E2e::new("spawn-shell");
+    let (g, s) = e.group_new("sh", Some("claude"), &[]);
+    e.wait_log(&s, "[fake:claude] READY");
+    let who = as_task(&g, &s, None);
+    let t = e.spawn(Some(who), &["-t", "sh"]);
+    assert_eq!(t.command, vec!["/bin/sh"], "the scrubbed env's $SHELL");
+    assert_eq!(t.agent_id, None);
+    e.send(&t.id, "echo SHELL_$((40+2))");
+    e.wait_log(&t.id, "SHELL_42");
+    assert!(spawn_line(&e, who, &["-t", "sh2"]).contains(" agent=shell cwd="));
+    // A blank --prompt is no prompt: still a shell, not an error.
+    let blank = e.spawn(Some(who), &["-t", "blank", "--prompt", ""]);
+    assert_eq!((blank.command[0].as_str(), blank.agent_id), ("/bin/sh", None));
+
+    let (g2, s2) = e.group_new("sh-parent", None, &["/bin/sh"]);
+    let t2 = e.spawn(Some(as_task(&g2, &s2, None)), &["-t", "sh"]);
+    assert_eq!((t2.command[0].as_str(), t2.agent_id), ("/bin/sh", None));
+}
+
+/// Matrix 3: `--agent shell` (and its aliases) without a prompt starts a shell, even under an
+/// agent parent.
+pub fn spawn_agent_shell_without_prompt_starts_a_shell() {
+    let e = E2e::new("spawn-agent-shell");
+    let (g, s) = e.group_new("as", Some("codex"), &[]);
+    e.wait_log(&s, "[fake:codex] READY");
+    let who = as_task(&g, &s, None);
+    for alias in ["shell", "sh", "bash", "zsh", "SHELL"] {
+        let t = e.spawn(Some(who), &["-t", alias, "--agent", alias]);
+        assert_eq!((t.command[0].as_str(), t.agent_id), ("/bin/sh", None), "--agent {alias}");
+    }
+    assert!(spawn_line(&e, who, &["-t", "s", "--agent", "shell"]).contains(" agent=shell cwd="));
+}
+
+/// Matrix 4: an explicit `--agent` always wins over the parent's agent (with and without a
+/// prompt), from a shell parent and from an agent parent.
+pub fn spawn_explicit_agent_wins_over_the_parent_agent() {
+    let e = E2e::new("spawn-explicit");
+    let (g, s) = e.group_new("ex", Some("claude"), &[]);
+    e.wait_log(&s, "[fake:claude] READY");
+    let who = as_task(&g, &s, None);
+    let t = e.spawn(Some(who), &["-t", "x", "--agent", "codex", "--prompt", "@print EXPLICIT_CODEX"]);
+    assert_eq!(t.agent_id.as_deref(), Some("codex"));
+    assert_eq!(t.command[0], "codex");
+    e.wait_log(&t.id, "\nEXPLICIT_CODEX");
+    let line = spawn_line(&e, who, &["-t", "y", "--agent", "opencode", "--prompt", "@print OC"]);
+    assert!(line.contains(" agent=opencode cwd="), "{line}");
+
+    let (g2, s2) = e.group_new("ex-sh", None, &["/bin/sh"]);
+    let t2 = e.spawn(Some(as_task(&g2, &s2, None)), &["-t", "x", "--agent", "agy", "--prompt", "@print EXPLICIT_AGY"]);
+    assert_eq!(t2.agent_id.as_deref(), Some("agy"));
+    e.wait_log(&t2.id, "\nEXPLICIT_AGY");
+}
+
+/// Matrix 5: `--prompt` without `--agent` (and without a command) runs the parent's own agent:
+/// the steward's ($AGSTEW_TASK_ID), a worker's (nested spawn), or the one `--parent` names.
+pub fn spawn_prompt_without_agent_inherits_the_parent_agent() {
+    let e = E2e::new("spawn-inherit");
+    let (g, s) = e.group_new("in", Some("claude"), &[]);
+    e.wait_log(&s, "[fake:claude] READY");
+    let steward = as_task(&g, &s, None);
+    let t = e.spawn(Some(steward), &["-t", "inherit", "--prompt", "@print INHERITED_CLAUDE"]);
+    assert_eq!(t.agent_id.as_deref(), Some("claude"));
+    assert_eq!(t.parent_id.as_deref(), Some(s.as_str()));
+    assert_eq!(t.command[0], "claude");
+    e.wait_log(&t.id, "\nINHERITED_CLAUDE");
+    // It is a real worker launch: the worker guide is injected for the inherited agent.
+    let inv = e.invocation_for("claude", &t.id);
+    assert_eq!(inv["role"], "worker");
+    let line = spawn_line(&e, steward, &["-t", "inherit2", "--prompt", "@print X"]);
+    assert!(line.contains(" agent=claude cwd="), "{line}");
+
+    // A codex worker spawning with only --prompt gets a codex sub-subtask.
+    let w = e.spawn(Some(steward), &["-t", "codex worker", "--agent", "codex"]);
+    e.wait_log(&w.id, "[fake:codex] READY");
+    let worker = as_task(&g, &w.id, Some(&s));
+    let sub = e.spawn(Some(worker), &["-t", "sub", "--prompt", "@print INHERITED_CODEX"]);
+    assert_eq!((sub.agent_id.as_deref(), sub.parent_id.as_deref()), (Some("codex"), Some(w.id.as_str())));
+    e.wait_log(&sub.id, "\nINHERITED_CODEX");
+
+    // `--parent` picks whose agent is inherited (here the codex worker, called from the steward).
+    let via = e.spawn(Some(steward), &["-t", "via", "--parent", &w.id, "--prompt", "@print VIA_PARENT"]);
+    assert_eq!(via.agent_id.as_deref(), Some("codex"));
+    e.wait_log(&via.id, "\nVIA_PARENT");
+
+    // Outside any pane (no $AGSTEW_TASK_ID) the parent is the group's steward.
+    let out = e.ok(&["spawn", "--json", "-g", &g, "-t", "outside", "--prompt", "@print OUTSIDE"]);
+    let outside: agstew_proto::TaskInfo = serde_json::from_str(&out).unwrap();
+    assert_eq!((outside.agent_id.as_deref(), outside.parent_id.as_deref()), (Some("claude"), Some(s.as_str())));
+}
+
+/// Matrix 6: a non-empty `--prompt` is never silently dropped. With `--agent shell` (or an
+/// alias), with `-- <cmd>`, or without `--agent` under a parent that runs a plain shell, spawn
+/// fails with a clear error, leaves no task behind and does not use up a task number.
+pub fn spawn_prompt_that_a_shell_would_drop_is_refused_without_leftovers() {
+    let e = E2e::new("spawn-refuse");
+    let (g, s) = e.group_new("rf", None, &["/bin/sh"]);
+    let shell_steward = as_task(&g, &s, None);
+    let (g2, s2) = e.group_new("rf-agent", Some("claude"), &[]);
+    e.wait_log(&s2, "[fake:claude] READY");
+    let agent_steward = as_task(&g2, &s2, None);
+    let ids = |gid: &str| -> Vec<String> { e.group(gid).tasks.into_iter().map(|t| t.id).collect() };
+    let (before, before2) = (ids(&g), ids(&g2));
+
+    // Explicit shell + prompt (even under an agent parent).
+    for alias in ["shell", "sh", "bash", "zsh"] {
+        let err = spawn_fails(&e, agent_steward, &["-t", "x", "--agent", alias, "--prompt", "do it"]);
+        assert!(err.contains(&format!("--agent {alias} starts a plain shell, which would ignore --prompt")), "{err}");
+        assert_prompt_error(&err);
+    }
+    // A command + prompt, with or without --agent.
+    for args in [
+        &["-t", "x", "--prompt", "do it", "--", "/bin/sh", "-c", "true"][..],
+        &["-t", "x", "--agent", "claude", "--prompt", "do it", "--", "/bin/sh"],
+    ] {
+        let err = spawn_fails(&e, agent_steward, args);
+        assert!(err.contains("--prompt cannot be combined with an explicit command"), "{err}");
+        assert_prompt_error(&err);
+    }
+    let err = spawn_fails(&e, shell_steward, &["-t", "x", "--prompt", "do it", "--", "/bin/sh"]);
+    assert!(err.contains("cannot be combined"), "{err}");
+    // No --agent while the parent runs a plain shell: from inside its pane, via --parent, and
+    // from outside (the steward is the default parent).
+    let err = spawn_fails(&e, shell_steward, &["-t", "x", "--prompt", "do it"]);
+    assert!(
+        err.contains(&format!("inherit the agent of its parent task {s}, but {s} runs a plain shell (no agent)")),
+        "{err}"
+    );
+    assert_prompt_error(&err);
+    let shell_worker = e.spawn(Some(agent_steward), &["-t", "shell worker"]);
+    let err = spawn_fails(&e, agent_steward, &["-t", "x", "--parent", &shell_worker.id, "--prompt", "do it"]);
+    assert!(err.contains(&format!("parent task {}", shell_worker.id)), "{err}");
+    let out = e.run(&["spawn", "-g", &g, "-t", "x", "--prompt", "do it"]);
+    assert_ne!(out.code, Some(0));
+    assert_prompt_error(&out.stderr);
+
+    // Nothing was created, and no task number was used up: the next spawn gets the next number
+    // (the steward is `.t1`, so the first subtask is `.t2`).
+    let mut expected2 = before2.clone();
+    expected2.push(shell_worker.id.clone());
+    assert_eq!(ids(&g), before, "no task left behind in {g}");
+    assert_eq!(ids(&g2), expected2, "no task left behind in {g2}");
+    assert_eq!(shell_worker.id, format!("{g2}.t2"), "refused spawns must not advance task_seq");
+    let next = e.spawn(Some(shell_steward), &["-t", "next", "--", "/bin/sh", "-c", "sleep 30"]);
+    assert_eq!(next.id, format!("{g}.t2"), "refused spawns must not advance task_seq");
+    let next2 = e.spawn(Some(agent_steward), &["-t", "next", "--prompt", "@print OK"]);
+    assert_eq!(next2.id, format!("{g2}.t3"));
+    // The daemon is still serving.
+    assert_eq!(e.task(&next.id).status, agstew_proto::TaskStatus::Running);
 }

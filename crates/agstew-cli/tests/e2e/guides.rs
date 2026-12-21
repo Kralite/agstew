@@ -16,6 +16,7 @@ pub fn tests() -> Vec<Test> {
         claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not,
         opencode_main_gets_the_reminder_through_a_launch_only_plugin,
         worker_guides_keep_long_waits_in_the_background,
+        steward_guides_explain_how_spawn_picks_the_agent,
     ]
 }
 
@@ -539,4 +540,27 @@ pub fn worker_guides_keep_long_waits_in_the_background() {
     e.wait_until("exited event in the worker's inbox", || {
         e.peek(&w.id).iter().any(|m| m.from_task_id == long.id && format!("{m:?}").contains("code 3"))
     });
+}
+
+/// Every steward guide (each agent, and the generic one a shell Main gets) states, right after
+/// the spawn command, what `--prompt` without `--agent` runs and when a prompt is refused, so
+/// Main never relies on a prompt a plain shell would drop.
+pub fn steward_guides_explain_how_spawn_picks_the_agent() {
+    let e = E2e::new("spawn-rule");
+    let (g, s) = e.group_new("spawn-rule", None, &["/bin/sh"]);
+    for agent in BUILTIN_AGENTS.iter().copied().chain(["shell"]) {
+        let steward = context(&e, agent, &g, &s, None);
+        let spawn_at = steward
+            .find("[--worktree <name>] [-- <cmd>]`. Without `--agent`")
+            .unwrap_or_else(|| panic!("{agent}: the rule must follow the spawn command:\n{steward}"));
+        let rule = &steward[spawn_at..];
+        for needle in [
+            "Without `--agent`, a subtask spawned with `--prompt` runs the agent you are running yourself (its parent's).",
+            "A `--prompt` needs an agent: a spawn that would start a plain shell with it (`--agent shell`, a `-- <cmd>`, or no `--agent` while you run in a plain shell) is refused with an error and creates nothing",
+            "for a command, pass `-- <cmd>` without `--prompt`",
+            "names the `agent=` that runs",
+        ] {
+            assert!(rule.contains(needle), "{agent}: missing {needle:?}");
+        }
+    }
 }

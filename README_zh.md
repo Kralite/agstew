@@ -197,7 +197,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` / `--discard` | 重启后：列出、恢复（全部或部分）或归档旧 Daemon 留下的会话 |
 | `agstew update [--check]` | 自升级到最新发布版并热重载 Daemon |
 | `agstew group list` / `new --name <n> [--agent <id>]` / `rename` / `close` | 管理工作组标签页；新工作组跟随 Main 终端所在目录 |
-| `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <名称>] [--pin\|--no-pin] [-- <cmd>]` | 派生子任务（在任务内部派生时默认不 Pin） |
+| `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <名称>] [--pin\|--no-pin] [-- <cmd>]` | 派生子任务（在任务内部派生时默认不 Pin）；只给 `--prompt` 不给 `--agent` 时运行父任务的 Agent，普通 Shell 会丢弃的 prompt 直接报错；输出写明实际运行的 `agent=` |
 | `agstew report [-s working\|blocked\|done] "<消息>"` | 向父任务信箱汇报 |
 | `agstew card [--title …] [--status …] [--summary …]` | 修改任务卡片（原 `agstew update`，旧写法带卡片参数时仍会自动转发） |
 | `agstew watch` / `agstew wait --any` | 流式事件（Claude `Monitor`）/ 阻塞到下一个事件（`agy` Background Task） |
