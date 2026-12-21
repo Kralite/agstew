@@ -2,6 +2,14 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## 0.1.12
+
+_2026-12-21_
+
+- **`agstew spawn --prompt` without `--agent` runs the parent's agent instead of an empty shell**: a subtask spawned with only `--prompt` (no `--agent`, no `-- <cmd>`) used to start a plain shell and silently drop the prompt, exiting 0. It now runs the agent its parent task is running (`--parent`, else `$AGSTEW_TASK_ID`, else the group's steward), so Main can delegate to its own kind of agent without naming it; an explicit `--agent` still wins. `-- <cmd>`, a spawn with no flags (interactive shell) and `--agent shell` without a prompt are unchanged.
+- **A prompt a shell would drop is refused**: a non-empty `--prompt` with `--agent shell|sh|bash|zsh`, with `-- <cmd>`, or without `--agent` while the parent runs a plain shell now fails with an error that says `--prompt` needs an agent adapter (`--agent <id>`, listing the registered ones) or to drop `--prompt` for a shell or a command. The daemon checks this before it takes a task number, so a refused spawn leaves no task behind and does not use up an id. An empty or blank `--prompt` counts as no prompt.
+- **`spawned` output names the agent that runs**: `spawned task=<id> group=<id> title="..." worktree=<name|-> agent=<id|shell> cwd=<dir>` (the fields before it and `cwd` at the end are unchanged; `--json` already had `agent_id`). The steward guides, `agstew spawn --help` and the docs describe the rule.
+
 ## 0.1.11
 
 _2026-12-17_
