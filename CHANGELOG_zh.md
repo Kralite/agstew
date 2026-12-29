@@ -2,6 +2,11 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## Unreleased
+
+- **Claude Code 重新拉起会话时不再丢失协同指南**：Claude Code 把会话转成后台任务时，会直接重新执行自己的二进制（`--fork-session --resume ...`，不经窗格 Shim），带着 agstew 的 `--settings` 钩子，却不带 `--append-system-prompt`；而 SessionStart 钩子以前只在 `source=resume` 时补充指南。这样的会话（`source` 先是 `fork`，之后是 `clear` 或 `compact`）除了每轮一行的提醒外没有任何指南，Main 可能把「spawn」理解成 Claude 内置的 Agent 工具。现在钩子对 `startup` 以外的所有 `source` 都补充指南（只有 `startup` 是 agstew 自己启动、系统提示词里带指南的进程）：`resume`、`fork`、`clear`、`compact` 以及未知或缺失的 source。因此普通启动的会话在 `/clear` 或压缩之后上下文里会有两份指南，这无害。钩子不再设 matcher，Claude Code 以后新增的 source 也会触发；fork 出的新会话 ID 会替换旧 ID，重启后恢复的是 fork 后的会话。
+- **Main 的每轮提醒可以独立理解**：现在是 `` [agstew] Main: delegate with `agstew spawn` (a subtask in its own pane, not your built-in subagent tool) if ...; scout with 1–2 calls at most. No agstew guide in your context? Run `agstew context --agent <agent>`. ``（Claude Code 与 OpenCode），即使没有指南也点明了该用的命令。
+
 ## 0.1.12
 
 _2026-12-21_

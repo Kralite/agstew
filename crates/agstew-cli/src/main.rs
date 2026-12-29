@@ -716,7 +716,10 @@ Versions compare as SemVer: a local development build (`0.1.6-dev.12+g32d6278`, 
 enum HookEvent {
     /// Emit `SessionStart` JSON context when running inside an `agstew` pane (`{}` outside `agstew`).
     /// With `--agent claude` it reads Claude's hook input on stdin: it records `session_id` for the
-    /// pane's task (resumed after a reboot) and adds the guide only when `source` is `resume`
+    /// pane's task (resumed after a reboot, the latest start's id wins, so a forked session
+    /// replaces the one it came from) and adds the guide for every `source` but `startup`
+    /// (`resume`, `fork`, `clear`, `compact`, unknown or missing): only a `startup` process was
+    /// launched by agstew with the guide in its system prompt
     SessionStart {
         /// Agent whose hook format to emit (`agy` default, `claude` for Claude Code sessions)
         #[arg(long, default_value = "agy")]
@@ -1081,8 +1084,8 @@ fn main() -> Result<()> {
 fn run_session_start_hook(agent: &str) -> Result<()> {
     let registry = AgentRegistry::default();
     // Claude passes `{"session_id", "source", ...}` on stdin: record the session (to resume it
-    // after a reboot); only a resumed conversation needs the guide again (a new one has it from
-    // `--append-system-prompt`).
+    // after a reboot; a fork reports its new id, which replaces the old one); every start but
+    // `startup` may lack the guide in its system prompt (see `session_start_needs_guide`).
     let mut source = None;
     if agent == "claude" {
         use std::io::{IsTerminal, Read};
@@ -1097,7 +1100,7 @@ fn run_session_start_hook(agent: &str) -> Result<()> {
             source = v.get("source").and_then(|x| x.as_str()).map(str::to_string);
         }
     }
-    if source.as_deref().is_some_and(|s| s != "resume") {
+    if agent == "claude" && !agstew_core::agents::claude::session_start_needs_guide(source.as_deref()) {
         println!("{{}}");
     } else {
         println!("{}", session_start_hook_json(&registry, agent));

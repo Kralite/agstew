@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, steward_turn_reminder, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -231,7 +231,7 @@ impl AgentAdapter for OpenCodeAdapter {
     fn render_hook_output(&self, event: &str, ctx: Option<&TaskSessionEnv>) -> Option<String> {
         // `agstew hook user-prompt-submit --agent opencode` (run by the reminder plugin): the
         // plain line, for Main only.
-        (event == "user-prompt-submit" && ctx?.role == TaskRole::Steward).then(|| STEWARD_TURN_REMINDER.to_string())
+        (event == "user-prompt-submit" && ctx?.role == TaskRole::Steward).then(|| steward_turn_reminder(self.id()))
     }
 
     fn resolve_submit_key(&self, home_dir: &Path) -> String {

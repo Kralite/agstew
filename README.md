@@ -173,7 +173,7 @@ To find the latest release it asks the GitHub API first and, if that fails, read
 
 | Agent | Wake-up mechanism | Context injection | Restore after a reboot |
 |---|---|---|---|
-| `claude` | `Monitor` streaming `agstew watch` | `--append-system-prompt` via pane shim | `--resume <session id>` |
+| `claude` | `Monitor` streaming `agstew watch` | `--append-system-prompt` via pane shim; `SessionStart` hook when that is missing (resume, background job, `/clear`, compaction) | `--resume <session id>` |
 | `agy` | Background Task on `agstew wait --any` | `SessionStart` hook | `--conversation <id>` |
 | `codex` | Main: `codex queue` push (≥ 0.177), else `agstew wait --any` / `inbox` | `-c developer_instructions=…` via pane shim | `codex resume <id>` |
 | `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` instructions | started afresh with the task's context |

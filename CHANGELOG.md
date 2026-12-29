@@ -2,6 +2,11 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## Unreleased
+
+- **Claude Code keeps the coordination guide when it relaunches a session**: when Claude Code turns a session into a background job it relaunches its own binary (`--fork-session --resume ...`, not through the pane shim) with agstew's `--settings` hooks but without `--append-system-prompt`, and the SessionStart hook added the guide only for `source=resume`. Such a session (`source` `fork`, then `clear` or `compact`) ran with no guide but the one-line per-turn reminder, so Main could read "spawn" as Claude's built-in Agent tool. The hook now adds the guide for every `source` except `startup` (the only start agstew launched itself with the guide in the system prompt): `resume`, `fork`, `clear`, `compact`, an unknown or a missing source. After a `/clear` or a compaction in a normally launched session the guide is therefore in the context twice, which is harmless. The hook no longer has a matcher, so it runs for any source Claude Code adds later; a fork's new session id replaces the old one for a restore after a reboot.
+- **Main's per-turn reminder stands on its own**: it now reads `` [agstew] Main: delegate with `agstew spawn` (a subtask in its own pane, not your built-in subagent tool) if ...; scout with 1–2 calls at most. No agstew guide in your context? Run `agstew context --agent <agent>`. `` (Claude Code and OpenCode), naming the command even when the guide is missing.
+
 ## 0.1.12
 
 _2026-12-21_

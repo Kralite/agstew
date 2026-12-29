@@ -151,9 +151,11 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
         .expect("--settings with the resume hook");
     let v: Value = serde_json::from_str(settings).unwrap();
     let hook = &v["hooks"]["SessionStart"][0];
-    // Every session start reports Claude's session id (to resume it after a reboot); only a
-    // resume needs the guide again.
-    assert_eq!(hook["matcher"], "startup|resume|clear|compact");
+    // No matcher: every session start, whatever its source (also `fork` and any source Claude
+    // Code adds later), runs the hook, which reports Claude's session id (to resume it after a
+    // reboot) and decides by `source` whether the guide is needed.
+    assert!(hook.get("matcher").is_none(), "SessionStart must match every source: {hook}");
+    assert_eq!(v["hooks"]["SessionStart"].as_array().map(Vec::len), Some(1), "{v}");
     let cmd = hook["hooks"][0]["command"].as_str().unwrap();
     assert!(cmd.ends_with("hook session-start --agent claude"), "{cmd}");
 
@@ -170,8 +172,10 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
     assert!(ctx.contains("[agstew worker · claude]") && ctx.contains(&w.id), "{ctx}");
     assert_eq!(e.ok(&["hook", "session-start", "--agent", "claude"]).trim(), "{}");
 
-    // Claude's stdin: a new conversation (`startup`, `clear`, ...) records its id and adds
-    // nothing; `resume` records it and adds the guide.
+    // Claude's stdin: every start records its id. Only `startup` (a process agstew launched,
+    // the guide in its system prompt) adds nothing; `resume`, `fork` (Claude Code relaunching a
+    // session as a background job, without `--append-system-prompt`), `clear`, `compact`, an
+    // unknown source and a missing one all add the guide.
     let hook_with = |input: &str| -> Value {
         use std::io::Write;
         let mut c = e.cmd();
@@ -186,15 +190,50 @@ pub fn claude_resume_gets_the_guide_through_a_session_start_hook() {
         let mut child = c.spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "[hook] {input}");
         serde_json::from_slice(&out.stdout).unwrap()
     };
+    let guide_of = |j: &Value| -> Option<String> {
+        j["hookSpecificOutput"]["additionalContext"].as_str().map(str::to_string)
+    };
     let j = hook_with(r#"{"session_id":"11111111-aaaa","source":"startup","hook_event_name":"SessionStart"}"#);
-    assert_eq!(j, serde_json::json!({}));
+    assert_eq!(j, serde_json::json!({}), "[source/startup] nothing added");
     let t = e.wait_task(&w.id, "session id recorded", |t| t.agent_session.is_some());
     assert_eq!(t.agent_session.unwrap().id, "11111111-aaaa");
-    let j = hook_with(r#"{"session_id":"22222222-bbbb","source":"resume"}"#);
-    assert!(j["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains(&w.id));
-    e.wait_task(&w.id, "resumed id recorded", |t| t.agent_session.as_ref().is_some_and(|s| s.id == "22222222-bbbb"));
+    for (n, source) in ["resume", "fork", "clear", "compact", "some-future-source"].into_iter().enumerate() {
+        let id = format!("2222222{n}-{source}");
+        let j = hook_with(&format!(r#"{{"session_id":"{id}","source":"{source}","hook_event_name":"SessionStart"}}"#));
+        assert_eq!(j["hookSpecificOutput"]["hookEventName"], "SessionStart", "[source/{source}] {j}");
+        let ctx = guide_of(&j).unwrap_or_else(|| panic!("[source/{source}] guide missing: {j}"));
+        assert!(ctx.contains("[agstew worker · claude]") && ctx.contains(&w.id), "[source/{source}] {ctx}");
+        // The latest start's id wins: a fork's new id replaces the one it was forked from, so a
+        // restore after a reboot resumes the fork.
+        e.wait_task(&w.id, &format!("[source/{source}] id recorded"), |t| {
+            t.agent_session.as_ref().is_some_and(|a| a.agent == "claude" && a.id == id)
+        });
+    }
+    // Input without a `source` (or no input at all, above) adds the guide too.
+    let j = hook_with(r#"{"session_id":"33333333-cccc","hook_event_name":"SessionStart"}"#);
+    assert!(guide_of(&j).is_some_and(|c| c.contains(&w.id)), "[source/missing] {j}");
+    let j = hook_with("not json");
+    assert!(guide_of(&j).is_some_and(|c| c.contains(&w.id)), "[source/garbage] {j}");
+    // Outside agstew every source adds nothing.
+    for source in ["startup", "resume", "fork", "clear", "compact"] {
+        use std::io::Write;
+        let mut c = e.cmd();
+        c.args(["hook", "session-start", "--agent", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"session_id":"x","source":"{source}"}}"#).as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "[outside/{source}]");
+    }
 }
 
 pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
@@ -258,7 +297,28 @@ pub fn steward_guides_carry_the_delegation_rule_workers_do_not() {
     }
 }
 
-const REMINDER: &str = "[agstew] Main: spawn if this takes more than ~3 tool calls, repeats over a list, has independent parts or changes the system — code or not; scout with 1–2 calls at most, then delegate.";
+/// Main's per-prompt line for `agent`, spelled out. It has to stand on its own when the guide is
+/// not in Main's context (a Claude Code background job relaunched without it): it names
+/// `agstew spawn` (not the agent's own subagent tool) and how to print the guide again.
+fn reminder(agent: &str) -> String {
+    format!("[agstew] Main: delegate with `agstew spawn` (a subtask in its own pane, not your built-in subagent tool) if this takes more than ~3 tool calls, repeats over a list, has independent parts or changes the system — code or not; scout with 1–2 calls at most. No agstew guide in your context? Run `agstew context --agent {agent}`.")
+}
+
+/// The reminder line is one line and its recovery command works: `agstew context --agent <a>`
+/// in Main's environment prints Main's guide for that agent (with its spawn command).
+fn assert_reminder_recovers_the_guide(e: &E2e, agent: &str, group: &str, main: &str) {
+    let line = reminder(agent);
+    assert!(!line.contains('\n'), "[reminder/{agent}] one line");
+    assert!(line.contains("`agstew spawn`") && line.contains("not your built-in subagent tool"), "[reminder/{agent}]");
+    let cmd = format!("`agstew context --agent {agent}`");
+    assert!(line.contains(&cmd), "[reminder/{agent}] names {cmd}");
+    let guide = context(e, agent, group, main, None);
+    assert!(
+        guide.contains(main) && guide.contains("Delegation first: you are the coordinator."),
+        "[reminder/{agent}] {cmd} prints Main's guide:\n{guide}"
+    );
+    assert!(guide.contains("agstew spawn --title"), "[reminder/{agent}] guide has the spawn command:\n{guide}");
+}
 
 /// Main's Claude gets a `UserPromptSubmit` hook (session `--settings`, no global config) that
 /// adds one reminder line to every prompt; a worker's Claude has no such hook, and the hook
@@ -324,7 +384,8 @@ pub fn claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not() {
     assert_eq!(out.lines().count(), 1, "[hook/main] exactly one line: {out:?}");
     let j: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(j["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
-    assert_eq!(j["hookSpecificOutput"]["additionalContext"], REMINDER, "[hook/main]");
+    assert_eq!(j["hookSpecificOutput"]["additionalContext"], reminder("claude"), "[hook/main]");
+    assert_reminder_recovers_the_guide(&e, "claude", &g, &s);
     // The same line every turn: it does not grow.
     assert_eq!(hook(Some((&s, None)), &sock), out, "[hook/main] does not accumulate");
     assert_eq!(hook(Some((&w.id, Some(&s))), &sock), "", "[hook/worker] nothing");
@@ -422,7 +483,8 @@ pub fn opencode_main_gets_the_reminder_through_a_launch_only_plugin() {
         assert!(out.status.success());
         String::from_utf8_lossy(&out.stdout).to_string()
     };
-    assert_eq!(hook(&s, None), format!("{REMINDER}\n"), "[hook/main]");
+    assert_eq!(hook(&s, None), format!("{}\n", reminder("opencode")), "[hook/main]");
+    assert_reminder_recovers_the_guide(&e, "opencode", &g, &s);
     assert_eq!(hook(&w.id, Some(&s)), "", "[hook/worker]");
 
     // The plugin itself, driven the way opencode calls its hooks (needs node on PATH).
@@ -461,7 +523,7 @@ console.log(JSON.stringify([await turn("s1"), await turn("s1")]));
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let once = serde_json::json!(["base", REMINDER]);
+    let once = serde_json::json!(["base", reminder("opencode")]);
     // One line per request, the same on every turn (never accumulates).
     assert_eq!(drive(&s, None), serde_json::json!([[once, once], [once, once]]), "[plugin/main]");
     let none = serde_json::json!(["base"]);

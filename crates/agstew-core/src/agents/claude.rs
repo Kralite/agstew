@@ -1,5 +1,5 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, steward_turn_reminder, WORKER_DONE_RULE,
     is_passthrough_invocation, submit::inspect_claude_submit_key, AgentAdapter, LaunchPlan,
     ShimExecPlan, TaskSessionEnv,
 };
@@ -10,10 +10,12 @@ use std::path::Path;
 pub struct ClaudeAdapter;
 
 /// `--settings` JSON registering a SessionStart hook that runs
-/// `agstew hook session-start --agent claude`: it records the session id with the daemon (for
-/// a resume after a reboot) and, for a resumed conversation, prints the guide. For Main (the
+/// `agstew hook session-start --agent claude` on every session start (no matcher, so a source
+/// Claude Code adds later still runs it): it records the session id with the daemon (for a
+/// resume after a reboot) and prints the guide unless [`session_start_needs_guide`] says the
+/// system prompt already has it. For Main (the
 /// steward) only, it also registers a `UserPromptSubmit` hook running
-/// `agstew hook user-prompt-submit --agent claude`, which adds [`STEWARD_TURN_REMINDER`] to
+/// `agstew hook user-prompt-submit --agent claude`, which adds [`steward_turn_reminder`] to
 /// each prompt while the `delegation_reminder` setting is on.
 pub fn session_hook_settings(ctx: &TaskSessionEnv) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
@@ -21,7 +23,7 @@ pub fn session_hook_settings(ctx: &TaskSessionEnv) -> Option<String> {
     let command = format!("\"{}\" hook session-start --agent claude", exe.display());
     let mut hooks = serde_json::json!({
         "SessionStart": [
-            { "matcher": "startup|resume|clear|compact", "hooks": [ { "type": "command", "command": command } ] }
+            { "hooks": [ { "type": "command", "command": command } ] }
         ]
     });
     if ctx.role == TaskRole::Steward {
@@ -30,6 +32,21 @@ pub fn session_hook_settings(ctx: &TaskSessionEnv) -> Option<String> {
             serde_json::json!([ { "hooks": [ { "type": "command", "command": command, "timeout": 5 } ] } ]);
     }
     Some(serde_json::json!({ "hooks": hooks }).to_string())
+}
+
+/// Whether Claude's SessionStart hook has to add the guide for this hook input `source`.
+///
+/// Only `startup` is a process agstew launched itself (the pane shim or a direct launch), whose
+/// system prompt carries the guide from `--append-system-prompt`. Every other start may lack it:
+/// a resumed conversation keeps the system prompt it was created with (`resume`), and Claude
+/// Code relaunches its own binary without `--append-system-prompt` (but with the `--settings`
+/// hooks and the pane's environment) when it turns a session into a background job (`fork`),
+/// before a `/clear` or a compaction in that process (`clear`, `compact`). A process cannot tell
+/// which kind it is (its environment is inherited), so all of these, an unknown future source
+/// and a missing one get the guide; in a shim-launched process a `/clear` or a compaction then
+/// carries it twice, which is harmless.
+pub fn session_start_needs_guide(source: Option<&str>) -> bool {
+    source != Some("startup")
 }
 
 impl ClaudeAdapter {
@@ -157,8 +174,10 @@ impl AgentAdapter for ClaudeAdapter {
         args.push("--append-system-prompt".to_string());
         args.push(self.render_guide(ctx));
         // A resumed conversation (`--resume`, `-c`, `/resume`) keeps the system prompt it was
-        // created with, so `--append-system-prompt` alone doesn't reach it. A session-scoped
-        // SessionStart hook (matcher "resume") adds the guide as context in that case.
+        // created with, and Claude Code's own relaunch of a session as a background job drops
+        // `--append-system-prompt`, so that alone doesn't reach them. A session-scoped
+        // SessionStart hook adds the guide as context for every start but `startup`
+        // (`session_start_needs_guide`).
         if !orig_args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
             if let Some(settings) = session_hook_settings(ctx) {
                 args.push("--settings".to_string());
@@ -179,7 +198,7 @@ impl AgentAdapter for ClaudeAdapter {
                 serde_json::json!({
                     "hookSpecificOutput": {
                         "hookEventName": "UserPromptSubmit",
-                        "additionalContext": STEWARD_TURN_REMINDER,
+                        "additionalContext": steward_turn_reminder(self.id()),
                     }
                 })
                 .to_string(),
@@ -202,5 +221,35 @@ impl AgentAdapter for ClaudeAdapter {
 
     fn resolve_submit_key(&self, home_dir: &Path) -> String {
         inspect_claude_submit_key(home_dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_startup_skips_the_guide() {
+        assert!(!session_start_needs_guide(Some("startup")));
+        for source in [Some("resume"), Some("fork"), Some("clear"), Some("compact"), Some("later"), Some(""), None] {
+            assert!(session_start_needs_guide(source), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn session_start_hook_has_no_matcher() {
+        let ctx = TaskSessionEnv {
+            group_id: "g1".into(),
+            task_id: "g1.t1".into(),
+            parent_id: None,
+            role: TaskRole::Steward,
+            socket_path: None,
+            cwd: None,
+        };
+        let v: serde_json::Value = serde_json::from_str(&session_hook_settings(&ctx).unwrap()).unwrap();
+        let entries = v["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].get("matcher").is_none(), "{v}");
+        assert!(v["hooks"]["UserPromptSubmit"].is_array(), "{v}");
     }
 }

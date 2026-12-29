@@ -173,7 +173,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 
 | Agent | 唤醒机制 | 上下文注入 | 重启后恢复 |
 |---|---|---|---|
-| `claude` | `Monitor` 流式读取 `agstew watch` | 窗格 Shim 追加 `--append-system-prompt` | `--resume <会话 ID>` |
+| `claude` | `Monitor` 流式读取 `agstew watch` | 窗格 Shim 追加 `--append-system-prompt`；缺失时（恢复会话、后台任务、`/clear`、压缩）由 `SessionStart` 钩子补充 | `--resume <会话 ID>` |
 | `agy` | Background Task 挂起 `agstew wait --any` | `SessionStart` 钩子 | `--conversation <id>` |
 | `codex` | Main：`codex queue` 推送（≥ 0.177），否则 `agstew wait --any` / `inbox` | 窗格 Shim 追加 `-c developer_instructions=…` | `codex resume <id>` |
 | `opencode` | `agstew wait --any` / `inbox` | `OPENCODE_CONFIG_CONTENT` 中的 instructions | 带任务上下文重新启动 |
