@@ -167,8 +167,8 @@ fn update_installs_newer_release_and_keeps_install_on_failure() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `--version` reports the build version (`build.rs`): the `Cargo.toml` version on a release
-/// tag or without git, else `<next>-dev.<n>+g<sha>[.dirty]`.
+/// `--version` reports the build version (`build.rs`): the `Cargo.toml` version on a clean
+/// release tag or without git, else `<next>-dev.<n>+g<sha>`.
 #[test]
 fn version_is_the_build_version() {
     let d = tmp("version");
@@ -178,9 +178,9 @@ fn version_is_the_build_version() {
     if v != env!("CARGO_PKG_VERSION") {
         let (pre, meta) = v.split_once('+').unwrap_or_else(|| panic!("dev version without +g<sha>: {v}"));
         let (core, n) = pre.split_once("-dev.").unwrap_or_else(|| panic!("{v}"));
-        assert!(n.parse::<u64>().is_ok_and(|n| n > 0), "{v}");
+        assert!(n.parse::<u64>().is_ok(), "{v}");
         assert_eq!(core.split('.').filter(|p| p.parse::<u64>().is_ok()).count(), 3, "{v}");
-        let sha = meta.strip_prefix('g').unwrap().trim_end_matches(".dirty");
+        let sha = meta.strip_prefix('g').unwrap();
         assert!(sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()), "{v}");
     }
     let _ = std::fs::remove_dir_all(&d);

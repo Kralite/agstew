@@ -666,6 +666,27 @@ impl Grid {
         self.col_clamp();
     }
 
+    pub fn col_tabs(&mut self, count: u16) {
+        for _ in 0..count {
+            if self.pos.col >= self.size.cols - 1 {
+                self.col_clamp();
+                break;
+            }
+            self.col_tab();
+        }
+    }
+
+    pub fn col_backtab(&mut self, count: u16) {
+        self.col_clamp();
+        for _ in 0..count {
+            if self.pos.col == 0 {
+                break;
+            }
+            let rem = self.pos.col % 8;
+            self.pos.col -= if rem == 0 { 8 } else { rem };
+        }
+    }
+
     pub fn col_set(&mut self, i: u16) {
         self.pos.col = i;
         self.col_clamp();
