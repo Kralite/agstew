@@ -2,6 +2,14 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## 0.1.13
+
+_2026-12-30_
+
+- **修复 `agy` 等使用 `CSI Z` / `CSI I` 终端程序的同行编辑错位**：内置的 `vt100` 现已在 `csi_dispatch` 中支持 `CSI Pn Z`（CBT，向后制表）与 `CSI Pn I`（CHT，向前制表），修复在 `TERM=xterm-256color` 下向左跳到制表位时被忽略、导致光标停留在行尾并破坏行中退格/编辑的问题。同时更新 `build.rs`，使发布标签上存在未提交的已跟踪修改时报告 `<next>-dev.0+g<sha>`（不再带 `.dirty` 后缀）。
+- **多 TUI 连接时活跃窗口可收回 PTY 尺寸**：多个不同窗口大小的 TUI 同时连接到同一个 Daemon 时，当前活跃的 TUI 现在可以从更宽但空闲的 TUI 手中收回 PTY 尺寸，不再卡在空闲客户端的较大尺寸上。
+- **新增用户级 `auto_approve` 设置，自动为新派生的 Agent 任务开启免确认模式**：在 Daemon 设置和 TUI 设置弹窗中新增 `auto_approve`（`Auto-Approve New Agent Tasks`，重启后持久化）。开启后，新派生的 Agent 任务会自动附带对应适配器的免确认参数或环境变量（`agy` / `claude`：`--dangerously-skip-permissions`，`codex`：`--full-auto`，`opencode`：`OPENCODE_CONFIG_CONTENT={"permission":"allow"}`，自定义适配器：`auto_approve_args`）。
+
 ## 0.1.12
 
 _2026-12-21_
