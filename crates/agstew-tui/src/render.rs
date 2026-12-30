@@ -363,6 +363,8 @@ pub struct UiPreferences {
     pub save_screen_history: bool,
     /// Mirror of `DaemonSettings::delegation_reminder`.
     pub delegation_reminder: bool,
+    /// Mirror of `DaemonSettings::auto_approve`.
+    pub auto_approve: bool,
 }
 
 impl Default for UiPreferences {
@@ -375,6 +377,7 @@ impl Default for UiPreferences {
             notifications_enabled: true,
             save_screen_history: true,
             delegation_reminder: true,
+            auto_approve: false,
         }
     }
 }
@@ -3377,6 +3380,10 @@ fn render_modal(
                 format!(
                     "Main: Delegation Reminder Per Turn < {} >",
                     if prefs.delegation_reminder { "On" } else { "Off" }
+                ),
+                format!(
+                    "Auto-Approve New Agent Tasks       < {} >",
+                    if prefs.auto_approve { "On" } else { "Off" }
                 ),
                 "Clear Active Text Selection        [ Enter ]".to_string(),
             ];

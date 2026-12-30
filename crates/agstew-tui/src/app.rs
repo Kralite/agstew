@@ -58,7 +58,15 @@ pub struct TuiApp {
     /// Session page shown in the lower track.
     session_page: usize,
     screens: HashMap<TaskId, ScreenSnapshot>,
+    /// Size this TUI last gave each pane's PTY (sent again only when its pane changes size).
     known_pane_sizes: HashMap<TaskId, (u16, u16)>,
+    /// The user acted in this TUI (key, mouse, window resize) since the last refresh: the next
+    /// refresh gives every pane's PTY this TUI's pane size again where the daemon reports
+    /// another one. Several TUIs share one daemon (and its preview, which is daemon-side
+    /// state), and each resizes the PTYs to its own panes; without this the TUI the user is
+    /// looking at never took the size back from another one with wider panes, so long lines
+    /// ran past its pane borders until its own window changed size.
+    reassert_pane_sizes: bool,
     selection: Option<PaneSelection>,
     prefs: UiPreferences,
     last_hit: HitMap,
@@ -183,6 +191,7 @@ impl TuiApp {
             prefs.notifications_enabled = settings.notifications_enabled;
             prefs.save_screen_history = settings.save_screen_history;
             prefs.delegation_reminder = settings.delegation_reminder;
+            prefs.auto_approve = settings.auto_approve;
         }
 
         let mut groups = Self::fetch_groups(&mut client).await.unwrap_or_default();
@@ -239,6 +248,7 @@ impl TuiApp {
             session_page: 0,
             screens: HashMap::new(),
             known_pane_sizes: HashMap::new(),
+            reassert_pane_sizes: true,
             selection: None,
             prefs,
             last_hit: HitMap::default(),
@@ -820,19 +830,16 @@ impl TuiApp {
         } else {
             self.last_hit.panes.clone()
         };
-        for pane_box in panes {
-            let r = pane_box.inner_rect.height;
-            let c = pane_box.inner_rect.width;
-            if r >= 2 && c >= 8 && self.known_pane_sizes.get(&pane_box.task_id) != Some(&(r, c)) {
-                let _ = self
-                    .rpc(&RpcRequest::ResizePty {
-                        task_id: pane_box.task_id.clone(),
-                        rows: r,
-                        cols: c,
-                    })
-                    .await;
-                self.known_pane_sizes.insert(pane_box.task_id.clone(), (r, c));
-            }
+        let reassert = std::mem::take(&mut self.reassert_pane_sizes);
+        for (task_id, rows, cols) in pane_resizes(&panes, &self.known_pane_sizes, &self.screens, reassert) {
+            let _ = self
+                .rpc(&RpcRequest::ResizePty {
+                    task_id: task_id.clone(),
+                    rows,
+                    cols,
+                })
+                .await;
+            self.known_pane_sizes.insert(task_id, (rows, cols));
         }
 
         let group = &self.groups[self.active_group_idx];
@@ -1706,6 +1713,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        auto_approve: None,
                     })
                     .await;
             }
@@ -1730,6 +1738,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        auto_approve: None,
                     })
                     .await;
             }
@@ -1754,6 +1763,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        auto_approve: None,
                     })
                     .await;
             }
@@ -1771,6 +1781,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: Some(on),
                         delegation_reminder: None,
+                        auto_approve: None,
                     })
                     .await
                 {
@@ -1795,6 +1806,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: Some(on),
+                        auto_approve: None,
                     })
                     .await
                 {
@@ -1807,6 +1819,31 @@ impl TuiApp {
                 }
             }
             8 => {
+                let on = !self.prefs.auto_approve;
+                if let Some(RpcResponse::Settings { settings }) = self
+                    .rpc(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: None,
+                        blocked_escalation_ms: None,
+                        notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: None,
+                        auto_approve: Some(on),
+                    })
+                    .await
+                {
+                    self.prefs.auto_approve = settings.auto_approve;
+                    self.status_notice = Some(if settings.auto_approve {
+                        "Newly spawned agent tasks start in auto-approve mode (agy/claude bypass, codex --full-auto, opencode allow)".into()
+                    } else {
+                        "Newly spawned agent tasks use each agent's normal approval prompts".into()
+                    });
+                }
+            }
+            9 => {
                 self.selection = None;
                 self.status_notice = Some("Selection cleared".to_string());
             }
@@ -1828,6 +1865,7 @@ impl TuiApp {
                 notifications_enabled: Some(on),
                 save_screen_history: None,
                 delegation_reminder: None,
+                auto_approve: None,
             })
             .await;
         if let Some(RpcResponse::Settings { settings }) = resp {
@@ -3704,6 +3742,8 @@ impl TuiApp {
     async fn dispatch_event(&mut self, ev: Event) -> bool {
         // Any input may change the screen (hover, focus, a key): draw the next frame.
         self.dirty = true;
+        // The user is in this TUI: its pane sizes win over another TUI's (see the field).
+        self.reassert_pane_sizes = true;
         if let Event::Mouse(m) = &ev {
             self.track_left_button(m);
         }
@@ -3936,7 +3976,7 @@ const SESSION_MIN_RESIZE_HEIGHT: u16 = crate::render::SESSION_MIN_BOX_HEIGHT;
 
 /// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
 /// clear selection).
-const SETTINGS_ROWS: usize = 9;
+const SETTINGS_ROWS: usize = 10;
 
 /// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
 /// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.
@@ -4013,9 +4053,94 @@ fn is_copy_chord(key: &KeyEvent) -> bool {
         || (m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT)))
 }
 
+/// The `(task, rows, cols)` PTY resizes that make every pane's PTY match the pane's inner size:
+/// a pane whose size differs from the one this TUI last sent (`known`), and, when `reassert`,
+/// also one whose PTY the daemon reports (`screens`, last fetched) at another size, which is
+/// what another TUI with different panes leaves behind. Panes too small to use are skipped.
+fn pane_resizes(
+    panes: &[crate::render::PaneHitBox],
+    known: &HashMap<TaskId, (u16, u16)>,
+    screens: &HashMap<TaskId, ScreenSnapshot>,
+    reassert: bool,
+) -> Vec<(TaskId, u16, u16)> {
+    let mut out: Vec<(TaskId, u16, u16)> = Vec::new();
+    for pane in panes {
+        let size = (pane.inner_rect.height, pane.inner_rect.width);
+        if size.0 < 2 || size.1 < 8 || out.iter().any(|(t, ..)| t == &pane.task_id) {
+            continue;
+        }
+        let sent = known.get(&pane.task_id) == Some(&size);
+        let daemon_differs = screens
+            .get(&pane.task_id)
+            .is_some_and(|s| (s.rows, s.cols) != size);
+        if !sent || (reassert && daemon_differs) {
+            out.push((pane.task_id.clone(), size.0, size.1));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pane(task_id: &str, cols: u16, rows: u16) -> crate::render::PaneHitBox {
+        crate::render::PaneHitBox {
+            task_id: task_id.into(),
+            col_index: 0,
+            pane_index: 0,
+            is_preview: false,
+            outer_rect: Rect::new(0, 0, cols + 2, rows + 2),
+            header_rect: Rect::default(),
+            inner_rect: Rect::new(1, 1, cols, rows),
+            pin_btn_rect: None,
+            close_btn_rect: None,
+        }
+    }
+
+    fn screen(task_id: &str, cols: u16, rows: u16) -> ScreenSnapshot {
+        ScreenSnapshot {
+            task_id: task_id.into(),
+            rows,
+            cols,
+            cursor_row: 0,
+            cursor_col: 0,
+            hide_cursor: false,
+            scrollback_offset: 0,
+            alternate_screen: false,
+            mouse_protocol: false,
+            lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pane_resizes_follow_pane_changes_and_take_back_a_pty_another_tui_resized() {
+        let panes = vec![pane("g1.t1", 113, 40), pane("g1.t4", 77, 40)];
+        let mut known = HashMap::new();
+        let mut screens = HashMap::new();
+        // First frame: every pane is sent.
+        assert_eq!(
+            pane_resizes(&panes, &known, &screens, false),
+            vec![("g1.t1".into(), 40, 113), ("g1.t4".into(), 40, 77)]
+        );
+        known.insert("g1.t1".to_string(), (40, 113));
+        known.insert("g1.t4".to_string(), (40, 77));
+        screens.insert("g1.t1".to_string(), screen("g1.t1", 113, 40));
+        screens.insert("g1.t4".to_string(), screen("g1.t4", 77, 40));
+        // Nothing changed: nothing sent, also when the user acts.
+        assert!(pane_resizes(&panes, &known, &screens, true).is_empty());
+        // Another TUI (a wider window, Main alone in its row) resized Main to 256 columns.
+        screens.insert("g1.t1".to_string(), screen("g1.t1", 256, 60));
+        // Left alone while this TUI is idle: two TUIs never fight on their own.
+        assert!(pane_resizes(&panes, &known, &screens, false).is_empty());
+        // Once the user acts here, Main gets this pane's width back.
+        assert_eq!(pane_resizes(&panes, &known, &screens, true), vec![("g1.t1".into(), 40, 113)]);
+        // A pane change (preview closed: Main takes the full width) is always sent.
+        let wide = vec![pane("g1.t1", 163, 40)];
+        assert_eq!(pane_resizes(&wide, &known, &screens, false), vec![("g1.t1".into(), 40, 163)]);
+        // Too small to use: skipped.
+        assert!(pane_resizes(&[pane("g1.t9", 6, 40)], &known, &screens, true).is_empty());
+    }
 
     #[test]
     fn copy_chord_matches_cmd_c_and_ctrl_shift_c_but_not_ctrl_c() {

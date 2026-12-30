@@ -214,6 +214,27 @@ impl AgentAdapter for OpenCodeAdapter {
         })
     }
 
+    fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
+        if let Some((_, val)) = plan
+            .extra_envs
+            .iter_mut()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        {
+            let mut obj: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(val).unwrap_or_default();
+            obj.insert(
+                "permission".to_string(),
+                serde_json::Value::String("allow".to_string()),
+            );
+            *val = serde_json::Value::Object(obj).to_string();
+        } else {
+            plan.extra_envs.push((
+                "OPENCODE_CONFIG_CONTENT".to_string(),
+                r#"{"permission":"allow"}"#.to_string(),
+            ));
+        }
+    }
+
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan> {
         if is_passthrough_invocation(self, orig_args) {
             return Ok(ShimExecPlan {

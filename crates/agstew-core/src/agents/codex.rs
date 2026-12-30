@@ -106,6 +106,12 @@ impl AgentAdapter for CodexAdapter {
         })
     }
 
+    fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
+        if !plan.command.is_empty() && !plan.command.iter().any(|a| a == "--full-auto") {
+            plan.command.insert(1, "--full-auto".to_string());
+        }
+    }
+
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan> {
         let already_set = orig_args
             .iter()

@@ -512,16 +512,22 @@ impl StewardEngine {
         let (command, guide, agent_id, replay) = match &plan {
             TaskPlan::ResumeAgent { agent, session_id } => {
                 let adapter = registry.resolve(agent).ok_or_else(|| anyhow!("agent {agent} is not registered"))?;
-                let lp = adapter
+                let mut lp = adapter
                     .build_resume_launch(&ctx, session_id)?
                     .ok_or_else(|| anyhow!("{agent} cannot resume"))?;
+                if settings.auto_approve {
+                    adapter.apply_auto_approve(&mut lp);
+                }
                 extra_env.extend(lp.extra_envs);
                 (lp.command, adapter.render_guide(&ctx), Some(adapter.id().to_string()), None)
             }
             TaskPlan::FreshAgent { agent, reason } => {
                 let adapter = registry.resolve(agent).ok_or_else(|| anyhow!("agent {agent} is not registered"))?;
                 let prompt = fresh_agent_prompt(t, reason, end, &plain_tail(&history, 20));
-                let lp = adapter.build_direct_launch(&ctx, Some(&prompt))?;
+                let mut lp = adapter.build_direct_launch(&ctx, Some(&prompt))?;
+                if settings.auto_approve {
+                    adapter.apply_auto_approve(&mut lp);
+                }
                 extra_env.extend(lp.extra_envs);
                 lost.push(format!("{tid}: {} could not resume its session ({reason}); it started afresh with the task's context", adapter.card_label()));
                 if let Some(id) = lp.session_id.clone() {

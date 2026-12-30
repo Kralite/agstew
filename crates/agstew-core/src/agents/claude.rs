@@ -123,6 +123,15 @@ impl AgentAdapter for ClaudeAdapter {
         })
     }
 
+    fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
+        if !plan.command.is_empty()
+            && !plan.command.iter().any(|a| a == "--dangerously-skip-permissions")
+        {
+            plan.command
+                .insert(1, "--dangerously-skip-permissions".to_string());
+        }
+    }
+
     fn session_id_env(&self) -> Option<&str> {
         Some("CLAUDE_CODE_SESSION_ID")
     }

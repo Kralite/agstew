@@ -9,7 +9,7 @@ use agstew_proto::{NotificationHandler, NotificationKind, RpcRequest, RpcRespons
 use agstew_server::UdsClient;
 use agstew_tui::render::{InputMode, PromptModal};
 use agstew_tui::HeadlessTui;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 use std::time::{Duration, Instant};
 
 pub fn tests() -> Vec<Test> {
@@ -23,6 +23,7 @@ pub fn tests() -> Vec<Test> {
         drag_reorders_cards_splits_panes_and_resizes_columns,
         detach_and_reattach_restore_the_same_workspace,
         window_resize_scrollback_and_alternate_screen_apps,
+        two_tuis_of_different_widths_share_ptys_and_the_one_in_use_sizes_them,
         pages_pane_buttons_theme_and_worktree_checkbox,
         close_dialog_offers_worktree_removal_based_on_its_state,
         text_fields_edit_at_the_cursor,
@@ -574,6 +575,59 @@ pub fn detach_and_reattach_restore_the_same_workspace() {
         let d = t2.hit_map().detach_btn_rect.expect("detach button");
         t2.click(d.x + 1, d.y).await.unwrap();
         assert!(t2.should_quit());
+    });
+}
+
+/// Every PTY of `t`'s panes has `t`'s pane size (as the daemon last reported it).
+fn ptys_fit(t: &HeadlessTui) -> bool {
+    t.hit_map().panes.iter().all(|p| {
+        t.screen(&p.task_id).is_some_and(|scr| (scr.rows, scr.cols) == (p.inner_rect.height, p.inner_rect.width))
+    })
+}
+
+/// Two TUIs on one daemon (a narrow and a wide terminal window): opening the preview (daemon-side
+/// state) re-lays out both and each resizes the shared PTYs to its own panes. The wide one going
+/// last left Main wider than the narrow TUI's pane, and the narrow one never took it back (it
+/// only resized a pane whose own size changed), so long lines ran past its pane borders until
+/// its window was resized. Now the TUI the user acts in takes the PTYs back, and an idle one
+/// does not fight for them.
+pub fn two_tuis_of_different_widths_share_ptys_and_the_one_in_use_sizes_them() {
+    let e = E2e::new("tui-two-widths");
+    let (g, s) = e.group_new("tw", None, &["/bin/sh"]);
+    let a = e.spawn(Some(as_task(&g, &s, None)), &["-t", "alpha", "--", "/bin/sh", "-c", "echo TW_ALPHA; exec /bin/sh"]).id;
+
+    block_on(async {
+        let mut narrow = attach(&e).await;
+        see(&mut narrow, &format!("🏠 {} · Main", sid(&s))).await;
+        until(&mut narrow, "PTYs fit the narrow TUI", ptys_fit).await;
+
+        // The preview opens in the narrow TUI; the wide one (another window) follows it.
+        click_text(&mut narrow, &format!("{} · alpha", sid(&a))).await;
+        see(&mut narrow, &format!("🔍 Preview {} · alpha", sid(&a))).await;
+        until(&mut narrow, "PTYs fit the narrow TUI with the preview", ptys_fit).await;
+        let narrow_main = narrow.hit_map().panes.iter().find(|p| p.task_id == s).expect("Main pane").inner_rect;
+
+        let mut wide = HeadlessTui::attach(&e.sock, &e.project.display().to_string(), 268, 60).await.unwrap();
+        wide.disable_auto_copy();
+        see(&mut wide, &format!("🔍 Preview {} · alpha", sid(&a))).await;
+        until(&mut wide, "PTYs fit the wide TUI", ptys_fit).await;
+        let wide_main = wide.hit_map().panes.iter().find(|p| p.task_id == s).expect("Main pane").inner_rect;
+        assert!(wide_main.width > narrow_main.width, "{wide_main:?} vs {narrow_main:?}");
+
+        // The narrow TUI left idle does not fight back: the PTYs keep the wide TUI's sizes.
+        narrow.tick().await.unwrap();
+        narrow.tick().await.unwrap();
+        assert_eq!(narrow.screen(&s).map(|scr| scr.cols), Some(wide_main.width));
+
+        // The user moves the pointer in the narrow TUI: its panes size the PTYs again.
+        narrow.mouse(MouseEventKind::Moved, 0, H - 1, KeyModifiers::NONE).await.unwrap();
+        until(&mut narrow, "PTYs fit the narrow TUI again after input", ptys_fit).await;
+        assert_eq!(narrow.screen(&s).map(|scr| scr.cols), Some(narrow_main.width));
+
+        // And the wide TUI, idle, leaves them so.
+        wide.tick().await.unwrap();
+        narrow.tick().await.unwrap();
+        assert!(ptys_fit(&narrow), "an idle TUI must not take the PTYs back");
     });
 }
 
@@ -1183,6 +1237,15 @@ pub fn notifications_switch_in_settings_and_the_center() {
         t.key(KeyCode::Left).await.unwrap();
         see(&mut t, "Main: Delegation Reminder Per Turn < On >").await;
         assert!(settings(&e).await.delegation_reminder, "[reminder/settings] back on");
+        // Row 8: Auto-approve for newly spawned agent tasks (off by default).
+        see(&mut t, "Auto-Approve New Agent Tasks       < Off >").await;
+        t.key(KeyCode::Down).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        see(&mut t, "Auto-Approve New Agent Tasks       < On >").await;
+        assert!(settings(&e).await.auto_approve, "[auto_approve/settings] reaches the daemon");
+        t.key(KeyCode::Left).await.unwrap();
+        see(&mut t, "Auto-Approve New Agent Tasks       < Off >").await;
+        assert!(!settings(&e).await.auto_approve, "[auto_approve/settings] back off");
         t.key(KeyCode::Esc).await.unwrap();
         assert!(!settings(&e).await.notifications_enabled, "[switch/settings] reaches the daemon");
         until(&mut t, "every marker hidden", marked_off).await;

@@ -54,7 +54,7 @@ cargo test --workspace
 
 `crates/agstew-cli/build.rs` sets the version every build reports (`agstew --version`, the TUI's top bar, saved snapshots; `agstew_proto::build_version()`), never `Cargo.toml`:
 - exactly on a release tag `vX.Y.Z`, without git, outside a checkout (source tarball) or in a shallow clone without tags: the `Cargo.toml` version, plain `X.Y.Z` (so every release build, `release-build.yml` and `release-macos.sh stage` alike, reports the tag's version, which `release-macos.sh verify` checks);
-- any other commit: `<next>-dev.<commits since the tag>+g<short sha>[.dirty]` from `git describe --tags --match 'v[0-9]*' --exclude '*-*'`, e.g. `v0.1.5-12-g32d6278` → `0.1.6-dev.12+g32d6278`; `<next>` is the tag's patch + 1 (or the `Cargo.toml` version when higher), `.dirty` when tracked files differ from the commit;
+- any other commit (or a release tag with uncommitted tracked changes): `<next>-dev.<commits since the tag>+g<short sha>` from `git describe --tags --match 'v[0-9]*' --exclude '*-*'`, e.g. `v0.1.5-12-g32d6278` → `0.1.6-dev.12+g32d6278`; `<next>` is the tag's patch + 1 (or the `Cargo.toml` version when higher);
 - `AGSTEW_BUILD_VERSION=<v>` in the build environment overrides both.
 `agstew update` compares versions as SemVer (`0.1.5 < 0.1.6-dev.N < 0.1.6`; `+…` ignored) and says when it runs on a development build.
 

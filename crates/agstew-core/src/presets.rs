@@ -99,6 +99,17 @@ pub fn resolve_launch_plan(
     prompt: Option<&str>,
     ctx: &TaskSessionEnv,
 ) -> Result<(LaunchPlan, String)> {
+    resolve_launch_plan_with_options(registry, agent_choice, explicit_cmd, prompt, ctx, false)
+}
+
+pub fn resolve_launch_plan_with_options(
+    registry: &AgentRegistry,
+    agent_choice: Option<&str>,
+    explicit_cmd: &[String],
+    prompt: Option<&str>,
+    ctx: &TaskSessionEnv,
+    auto_approve: bool,
+) -> Result<(LaunchPlan, String)> {
     let maybe_adapter = match agent_choice {
         Some(raw) => registry.validate_agent_choice(raw)?,
         None => None,
@@ -128,7 +139,13 @@ pub fn resolve_launch_plan(
 
     let prompt = effective_prompt(prompt);
     let plan = match maybe_adapter {
-        Some(adapter) => adapter.build_direct_launch(ctx, prompt)?,
+        Some(adapter) => {
+            let mut plan = adapter.build_direct_launch(ctx, prompt)?;
+            if auto_approve {
+                adapter.apply_auto_approve(&mut plan);
+            }
+            plan
+        }
         // Never start a shell that silently drops a prompt (callers check this earlier, before
         // creating anything; this is the last line of defence).
         None if prompt.is_some() => bail!("{}", prompt_needs_agent_hint(registry)),
@@ -259,5 +276,56 @@ mod tests {
         // A blank prompt reaches the agent as no prompt.
         let (plan, _) = resolve_launch_plan(&reg, Some("codex"), &[], Some(" "), &ctx).unwrap();
         assert_eq!(plan.command.len(), 3, "{:?}", plan.command);
+    }
+
+    #[test]
+    fn auto_approve_injects_per_agent_bypass_for_newly_spawned_tasks() {
+        let reg = AgentRegistry::builtin_only();
+        let ctx = TaskSessionEnv {
+            group_id: "g1".into(),
+            task_id: "g1.t2".into(),
+            parent_id: Some("g1.t1".into()),
+            role: TaskRole::Worker,
+            socket_path: Some(PathBuf::from("/tmp/agstew-test/agstew.sock")),
+            cwd: None,
+        };
+
+        let (agy_on, _) = resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, true).unwrap();
+        assert_eq!(agy_on.command[0], "agy");
+        assert_eq!(agy_on.command[1], "--dangerously-skip-permissions");
+        let (agy_off, _) = resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, false).unwrap();
+        assert!(!agy_off.command.iter().any(|a| a == "--dangerously-skip-permissions"));
+
+        let (claude_on, _) = resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, true).unwrap();
+        assert_eq!(claude_on.command[0], "claude");
+        assert_eq!(claude_on.command[1], "--dangerously-skip-permissions");
+        let (claude_off, _) = resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, false).unwrap();
+        assert!(!claude_off.command.iter().any(|a| a == "--dangerously-skip-permissions"));
+
+        let (codex_on, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, true).unwrap();
+        assert_eq!(codex_on.command[0], "codex");
+        assert_eq!(codex_on.command[1], "--full-auto");
+        let (codex_off, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, false).unwrap();
+        assert!(!codex_off.command.iter().any(|a| a == "--full-auto"));
+
+        let (oc_on, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, true).unwrap();
+        let cfg_raw = oc_on
+            .extra_envs
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT");
+        let cfg: serde_json::Value = serde_json::from_str(cfg_raw).unwrap();
+        assert_eq!(cfg["permission"], "allow");
+        assert!(cfg["instructions"].is_array());
+        let (oc_off, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, false).unwrap();
+        let cfg_off_raw = oc_off
+            .extra_envs
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT");
+        let cfg_off: serde_json::Value = serde_json::from_str(cfg_off_raw).unwrap();
+        assert!(cfg_off.get("permission").is_none());
     }
 }

@@ -985,6 +985,58 @@ mod cwd_tests {
     }
 
     #[test]
+    fn cbt_and_cht_move_cursor_across_tab_stops() {
+        let mut p = vt100::Parser::new(4, 80, 0);
+        // CBT (CSI Pn Z): from col 52 (1-based 53), 4 backtabs land on 48 -> 40 -> 32 -> 24.
+        p.process(b"\x1b[53G\x1b[4Z");
+        assert_eq!(p.screen().cursor_position(), (0, 24));
+        // Already on a tab stop (24): 1 backtab lands on 16; default param (no number) = 1.
+        p.process(b"\x1b[Z");
+        assert_eq!(p.screen().cursor_position(), (0, 16));
+        // Overshooting col 0 clamps to 0.
+        p.process(b"\x1b[99Z");
+        assert_eq!(p.screen().cursor_position(), (0, 0));
+        // CHT (CSI Pn I): forward tab stops and clamping at cols - 1.
+        p.process(b"\x1b[3I");
+        assert_eq!(p.screen().cursor_position(), (0, 24));
+        p.process(b"\x1b[I");
+        assert_eq!(p.screen().cursor_position(), (0, 32));
+        p.process(b"\x1b[99I");
+        assert_eq!(p.screen().cursor_position(), (0, 79));
+        // From pending-wrap column (col == cols), CBT clamps then steps back to 72.
+        p.process(b"\x1b[80G!");
+        p.process(b"\x1b[Z");
+        assert_eq!(p.screen().cursor_position(), (0, 72));
+    }
+
+    #[test]
+    fn mid_line_cjk_backspace_using_cbt_does_not_corrupt_tail() {
+        // Reproduces the exact sequence agy emits when backspacing in the middle of a CJK line
+        // and the edit cursor lands on an 8-column tab stop (col 24 -> \x1b[53G\x1b[4Z).
+        let mut p = vt100::Parser::new(4, 100, 0);
+        p.process("> 我发现 agstew 里跑 agy 候，如果我在句中（而非句末）".as_bytes());
+        // Move cursor onto '候' (col 25, 1-based 26), then backspace ' ' (col 24) and 'y' (col 23).
+        p.process(b"\x1b[26G");
+        p.process("\x1b[?25l\x1b[?7l\x08\x1b[K候，如果我在句中（而非句末）\x1b[?7h\x1b[53G\x1b[4Z\x1b[?25h".as_bytes());
+        assert_eq!(p.screen().cursor_position(), (0, 24));
+        p.process("\x1b[?25l\x1b[?7l\x08\x1b[K候，如果我在句中（而非句末）\x1b[?7h\x1b[52G\x1b[28D\x1b[?25h".as_bytes());
+        assert_eq!(p.screen().cursor_position(), (0, 23));
+        // Read row the way screen_snapshot does (skipping wide continuation cells).
+        let line: String = (0..100)
+            .filter_map(|c| {
+                let cell = p.screen().cell(0, c)?;
+                if cell.is_wide_continuation() {
+                    return None;
+                }
+                Some(if cell.has_contents() { cell.contents() } else { " ".into() })
+            })
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        assert_eq!(line, "> 我发现 agstew 里跑 ag候，如果我在句中（而非句末）");
+    }
+
+    #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn process_cwd_reads_live_directory() {
         let me = super::process_cwd(std::process::id()).expect("own cwd");

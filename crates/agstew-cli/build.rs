@@ -1,14 +1,14 @@
 //! Computes the version this build reports (`agstew --version`, the TUI's top bar) and passes
 //! it as `AGSTEW_BUILD_VERSION`.
 //!
-//! - Built exactly on a release tag (`vX.Y.Z`), without git, or outside a git checkout (a source
-//!   tarball, a shallow CI clone without tags): the `Cargo.toml` version, unchanged. Release
-//!   builds therefore report plain `X.Y.Z`.
-//! - Any other commit: a SemVer pre-release with build metadata,
-//!   `<next>-dev.<commits since the tag>+g<short sha>[.dirty]`, e.g. `git describe` →
-//!   `v0.1.5-12-g32d6278` gives `0.1.6-dev.12+g32d6278`. `<next>` is the tag's patch + 1, or the
-//!   `Cargo.toml` version when that is higher (a version bump not tagged yet). `.dirty`: tracked
-//!   files differ from the commit.
+//! - Built cleanly on a release tag (`vX.Y.Z`), without git, or outside a git checkout (a
+//!   source tarball, a shallow CI clone without tags): the `Cargo.toml` version, unchanged.
+//!   Release builds therefore report plain `X.Y.Z`.
+//! - Any other commit, or a release tag with uncommitted tracked changes: a SemVer pre-release
+//!   with build metadata, `<next>-dev.<commits since the tag>+g<short sha>`, e.g.
+//!   `git describe` → `v0.1.5-12-g32d6278` gives `0.1.6-dev.12+g32d6278` (and uncommitted edits
+//!   directly on `v0.1.5` give `0.1.6-dev.0+g<sha>`). `<next>` is the tag's patch + 1, or the
+//!   `Cargo.toml` version when that is higher (a version bump not tagged yet).
 //! - `AGSTEW_BUILD_VERSION` set in the environment overrides all of this.
 
 use std::path::{Path, PathBuf};
@@ -59,19 +59,15 @@ fn dev_version(dir: &Path, pkg: &str) -> Option<String> {
     let tag = parts.next()?;
     let (ma, mi, pa) = parse_semver(tag)?;
     let dirty = git(dir, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-    if count == 0 {
-        if dirty {
-            println!("cargo:warning=building release tag {tag} with uncommitted changes; reporting {pkg}");
-        }
+    if count == 0 && !dirty {
         return None;
     }
     let next = (ma, mi, pa + 1).max(parse_semver(pkg).unwrap_or_default());
     Some(format!(
-        "{}.{}.{}-dev.{count}+g{sha}{}",
+        "{}.{}.{}-dev.{count}+g{sha}",
         next.0,
         next.1,
         next.2,
-        if dirty { ".dirty" } else { "" }
     ))
 }
 
@@ -93,10 +89,10 @@ fn watch_git(dir: &Path) {
             println!("cargo:rerun-if-changed={}", p.display());
         }
     }
-    // Edits to tracked sources (`.dirty`): the workspace's crates and manifests.
+    // Edits to tracked sources: the workspace's crates, vendored crates and manifests.
     if let Some(root) = git(dir, &["rev-parse", "--show-toplevel"]) {
         let root = PathBuf::from(root);
-        for p in ["crates", "Cargo.toml", "Cargo.lock"] {
+        for p in ["crates", "vendor", "Cargo.toml", "Cargo.lock"] {
             let p = root.join(p);
             if p.exists() {
                 println!("cargo:rerun-if-changed={}", p.display());

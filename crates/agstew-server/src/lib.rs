@@ -1037,6 +1037,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 notifications_enabled,
                 save_screen_history,
                 delegation_reminder,
+                auto_approve,
             } => Ok(RpcResponse::Settings {
                 settings: engine.update_settings(agstew_core::engine::SettingsChange {
                     idle_threshold_ms,
@@ -1046,6 +1047,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                     notifications_enabled,
                     save_screen_history,
                     delegation_reminder,
+                    auto_approve,
                 })?,
             }),
             RpcRequest::SetPin { task_id, pinned } => Ok(RpcResponse::TaskUpdated {

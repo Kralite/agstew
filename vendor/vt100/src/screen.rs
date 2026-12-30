@@ -1167,6 +1167,11 @@ impl Screen {
         });
     }
 
+    // CSI I
+    fn cht(&mut self, count: u16) {
+        self.grid_mut().col_tabs(count);
+    }
+
     // CSI J
     fn ed(&mut self, mode: u16) {
         let attrs = self.attrs;
@@ -1232,6 +1237,11 @@ impl Screen {
     fn ech(&mut self, count: u16) {
         let attrs = self.attrs;
         self.grid_mut().erase_cells(count, attrs);
+    }
+
+    // CSI Z
+    fn cbt(&mut self, count: u16) {
+        self.grid_mut().col_backtab(count);
     }
 
     // CSI d
@@ -1613,6 +1623,7 @@ impl vte::Perform for Screen {
                 'D' => self.cub(canonicalize_params_1(params, 1)),
                 'G' => self.cha(canonicalize_params_1(params, 1)),
                 'H' => self.cup(canonicalize_params_2(params, 1, 1)),
+                'I' => self.cht(canonicalize_params_1(params, 1)),
                 'J' => self.ed(canonicalize_params_1(params, 0)),
                 'K' => self.el(canonicalize_params_1(params, 0)),
                 'L' => self.il(canonicalize_params_1(params, 1)),
@@ -1621,6 +1632,7 @@ impl vte::Perform for Screen {
                 'S' => self.su(canonicalize_params_1(params, 1)),
                 'T' => self.sd(canonicalize_params_1(params, 1)),
                 'X' => self.ech(canonicalize_params_1(params, 1)),
+                'Z' => self.cbt(canonicalize_params_1(params, 1)),
                 'd' => self.vpa(canonicalize_params_1(params, 1)),
                 'h' => self.sm(params),
                 'l' => self.rm(params),

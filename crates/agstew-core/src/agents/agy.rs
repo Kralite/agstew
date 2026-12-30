@@ -246,6 +246,15 @@ impl AgentAdapter for AgyAdapter {
         })
     }
 
+    fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
+        if !plan.command.is_empty()
+            && !plan.command.iter().any(|a| a == "--dangerously-skip-permissions")
+        {
+            plan.command
+                .insert(1, "--dangerously-skip-permissions".to_string());
+        }
+    }
+
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan> {
         if is_passthrough_invocation(self, orig_args) {
             return Ok(ShimExecPlan {

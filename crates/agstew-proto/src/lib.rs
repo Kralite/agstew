@@ -639,6 +639,11 @@ pub struct DaemonSettings {
     /// Workers never get it.
     #[serde(default = "default_true")]
     pub delegation_reminder: bool,
+    /// Launch newly spawned agent tasks with each agent's auto-approve / skip-permissions flag
+    /// (agy/claude: `--dangerously-skip-permissions`, codex: `--full-auto`, opencode:
+    /// `permission: "allow"`). Off by default.
+    #[serde(default)]
+    pub auto_approve: bool,
 }
 
 fn default_blocked_escalation_ms() -> u64 {
@@ -661,6 +666,7 @@ impl Default for DaemonSettings {
             save_screen_history: true,
             restore_programs: Vec::new(),
             delegation_reminder: true,
+            auto_approve: false,
         }
     }
 }
@@ -1007,6 +1013,9 @@ pub enum RpcRequest {
         /// See `DaemonSettings::delegation_reminder`.
         #[serde(default)]
         delegation_reminder: Option<bool>,
+        /// See `DaemonSettings::auto_approve`.
+        #[serde(default)]
+        auto_approve: Option<bool>,
     },
     SetPin {
         task_id: TaskId,
