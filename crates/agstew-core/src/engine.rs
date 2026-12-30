@@ -8,7 +8,7 @@ use crate::layout::{
     remove_card_keep_preference, unpin_task,
 };
 use crate::logging::{append_log, LogFileKind};
-use crate::presets::{resolve_launch_plan, resolve_spawn_agent};
+use crate::presets::{resolve_launch_plan_with_options, resolve_spawn_agent};
 use crate::pty::{PtyHandoff, PtySession, SpawnExtras};
 use serde::{Deserialize, Serialize};
 use crate::shims::{build_pty_path, ensure_shim_dir, ensure_zdotdir_proxy};
@@ -239,6 +239,7 @@ pub struct SettingsChange {
     pub notifications_enabled: Option<bool>,
     pub save_screen_history: Option<bool>,
     pub delegation_reminder: Option<bool>,
+    pub auto_approve: Option<bool>,
 }
 
 #[path = "engine_reboot.rs"]
@@ -589,6 +590,9 @@ impl StewardEngine {
         if let Some(on) = change.delegation_reminder {
             guard.settings.delegation_reminder = on;
         }
+        if let Some(on) = change.auto_approve {
+            guard.settings.auto_approve = on;
+        }
         if let Some(on) = change.notifications_enabled {
             if !on {
                 // Questions asked so far never escalate later: turning notifications back on
@@ -626,6 +630,9 @@ impl StewardEngine {
             }
             if let Some(on) = value.get("delegation_reminder").and_then(|v| v.as_bool()) {
                 guard.settings.delegation_reminder = on;
+            }
+            if let Some(on) = value.get("auto_approve").and_then(|v| v.as_bool()) {
+                guard.settings.auto_approve = on;
             }
         }
         *self.settings_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
@@ -1164,12 +1171,14 @@ impl StewardEngine {
             socket_path: Some(self.socket_path.clone()),
             cwd: Some(PathBuf::from(&canonical_root)),
         };
-        let (launch_plan, guide) = resolve_launch_plan(
+        let auto_approve = self.get_settings().auto_approve;
+        let (launch_plan, guide) = resolve_launch_plan_with_options(
             &registry,
             params.steward_agent.as_deref(),
             params.steward_command.as_deref().unwrap_or(&[]),
             None,
             &session_ctx,
+            auto_approve,
         )?;
         let launch_session = launch_plan.session_id.clone();
         let cmd = launch_plan.command;
@@ -1401,12 +1410,14 @@ impl StewardEngine {
             socket_path: Some(self.socket_path.clone()),
             cwd: Some(PathBuf::from(&effective_cwd)),
         };
-        let (launch_plan, guide) = resolve_launch_plan(
+        let auto_approve = self.get_settings().auto_approve;
+        let (launch_plan, guide) = resolve_launch_plan_with_options(
             &registry,
             agent.as_deref(),
             &params.command,
             params.prompt.as_deref(),
             &session_ctx,
+            auto_approve,
         )?;
         let launch_session = launch_plan.session_id.clone();
         let cmd = launch_plan.command;
@@ -2884,15 +2895,22 @@ mod notification_tests {
         e.use_settings_file(file.clone(), false);
         assert!(e.notifications_enabled());
         assert!(e.get_settings().delegation_reminder, "the delegation reminder is on by default");
+        assert!(!e.get_settings().auto_approve, "auto_approve is off by default");
         e.update_settings(SettingsChange {
             notifications_enabled: Some(false),
             delegation_reminder: Some(false),
+            auto_approve: Some(true),
             theme: Some("ocean".into()),
             ..Default::default()
         })
         .unwrap();
         let saved: DaemonSettings = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert!(!saved.notifications_enabled && !saved.delegation_reminder && saved.theme == "ocean");
+        assert!(
+            !saved.notifications_enabled
+                && !saved.delegation_reminder
+                && saved.auto_approve
+                && saved.theme == "ocean"
+        );
         // A fresh daemon takes every setting from the file.
         let fresh = StewardEngine::new(sock.clone());
         fresh.use_settings_file(file.clone(), false);
@@ -2903,7 +2921,10 @@ mod notification_tests {
         reloaded.inner.lock().unwrap().settings.theme = "violet".into();
         reloaded.use_settings_file(file.clone(), true);
         let st = reloaded.get_settings();
-        assert_eq!((st.theme.as_str(), st.notifications_enabled, st.delegation_reminder), ("violet", false, false));
+        assert_eq!(
+            (st.theme.as_str(), st.notifications_enabled, st.delegation_reminder, st.auto_approve),
+            ("violet", false, false, true)
+        );
         // Off: nothing raised, `raise` refused; questions asked before never escalate.
         assert!(fresh
             .raise_notification(Some("g1"), None, NotificationKind::Decision, "x", "")

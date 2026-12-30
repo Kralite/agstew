@@ -26,6 +26,9 @@ pub struct DeclarativeAgentSpec {
     pub submit_key: Option<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Optional CLI arguments injected on newly spawned tasks when `auto_approve` is enabled.
+    #[serde(default)]
+    pub auto_approve_args: Vec<String>,
     #[serde(default)]
     pub passthrough_subcommands: Vec<String>,
     /// Environment variable the agent sets for the commands it runs, holding its session id.
@@ -150,6 +153,19 @@ impl AgentAdapter for DeclarativeAgentAdapter {
             extra_envs,
             ..Default::default()
         })
+    }
+
+    fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
+        if plan.command.is_empty() || self.spec.auto_approve_args.is_empty() {
+            return;
+        }
+        let mut insert_at = 1;
+        for arg in &self.spec.auto_approve_args {
+            if !plan.command.iter().any(|a| a == arg) {
+                plan.command.insert(insert_at, arg.clone());
+                insert_at += 1;
+            }
+        }
     }
 
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan> {

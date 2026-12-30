@@ -1237,6 +1237,15 @@ pub fn notifications_switch_in_settings_and_the_center() {
         t.key(KeyCode::Left).await.unwrap();
         see(&mut t, "Main: Delegation Reminder Per Turn < On >").await;
         assert!(settings(&e).await.delegation_reminder, "[reminder/settings] back on");
+        // Row 8: Auto-approve for newly spawned agent tasks (off by default).
+        see(&mut t, "Auto-Approve New Agent Tasks       < Off >").await;
+        t.key(KeyCode::Down).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        see(&mut t, "Auto-Approve New Agent Tasks       < On >").await;
+        assert!(settings(&e).await.auto_approve, "[auto_approve/settings] reaches the daemon");
+        t.key(KeyCode::Left).await.unwrap();
+        see(&mut t, "Auto-Approve New Agent Tasks       < Off >").await;
+        assert!(!settings(&e).await.auto_approve, "[auto_approve/settings] back off");
         t.key(KeyCode::Esc).await.unwrap();
         assert!(!settings(&e).await.notifications_enabled, "[switch/settings] reaches the daemon");
         until(&mut t, "every marker hidden", marked_off).await;

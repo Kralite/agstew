@@ -181,6 +181,10 @@ pub trait AgentAdapter: Send + Sync {
     /// Build command + extra env vars when `agstew` directly spawns this agent (`--agent <id>`).
     fn build_direct_launch(&self, ctx: &TaskSessionEnv, prompt: Option<&str>) -> Result<LaunchPlan>;
 
+    /// Apply this agent's auto-approve / skip-permissions flag or config to a newly spawned
+    /// [`LaunchPlan`] when `DaemonSettings::auto_approve` is enabled.
+    fn apply_auto_approve(&self, _plan: &mut LaunchPlan) {}
+
     /// Transform `(args, extra_envs)` when the user invokes `<binary>` inside an `agstew` shell pane.
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan>;
 

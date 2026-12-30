@@ -17,6 +17,7 @@ pub fn tests() -> Vec<Test> {
         opencode_main_gets_the_reminder_through_a_launch_only_plugin,
         worker_guides_keep_long_waits_in_the_background,
         steward_guides_explain_how_spawn_picks_the_agent,
+        auto_approve_setting_applies_to_newly_spawned_agents,
     ]
 }
 
@@ -342,6 +343,7 @@ pub fn claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not() {
             notifications_enabled: None,
             save_screen_history: None,
             delegation_reminder: Some(on),
+            auto_approve: None,
         });
         match resp {
             agstew_proto::RpcResponse::Settings { settings } => assert_eq!(settings.delegation_reminder, on),
@@ -476,6 +478,7 @@ console.log(JSON.stringify([await turn("s1"), await turn("s1")]));
         notifications_enabled: None,
         save_screen_history: None,
         delegation_reminder: Some(false),
+        auto_approve: None,
     });
     assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
     assert_eq!(drive(&s, None), serde_json::json!([[none, none], [none, none]]), "[plugin/off]");
@@ -563,4 +566,70 @@ pub fn steward_guides_explain_how_spawn_picks_the_agent() {
             assert!(rule.contains(needle), "{agent}: missing {needle:?}");
         }
     }
+}
+
+/// Enabling `auto_approve` injects each agent's auto-approve flag / config on newly spawned
+/// tasks (agy/claude `--dangerously-skip-permissions`, codex `--full-auto`, opencode
+/// `permission: "allow"`) and persists in `settings.json`; off by default.
+pub fn auto_approve_setting_applies_to_newly_spawned_agents() {
+    let e = E2e::new("auto-approve");
+    let (g, s) = e.group_new("aa", None, &["/bin/sh"]);
+
+    let set = |on: bool| {
+        let resp = e.rpc(agstew_proto::RpcRequest::UpdateSettings {
+            idle_threshold_ms: None,
+            group_id: None,
+            preferred_card_rows: None,
+            theme: None,
+            pin_new_tasks: None,
+            blocked_escalation_ms: None,
+            notifications_enabled: None,
+            save_screen_history: None,
+            delegation_reminder: None,
+            auto_approve: Some(on),
+        });
+        match resp {
+            agstew_proto::RpcResponse::Settings { settings } => assert_eq!(settings.auto_approve, on),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Off by default: spawning claude/codex/agy/opencode does not pass auto-approve flags.
+    let c_off = e.spawn(Some(as_task(&g, &s, None)), &["-t", "c-off", "--agent", "claude", "--prompt", "@print C_OFF"]);
+    e.wait_log(&c_off.id, "C_OFF");
+    let inv = e.invocation_for("claude", &c_off.id);
+    let args: Vec<&str> = inv["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(!args.contains(&"--dangerously-skip-permissions"), "[off/claude] {args:?}");
+
+    // Turn on and verify all four built-in agents.
+    set(true);
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(e.home.join(".agstew/settings.json")).unwrap()).unwrap();
+    assert_eq!(file["auto_approve"], true, "[settings.json] persisted: {file}");
+
+    for (agent, expected_flag) in [
+        ("agy", "--dangerously-skip-permissions"),
+        ("claude", "--dangerously-skip-permissions"),
+        ("codex", "--full-auto"),
+    ] {
+        let marker = format!("AA_{}", agent.to_ascii_uppercase());
+        let t = e.spawn(
+            Some(as_task(&g, &s, None)),
+            &["-t", agent, "--agent", agent, "--prompt", &format!("@print {marker}")],
+        );
+        e.wait_log(&t.id, &marker);
+        let inv = e.invocation_for(agent, &t.id);
+        let args: Vec<&str> = inv["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(args.contains(&expected_flag), "[on/{agent}] missing {expected_flag} in {args:?}");
+    }
+
+    let oc = e.spawn(
+        Some(as_task(&g, &s, None)),
+        &["-t", "opencode", "--agent", "opencode", "--prompt", "@print AA_OPENCODE"],
+    );
+    e.wait_log(&oc.id, "AA_OPENCODE");
+    let oc_inv = e.invocation_for("opencode", &oc.id);
+    let cfg: Value = serde_json::from_str(oc_inv["opencode_config"].as_str().expect("OPENCODE_CONFIG_CONTENT")).unwrap();
+    assert_eq!(cfg["permission"], "allow", "[on/opencode] {cfg}");
+    assert!(cfg["instructions"].is_array(), "[on/opencode] guide preserved: {cfg}");
 }

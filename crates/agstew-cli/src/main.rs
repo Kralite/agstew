@@ -3097,6 +3097,7 @@ async fn notify_switch(client: &mut UdsClient, set: Option<bool>, json: bool) ->
                 notifications_enabled: Some(on),
                 save_screen_history: None,
                 delegation_reminder: None,
+                auto_approve: None,
             })
             .await?,
         None => client.request(&RpcRequest::GetSettings).await?,
