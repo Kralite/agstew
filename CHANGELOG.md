@@ -2,6 +2,14 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## 0.1.13
+
+_2026-12-30_
+
+- **Accurate mid-line editing in `agy` and other TUIs that emit `CSI Z` / `CSI I`**: vendored `vt100` now handles `CSI Pn Z` (CBT, cursor backward tabulation) and `CSI Pn I` (CHT, cursor forward tabulation) in `csi_dispatch`, fixing leftward cursor jumps that previously left the cursor at the end of the line under `TERM=xterm-256color`. Also updated `build.rs` so a build on a release tag with uncommitted tracked changes reports `<next>-dev.0+g<sha>` (without `.dirty`).
+- **Active TUI reclaims PTY size from wider idle TUIs**: when multiple TUI clients attach to the same daemon at different window sizes, the active TUI can now reclaim PTY dimensions from wider idle TUIs instead of staying stuck at the idle client's larger size.
+- **User-level `auto_approve` setting for newly spawned agent tasks**: added `auto_approve` (`Auto-Approve New Agent Tasks` in the TUI Settings modal, persisted in daemon settings). When enabled, newly spawned agent tasks automatically receive their adapter's auto-approve flags or environment (`agy` / `claude`: `--dangerously-skip-permissions`, `codex`: `--full-auto`, `opencode`: `OPENCODE_CONFIG_CONTENT={"permission":"allow"}`, custom adapters: `auto_approve_args`).
+
 ## 0.1.12
 
 _2026-12-21_
