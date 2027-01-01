@@ -2,6 +2,14 @@
 
 English | [中文](./CHANGELOG_zh.md)
 
+## 0.1.14
+
+_2027-01-02_
+
+- **`agstew spawn --model` / `--effort`, dynamic effort discovery, and `steward_picks_model`**: `agstew spawn` now accepts `--model <MODEL>` and `--effort <EFFORT>` (persisted across reboot/resume, and refused with an error on plain shells or explicit `-- <cmd>` invocations that would drop them). Effort flag names and supported levels are probed dynamically from `<agent> --help` and mapped per adapter (`claude` / `agy`: `--model`, `--effort`; `codex`: `-m`, `-c model_reasoning_effort="<level>"` or discovered `--effort`; `opencode`: `--model`; custom `~/.agstew/agents/<id>.json` adapters: `model_flag` / `effort_flag`). A new daemon/TUI setting, `steward_picks_model` (`Main: Pick Subtask Model & Effort`, enabled by default), guides Main to choose `--model` and `--effort` sized to each subtask's complexity; explicit `--model` / `--effort` flags continue to work when turned off.
+- **Steward native ask-human guidance on `blocked` subtasks**: when a subtask reports `status=blocked` and the decision requires the user rather than Main alone, Main's coordination guide now instructs it to raise a `decision` notification (`agstew notify raise --kind decision ...`) and invoke its native interactive multiple-choice tool (`ask_question` in `agy`, `AskUserQuestion` in `claude`, `request_user_input` in `codex`, `question` in `opencode`, falling back to clear numbered options in chat when unavailable or in generic/custom stewards), then forward the user's answer via `agstew reply <id>` and acknowledge the notification.
+- **Codex `auto_approve` uses `--dangerously-bypass-approvals-and-sandbox`**: `CodexAdapter::apply_auto_approve` now passes `--dangerously-bypass-approvals-and-sandbox` instead of `--full-auto` (which retained workspace-write sandbox restrictions blocking `~/.agstew/agstew.sock` and Git worktree metadata writes), while skipping insertion if `--dangerously-bypass-approvals-and-sandbox` or `--yolo` is already present.
+
 ## 0.1.13
 
 _2026-12-30_

@@ -2,6 +2,14 @@
 
 [English](./CHANGELOG.md) | 中文
 
+## 0.1.14
+
+_2027-01-02_
+
+- **`agstew spawn --model` / `--effort`、思考力度动态探测与 `steward_picks_model` 设置**：`agstew spawn` 新增 `--model <MODEL>` 与 `--effort <EFFORT>`（在重启/恢复时持久化保留；与普通 Shell 或 `-- <cmd>` 同用而会被丢弃时直接报错拒绝）。各 Agent 的思考力度参数名与可选档位从 `<agent> --help` 动态探测并按适配器映射（`claude` / `agy`：`--model`、`--effort`；`codex`：`-m`、`-c model_reasoning_effort="<level>"` 或探测到的 `--effort`；`opencode`：`--model`；自定义 `~/.agstew/agents/<id>.json` 适配器：`model_flag` / `effort_flag`）。Daemon 与 TUI 设置弹窗新增 `steward_picks_model`（`Main: Pick Subtask Model & Effort`，默认开启），开启时在 Main 的指南中引导按子任务复杂度选用合适的 `--model` 与 `--effort`；关闭后显式传入这两个参数依然有效。
+- **子任务 `blocked` 需用户决策时，引导 Main 调用原生交互式提问工具**：当子任务汇报 `status=blocked` 且需要用户（而非 Main 自行）做出选择时，Main 的协同指南现在会要求它发起 `decision` 通知（`agstew notify raise --kind decision ...`），同时调用自身的原生多选提问工具（`agy` 的 `ask_question`、`claude` 的 `AskUserQuestion`、`codex` 的 `request_user_input`、`opencode` 的 `question`；工具不可用或通用/自定义适配器时退回对话中的清晰编号选项），拿到用户回答后再通过 `agstew reply <id>` 转达并确认通知。
+- **Codex 的 `auto_approve` 改用 `--dangerously-bypass-approvals-and-sandbox`**：`CodexAdapter::apply_auto_approve` 现在注入 `--dangerously-bypass-approvals-and-sandbox` 而非 `--full-auto`（后者仍保留 workspace-write 沙箱限制，会拦截 `~/.agstew/agstew.sock` 与 Git Worktree 元数据写入）；命令行已包含该参数或 `--yolo` 时不会重复插入。
+
 ## 0.1.13
 
 _2026-12-30_
