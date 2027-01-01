@@ -84,7 +84,7 @@ impl AgentAdapter for ClaudeAdapter {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · claude] group={} task={}\n\
-                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  2. When you have active subtasks, arm Claude Code's `Monitor` tool on `agstew watch`. Monitor is a deferred tool: first call ToolSearch with query \"select:Monitor\", then call Monitor with command=\"agstew watch\", description=\"agstew subtask reports\", timeout_ms=1800000 (max 30 min; re-arm when it expires if subtasks are still active). Each subtask report or exit emits one plain-text stdout line that wakes you non-blockingly, and `agstew watch` automatically exits 0 (closing `Monitor` immediately) once all subtasks close or exit.\n\
                  3. Inspect progress via `agstew status` (checks `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
                  4. Communicating with an existing subtask (check `agstew status`):\n\
@@ -129,6 +129,36 @@ impl AgentAdapter for ClaudeAdapter {
         {
             plan.command
                 .insert(1, "--dangerously-skip-permissions".to_string());
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan.command.iter().any(|a| a == "--model" || a.starts_with("--model=")) {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "--model".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let flag = match super::effort::probe_agent_effort(self.binary_name()) {
+                super::effort::ProbeOutcome::Probed(caps) => {
+                    caps.effort_flag.unwrap_or_else(|| "--effort".to_string())
+                }
+                super::effort::ProbeOutcome::Unavailable => "--effort".to_string(),
+            };
+            let eq_prefix = format!("{flag}=");
+            if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                plan.command.insert(1, e.to_string());
+                plan.command.insert(1, flag);
+            }
         }
     }
 

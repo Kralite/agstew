@@ -18,6 +18,7 @@ pub fn tests() -> Vec<Test> {
         worker_guides_keep_long_waits_in_the_background,
         steward_guides_explain_how_spawn_picks_the_agent,
         auto_approve_setting_applies_to_newly_spawned_agents,
+        steward_picks_model_setting_and_spawn_model_effort_flags,
     ]
 }
 
@@ -343,6 +344,7 @@ pub fn claude_main_gets_a_per_prompt_delegation_reminder_workers_do_not() {
             notifications_enabled: None,
             save_screen_history: None,
             delegation_reminder: Some(on),
+            steward_picks_model: None,
             auto_approve: None,
         });
         match resp {
@@ -478,6 +480,7 @@ console.log(JSON.stringify([await turn("s1"), await turn("s1")]));
         notifications_enabled: None,
         save_screen_history: None,
         delegation_reminder: Some(false),
+        steward_picks_model: None,
         auto_approve: None,
     });
     assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");
@@ -586,6 +589,7 @@ pub fn auto_approve_setting_applies_to_newly_spawned_agents() {
             notifications_enabled: None,
             save_screen_history: None,
             delegation_reminder: None,
+            steward_picks_model: None,
             auto_approve: Some(on),
         });
         match resp {
@@ -632,4 +636,119 @@ pub fn auto_approve_setting_applies_to_newly_spawned_agents() {
     let cfg: Value = serde_json::from_str(oc_inv["opencode_config"].as_str().expect("OPENCODE_CONFIG_CONTENT")).unwrap();
     assert_eq!(cfg["permission"], "allow", "[on/opencode] {cfg}");
     assert!(cfg["instructions"].is_array(), "[on/opencode] guide preserved: {cfg}");
+}
+
+/// `steward_picks_model` is on by default: Main's guide includes model/effort sizing guidance
+/// (workers never get it), toggling it off removes that guidance and persists in `settings.json`,
+/// and explicit `--model`/`--effort` flags on `agstew spawn` always work across all four built-in
+/// agents (while failing cleanly for plain shells / `-- <cmd>`).
+pub fn steward_picks_model_setting_and_spawn_model_effort_flags() {
+    let e = E2e::new("steward-picks-model");
+    let (g, s) = e.group_new("spm", None, &["/bin/sh"]);
+
+    // Default ON: Steward guide has model & effort sizing; worker guide does not.
+    let steward_ctx = context(&e, "claude", &g, &s, None);
+    assert!(
+        steward_ctx.contains("Model & effort sizing:") && steward_ctx.contains("[--model <model>] [--effort <level>]"),
+        "[default/steward] missing model/effort guidance:\n{steward_ctx}"
+    );
+    let worker_ctx = context(&e, "claude", &g, "g1.t99", Some(&s));
+    assert!(
+        !worker_ctx.contains("Model & effort sizing:"),
+        "[default/worker] worker must not get steward model sizing:\n{worker_ctx}"
+    );
+
+    // Toggle off via RPC -> persisted to settings.json -> omitted from Steward guide.
+    let resp = e.rpc(agstew_proto::RpcRequest::UpdateSettings {
+        idle_threshold_ms: None,
+        group_id: None,
+        preferred_card_rows: None,
+        theme: None,
+        pin_new_tasks: None,
+        blocked_escalation_ms: None,
+        notifications_enabled: None,
+        save_screen_history: None,
+        delegation_reminder: None,
+        steward_picks_model: Some(false),
+        auto_approve: None,
+    });
+    match resp {
+        agstew_proto::RpcResponse::Settings { settings } => assert!(!settings.steward_picks_model),
+        other => panic!("{other:?}"),
+    }
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(e.home.join(".agstew/settings.json")).unwrap()).unwrap();
+    assert_eq!(file["steward_picks_model"], false, "[settings.json] persisted: {file}");
+
+    let steward_off = context(&e, "claude", &g, &s, None);
+    assert!(
+        !steward_off.contains("Model & effort sizing:"),
+        "[off/steward] model/effort sizing should be omitted when off:\n{steward_off}"
+    );
+
+    // Explicit --model / --effort still work even when steward_picks_model is off.
+    for (agent, model, effort) in [
+        ("claude", "sonnet", "low"),
+        ("agy", "gemini-4-neon-low", "medium"),
+        ("codex", "gpt-6.3-astra", "high"),
+        ("opencode", "anthropic/claude-sonnet", "high"),
+    ] {
+        let marker = format!("ME_{}", agent.to_ascii_uppercase());
+        let t = e.spawn(
+            Some(as_task(&g, &s, None)),
+            &[
+                "-t",
+                agent,
+                "--agent",
+                agent,
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--prompt",
+                &format!("@print {marker}"),
+            ],
+        );
+        assert_eq!(t.model.as_deref(), Some(model), "[{agent}] TaskInfo.model");
+        assert_eq!(t.effort.as_deref(), Some(effort), "[{agent}] TaskInfo.effort");
+        e.wait_log(&t.id, &marker);
+        let inv = e.invocation_for(agent, &t.id);
+        let args: Vec<&str> = inv["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        match agent {
+            "claude" | "agy" => {
+                assert!(args.windows(2).any(|w| w == ["--model", model]), "[{agent}] {args:?}");
+                assert!(args.windows(2).any(|w| w == ["--effort", effort]), "[{agent}] {args:?}");
+            }
+            "codex" => {
+                assert!(args.windows(2).any(|w| w == ["-m", model]), "[codex] {args:?}");
+                let has_effort = args
+                    .windows(2)
+                    .any(|w| w == ["-c", &format!("model_reasoning_effort=\"{effort}\"")] || w == ["--effort", effort]);
+                assert!(has_effort, "[codex] {args:?}");
+            }
+            "opencode" => {
+                assert!(args.windows(2).any(|w| w == ["--model", model]), "[opencode] {args:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Plain shell and `-- <cmd>` refuse --model / --effort and create no task.
+    let task_count = || match e.rpc(agstew_proto::RpcRequest::GetState {
+        group_id: Some(g.clone()),
+    }) {
+        agstew_proto::RpcResponse::State { groups, .. } => {
+            groups.first().map(|grp| grp.tasks.len()).unwrap_or(0)
+        }
+        other => panic!("{other:?}"),
+    };
+    let before = task_count();
+    for bad in [
+        &["spawn", "-g", g.as_str(), "-t", "bad1", "--agent", "shell", "--model", "sonnet"][..],
+        &["spawn", "-g", g.as_str(), "-t", "bad2", "--effort", "low", "--", "/bin/echo", "hi"][..],
+    ] {
+        let out = e.cmd().args(bad).output().unwrap();
+        assert!(!out.status.success(), "[bad] expected failure for {bad:?}");
+    }
+    assert_eq!(task_count(), before, "[bad] refused spawns must not create tasks");
 }

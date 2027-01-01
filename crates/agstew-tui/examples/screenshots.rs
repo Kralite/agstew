@@ -60,6 +60,8 @@ fn task(id: &str, role: TaskRole, title: &str, status: TaskStatus, summary: &str
         created_at_ms: 0,
         agent_session: None,
         restored: None,
+        model: None,
+        effort: None,
     }
 }
 

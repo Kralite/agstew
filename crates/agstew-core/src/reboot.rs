@@ -851,6 +851,8 @@ mod tests {
                 created_at_ms: 0,
                 agent_session: None,
                 restored: None,
+                model: None,
+                effort: None,
             },
             mailbox: Vec::new(),
             blocked_question: None,

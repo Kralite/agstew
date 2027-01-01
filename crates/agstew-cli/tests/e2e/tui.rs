@@ -1237,7 +1237,16 @@ pub fn notifications_switch_in_settings_and_the_center() {
         t.key(KeyCode::Left).await.unwrap();
         see(&mut t, "Main: Delegation Reminder Per Turn < On >").await;
         assert!(settings(&e).await.delegation_reminder, "[reminder/settings] back on");
-        // Row 8: Auto-approve for newly spawned agent tasks (off by default).
+        // Row 8: Main picks subtask model & effort by complexity (on by default).
+        see(&mut t, "Main: Pick Subtask Model & Effort  < On >").await;
+        t.key(KeyCode::Down).await.unwrap();
+        t.key(KeyCode::Right).await.unwrap();
+        see(&mut t, "Main: Pick Subtask Model & Effort  < Off >").await;
+        assert!(!settings(&e).await.steward_picks_model, "[steward_picks_model/settings] reaches the daemon");
+        t.key(KeyCode::Left).await.unwrap();
+        see(&mut t, "Main: Pick Subtask Model & Effort  < On >").await;
+        assert!(settings(&e).await.steward_picks_model, "[steward_picks_model/settings] back on");
+        // Row 9: Auto-approve for newly spawned agent tasks (off by default).
         see(&mut t, "Auto-Approve New Agent Tasks       < Off >").await;
         t.key(KeyCode::Down).await.unwrap();
         t.key(KeyCode::Right).await.unwrap();

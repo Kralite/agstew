@@ -1037,6 +1037,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                 notifications_enabled,
                 save_screen_history,
                 delegation_reminder,
+                steward_picks_model,
                 auto_approve,
             } => Ok(RpcResponse::Settings {
                 settings: engine.update_settings(agstew_core::engine::SettingsChange {
@@ -1047,6 +1048,7 @@ async fn dispatch_request(engine: &Arc<StewardEngine>, req: RpcRequest) -> RpcRe
                     notifications_enabled,
                     save_screen_history,
                     delegation_reminder,
+                    steward_picks_model,
                     auto_approve,
                 })?,
             }),

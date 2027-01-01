@@ -130,6 +130,12 @@ pub struct TaskInfo {
     /// Set when the task was restored from the reboot snapshot, until it is used again.
     #[serde(default)]
     pub restored: Option<RestoreNote>,
+    /// Explicit model passed at spawn time (`--model`), kept so reboot/resume can re-apply it.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Explicit reasoning effort passed at spawn time (`--effort`), kept so reboot/resume can re-apply it.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// An agent's native session (Claude session id, Codex thread id, Antigravity conversation id).
@@ -639,6 +645,11 @@ pub struct DaemonSettings {
     /// Workers never get it.
     #[serde(default = "default_true")]
     pub delegation_reminder: bool,
+    /// Guide Main (the steward) to pick an appropriate `--model` and `--effort` by task
+    /// complexity when spawning subtasks. On by default; explicit `--model`/`--effort` CLI
+    /// flags always work even when this is off.
+    #[serde(default = "default_true")]
+    pub steward_picks_model: bool,
     /// Launch newly spawned agent tasks with each agent's auto-approve / skip-permissions flag
     /// (agy/claude: `--dangerously-skip-permissions`, codex: `--full-auto`, opencode:
     /// `permission: "allow"`). Off by default.
@@ -666,6 +677,7 @@ impl Default for DaemonSettings {
             save_screen_history: true,
             restore_programs: Vec::new(),
             delegation_reminder: true,
+            steward_picks_model: true,
             auto_approve: false,
         }
     }
@@ -834,6 +846,12 @@ pub struct SpawnTaskParams {
     pub summary: Option<String>,
     pub agent: Option<AgentId>,
     pub prompt: Option<String>,
+    /// Optional model override passed to the spawned agent (`--model`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort / thinking level passed to the spawned agent (`--effort`).
+    #[serde(default)]
+    pub effort: Option<String>,
     pub command: Vec<String>,
     pub cwd: Option<String>,
     pub worktree: Option<String>,
@@ -1013,6 +1031,9 @@ pub enum RpcRequest {
         /// See `DaemonSettings::delegation_reminder`.
         #[serde(default)]
         delegation_reminder: Option<bool>,
+        /// See `DaemonSettings::steward_picks_model`.
+        #[serde(default)]
+        steward_picks_model: Option<bool>,
         /// See `DaemonSettings::auto_approve`.
         #[serde(default)]
         auto_approve: Option<bool>,

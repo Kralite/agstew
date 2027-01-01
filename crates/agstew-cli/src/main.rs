@@ -297,7 +297,7 @@ enum Commands {
     },
 
     /// Spawn a new subtask (Worker) inside a WorkGroup
-    #[command(after_help = "Examples:\n  agstew spawn -t \"Run Tests\" -- cargo test\n  agstew spawn -t \"Refactor\" --agent claude --prompt \"Clean up RPC layer\" --worktree feat-rpc --pin\n  agstew spawn -t \"Audit\" --prompt \"Audit the RPC layer\"   # runs the parent's agent\n  agstew spawn -t \"Shell\"                                 # interactive shell\n\nWhich process runs:\n  -- <cmd>                  the command, as given (no --prompt allowed)\n  --agent <id> [--prompt]   that agent (an explicit --agent always wins)\n  --prompt, no --agent      the parent task's running agent (--parent, else $AGSTEW_TASK_ID, else the group's steward)\n  nothing                   an interactive shell ($SHELL), as does --agent shell\nA non-empty --prompt is never dropped: with --agent shell|sh|bash|zsh, with `-- <cmd>`, or with no --agent while the parent runs a plain shell, spawn fails and creates no task. An empty or blank --prompt counts as no prompt.\nOutput: `spawned task=<id> group=<id> title=\"...\" worktree=<name|-> agent=<id|shell> cwd=<dir>` (agent = the agent that actually runs).")]
+    #[command(after_help = "Examples:\n  agstew spawn -t \"Run Tests\" -- cargo test\n  agstew spawn -t \"Refactor\" --agent claude --model sonnet --effort medium --prompt \"Clean up RPC layer\" --worktree feat-rpc --pin\n  agstew spawn -t \"Audit\" --prompt \"Audit the RPC layer\"   # runs the parent's agent\n  agstew spawn -t \"Shell\"                                 # interactive shell\n\nWhich process runs:\n  -- <cmd>                  the command, as given (no --prompt/--model/--effort allowed)\n  --agent <id> [--prompt]   that agent (an explicit --agent always wins)\n  --prompt, no --agent      the parent task's running agent (--parent, else $AGSTEW_TASK_ID, else the group's steward)\n  nothing                   an interactive shell ($SHELL), as does --agent shell\nA non-empty --prompt (or --model/--effort) is never dropped: with --agent shell|sh|bash|zsh, with `-- <cmd>`, or with no --agent while the parent runs a plain shell, spawn fails and creates no task. An empty or blank value counts as omitted.\nModel & effort mapping:\n  claude / agy: --model <model>, --effort <level>\n  codex:        -m <model>, -c model_reasoning_effort=\"<level>\" (or --effort if supported)\n  opencode:     --model <provider/model> (interactive TUI has no effort flag unless advertised in --help)\n  custom:       optional `model_flag` / `effort_flag` in ~/.agstew/agents/<id>.json\nOutput: `spawned task=<id> group=<id> title=\"...\" worktree=<name|-> agent=<id|shell> cwd=<dir>` (agent = the agent that actually runs).")]
     Spawn {
         /// Human-readable title displayed on the task card
         #[arg(long, short = 't')]
@@ -324,6 +324,16 @@ enum Commands {
         /// `-- <cmd>`, or without --agent when the parent runs a plain shell)
         #[arg(long)]
         prompt: Option<String>,
+
+        /// Model to pass to the spawned agent (e.g. `sonnet`, `opus`, `gpt-6.3-astra`, `provider/model`).
+        /// Passed verbatim to the agent's model flag; omit to keep the agent's default
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Reasoning effort / thinking level for the spawned agent (e.g. `low`, `medium`, `high`).
+        /// Mapped per agent (discovered dynamically from `<agent> --help`); omit to keep default
+        #[arg(long)]
+        effort: Option<String>,
 
         /// Working directory override (defaults to the WorkGroup's directory, i.e. Main's live working directory)
         #[arg(long)]
@@ -1530,6 +1540,8 @@ async fn async_main() -> Result<()> {
             parent,
             agent,
             prompt,
+            model,
+            effort,
             cwd,
             worktree,
             pin,
@@ -1566,6 +1578,8 @@ async fn async_main() -> Result<()> {
                     summary,
                     agent,
                     prompt,
+                    model,
+                    effort,
                     command,
                     cwd,
                     worktree,
@@ -3097,6 +3111,7 @@ async fn notify_switch(client: &mut UdsClient, set: Option<bool>, json: bool) ->
                 notifications_enabled: Some(on),
                 save_screen_history: None,
                 delegation_reminder: None,
+                steward_picks_model: None,
                 auto_approve: None,
             })
             .await?,
