@@ -113,6 +113,8 @@ async fn e2e_daemon_detach_mailbox_watch_wait_logs_layout_and_worktree() {
             summary: None,
             agent: None,
             prompt: None,
+            model: None,
+            effort: None,
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -184,6 +186,8 @@ async fn e2e_daemon_detach_mailbox_watch_wait_logs_layout_and_worktree() {
             summary: Some("Implementing auth".into()),
             agent: None,
             prompt: None,
+            model: None,
+            effort: None,
             command: vec!["/bin/sh".into()],
             cwd: None,
             worktree: Some("feat-auth".into()),
@@ -479,6 +483,8 @@ async fn done_report_wakeup_waits_for_worker_output_to_settle() {
             summary: None,
             agent: None,
             prompt: None,
+            model: None,
+            effort: None,
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -585,6 +591,8 @@ async fn idle_worker_without_report_emits_status_event() {
             summary: None,
             agent: None,
             prompt: None,
+            model: None,
+            effort: None,
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),

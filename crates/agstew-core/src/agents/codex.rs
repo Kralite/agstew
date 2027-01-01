@@ -1,7 +1,7 @@
 use super::{
     STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, WORKER_DONE_RULE,
-    is_passthrough_invocation, submit::inspect_codex_submit_key, AgentAdapter, LaunchPlan,
-    ShimExecPlan, TaskSessionEnv,
+    is_passthrough_invocation, steward_ask_human_rule, submit::inspect_codex_submit_key,
+    AgentAdapter, LaunchPlan, ShimExecPlan, TaskSessionEnv,
 };
 use agstew_proto::TaskRole;
 use anyhow::Result;
@@ -23,7 +23,7 @@ pub fn steward_guide(ctx: &TaskSessionEnv, queue_wake: bool) -> String {
     let wait = if queue_wake { STEWARD_QUEUE_WAKE_STEP } else { STEWARD_WAIT_STEP };
     format!(
         "[agstew steward · codex] group={} task={}\n\
-         1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+         1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
          2. {wait}\n\
          3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
          4. Communicating with an existing subtask:\n\
@@ -31,8 +31,13 @@ pub fn steward_guide(ctx: &TaskSessionEnv, queue_wake: bool) -> String {
             - `alive=true` & `waiting_mailbox=false` (follow-up task / steer / queue to live interactive agent): `agstew send <id> \"...\"`.\n\
             - `alive=false`: `agstew spawn`.\n\
          5. {}\n\
-         6. {PLAIN_AGSTEW_COMMANDS_RULE}",
-        ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
+         6. {ask_human}\n\
+         7. {PLAIN_AGSTEW_COMMANDS_RULE}",
+        ctx.group_id,
+        ctx.task_id,
+        STEWARD_COMPLETION_RULE,
+        delegation = STEWARD_DELEGATION_RULE,
+        ask_human = steward_ask_human_rule(Some("request_user_input"))
     )
 }
 
@@ -107,8 +112,57 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
-        if !plan.command.is_empty() && !plan.command.iter().any(|a| a == "--full-auto") {
-            plan.command.insert(1, "--full-auto".to_string());
+        if !plan.command.is_empty()
+            && !plan
+                .command
+                .iter()
+                .any(|a| a == "--dangerously-bypass-approvals-and-sandbox" || a == "--yolo")
+        {
+            plan.command
+                .insert(1, "--dangerously-bypass-approvals-and-sandbox".to_string());
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan
+                .command
+                .iter()
+                .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="))
+            {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "-m".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let discovered_flag = match super::effort::probe_agent_effort(self.binary_name()) {
+                super::effort::ProbeOutcome::Probed(caps) => caps.effort_flag,
+                super::effort::ProbeOutcome::Unavailable => None,
+            };
+            if let Some(flag) = discovered_flag {
+                let eq_prefix = format!("{flag}=");
+                if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                    plan.command.insert(1, e.to_string());
+                    plan.command.insert(1, flag);
+                }
+            } else if !plan
+                .command
+                .iter()
+                .any(|a| a.starts_with("model_reasoning_effort="))
+            {
+                let escaped = serde_json::to_string(e).unwrap_or_else(|_| format!("\"{e}\""));
+                plan.command
+                    .insert(1, format!("model_reasoning_effort={escaped}"));
+                plan.command.insert(1, "-c".to_string());
+            }
         }
     }
 
@@ -188,7 +242,7 @@ mod tests {
     fn both_codex_guides_end_with_the_plain_command_rule() {
         for queue_wake in [true, false] {
             let g = steward_guide(&ctx(TaskRole::Steward), queue_wake);
-            assert!(g.ends_with(&format!("6. {PLAIN_AGSTEW_COMMANDS_RULE}")), "{g}");
+            assert!(g.ends_with(&format!("7. {PLAIN_AGSTEW_COMMANDS_RULE}")), "{g}");
         }
         let w = CodexAdapter.render_role_guide(&ctx(TaskRole::Worker));
         assert!(w.ends_with(&format!("5. {PLAIN_AGSTEW_COMMANDS_RULE}")), "{w}");
@@ -201,5 +255,28 @@ mod tests {
             .prepare_shim_exec(&ctx(TaskRole::Steward), &["queue".into(), "--thread".into(), "T".into()])
             .unwrap();
         assert_eq!(plan.args, ["queue", "--thread", "T"]);
+    }
+
+    #[test]
+    fn apply_auto_approve_inserts_flag_and_avoids_duplicates() {
+        let mut plan = CodexAdapter
+            .build_direct_launch(&ctx(TaskRole::Worker), Some("hi"))
+            .unwrap();
+        CodexAdapter.apply_auto_approve(&mut plan);
+        assert_eq!(plan.command[0], "codex");
+        assert_eq!(plan.command[1], "--dangerously-bypass-approvals-and-sandbox");
+
+        // Idempotent when called again.
+        let count_before = plan.command.len();
+        CodexAdapter.apply_auto_approve(&mut plan);
+        assert_eq!(plan.command.len(), count_before);
+
+        // Skips insertion when `--yolo` alias is already present.
+        let mut yolo_plan = LaunchPlan {
+            command: vec!["codex".into(), "--yolo".into(), "hi".into()],
+            ..Default::default()
+        };
+        CodexAdapter.apply_auto_approve(&mut yolo_plan);
+        assert_eq!(yolo_plan.command, ["codex", "--yolo", "hi"]);
     }
 }

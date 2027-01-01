@@ -21,6 +21,19 @@ pub fn effective_prompt(prompt: Option<&str>) -> Option<&str> {
     prompt.filter(|p| !p.trim().is_empty())
 }
 
+/// Normalize an optional `--model` or `--effort` string (trim whitespace; blank becomes `None`).
+pub fn effective_opt(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Per-launch options applied on top of an agent adapter's base launch plan.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions<'a> {
+    pub auto_approve: bool,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
 /// What a `--prompt` needs, appended to every error that refuses one.
 fn prompt_needs_agent_hint(registry: &AgentRegistry) -> String {
     format!(
@@ -99,7 +112,14 @@ pub fn resolve_launch_plan(
     prompt: Option<&str>,
     ctx: &TaskSessionEnv,
 ) -> Result<(LaunchPlan, String)> {
-    resolve_launch_plan_with_options(registry, agent_choice, explicit_cmd, prompt, ctx, false)
+    resolve_launch_plan_with_options(
+        registry,
+        agent_choice,
+        explicit_cmd,
+        prompt,
+        ctx,
+        LaunchOptions::default(),
+    )
 }
 
 pub fn resolve_launch_plan_with_options(
@@ -108,7 +128,7 @@ pub fn resolve_launch_plan_with_options(
     explicit_cmd: &[String],
     prompt: Option<&str>,
     ctx: &TaskSessionEnv,
-    auto_approve: bool,
+    opts: LaunchOptions<'_>,
 ) -> Result<(LaunchPlan, String)> {
     let maybe_adapter = match agent_choice {
         Some(raw) => registry.validate_agent_choice(raw)?,
@@ -120,11 +140,21 @@ pub fn resolve_launch_plan_with_options(
         None => generic_coordination_guide(ctx),
     };
 
+    let model = effective_opt(opts.model);
+    let effort = effective_opt(opts.effort);
+
     if !explicit_cmd.is_empty() {
         if effective_prompt(prompt).is_some() {
             bail!(
                 "--prompt cannot be combined with an explicit command. {}",
                 prompt_needs_agent_hint(registry)
+            );
+        }
+        if model.is_some() || effort.is_some() {
+            bail!(
+                "--model/--effort cannot be combined with an explicit command (`-- {}`): \
+                 pass `--agent <id>` instead",
+                explicit_cmd.join(" ")
             );
         }
         return Ok((
@@ -141,14 +171,21 @@ pub fn resolve_launch_plan_with_options(
     let plan = match maybe_adapter {
         Some(adapter) => {
             let mut plan = adapter.build_direct_launch(ctx, prompt)?;
-            if auto_approve {
+            if opts.auto_approve {
                 adapter.apply_auto_approve(&mut plan);
+            }
+            if model.is_some() || effort.is_some() {
+                adapter.apply_model_effort(&mut plan, model, effort);
             }
             plan
         }
         // Never start a shell that silently drops a prompt (callers check this earlier, before
         // creating anything; this is the last line of defence).
         None if prompt.is_some() => bail!("{}", prompt_needs_agent_hint(registry)),
+        None if model.is_some() || effort.is_some() => bail!(
+            "--model/--effort need an agent adapter; pass `--agent <id>` (registered: {}) or `--prompt`",
+            registry.agent_choices().join(", ")
+        ),
         None => LaunchPlan {
             command: vec![default_shell()],
             extra_envs: Vec::new(),
@@ -290,25 +327,28 @@ mod tests {
             cwd: None,
         };
 
-        let (agy_on, _) = resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, true).unwrap();
+        let on = LaunchOptions { auto_approve: true, ..Default::default() };
+        let off = LaunchOptions::default();
+
+        let (agy_on, _) = resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, on.clone()).unwrap();
         assert_eq!(agy_on.command[0], "agy");
         assert_eq!(agy_on.command[1], "--dangerously-skip-permissions");
-        let (agy_off, _) = resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, false).unwrap();
+        let (agy_off, _) = resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, off.clone()).unwrap();
         assert!(!agy_off.command.iter().any(|a| a == "--dangerously-skip-permissions"));
 
-        let (claude_on, _) = resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, true).unwrap();
+        let (claude_on, _) = resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, on.clone()).unwrap();
         assert_eq!(claude_on.command[0], "claude");
         assert_eq!(claude_on.command[1], "--dangerously-skip-permissions");
-        let (claude_off, _) = resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, false).unwrap();
+        let (claude_off, _) = resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, off.clone()).unwrap();
         assert!(!claude_off.command.iter().any(|a| a == "--dangerously-skip-permissions"));
 
-        let (codex_on, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, true).unwrap();
+        let (codex_on, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, on.clone()).unwrap();
         assert_eq!(codex_on.command[0], "codex");
-        assert_eq!(codex_on.command[1], "--full-auto");
-        let (codex_off, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, false).unwrap();
-        assert!(!codex_off.command.iter().any(|a| a == "--full-auto"));
+        assert_eq!(codex_on.command[1], "--dangerously-bypass-approvals-and-sandbox");
+        let (codex_off, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, off.clone()).unwrap();
+        assert!(!codex_off.command.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
 
-        let (oc_on, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, true).unwrap();
+        let (oc_on, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, on).unwrap();
         let cfg_raw = oc_on
             .extra_envs
             .iter()
@@ -318,7 +358,7 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(cfg_raw).unwrap();
         assert_eq!(cfg["permission"], "allow");
         assert!(cfg["instructions"].is_array());
-        let (oc_off, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, false).unwrap();
+        let (oc_off, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, off).unwrap();
         let cfg_off_raw = oc_off
             .extra_envs
             .iter()
@@ -327,5 +367,112 @@ mod tests {
             .expect("OPENCODE_CONFIG_CONTENT");
         let cfg_off: serde_json::Value = serde_json::from_str(cfg_off_raw).unwrap();
         assert!(cfg_off.get("permission").is_none());
+    }
+
+    #[test]
+    fn model_and_effort_map_across_builtin_and_custom_agents() {
+        let mut reg = AgentRegistry::builtin_only();
+        reg.register(std::sync::Arc::new(
+            crate::agents::custom::DeclarativeAgentAdapter::from_spec(
+                crate::agents::custom::DeclarativeAgentSpec {
+                    id: "myagent".into(),
+                    display_name: Some("My Agent".into()),
+                    binary: "myagent-nonexistent-bin".into(),
+                    aliases: vec![],
+                    system_prompt_flag: None,
+                    system_prompt_env: None,
+                    prompt_flag: Some("--prompt".into()),
+                    submit_key: None,
+                    extra_args: vec![],
+                    auto_approve_args: vec![],
+                    model_flag: Some("--model".into()),
+                    effort_flag: Some("--thinking".into()),
+                    passthrough_subcommands: vec![],
+                    session_id_env: None,
+                    resume_args: vec![],
+                },
+            ),
+        ));
+        let ctx = TaskSessionEnv {
+            group_id: "g1".into(),
+            task_id: "g1.t2".into(),
+            parent_id: Some("g1.t1".into()),
+            role: TaskRole::Worker,
+            socket_path: Some(PathBuf::from("/tmp/agstew-test/agstew.sock")),
+            cwd: None,
+        };
+        let opts = LaunchOptions {
+            auto_approve: false,
+            model: Some("sonnet"),
+            effort: Some("high"),
+        };
+
+        // claude: --model + --effort
+        let (claude, _) =
+            resolve_launch_plan_with_options(&reg, Some("claude"), &[], Some("hi"), &ctx, opts.clone())
+                .unwrap();
+        assert!(claude.command.windows(2).any(|w| w == ["--model", "sonnet"]), "{:?}", claude.command);
+        assert!(claude.command.windows(2).any(|w| w == ["--effort", "high"]), "{:?}", claude.command);
+        assert_eq!(claude.command.last().unwrap(), "hi");
+
+        // agy: --model + --effort
+        let (agy, _) =
+            resolve_launch_plan_with_options(&reg, Some("agy"), &[], Some("hi"), &ctx, opts.clone())
+                .unwrap();
+        assert!(agy.command.windows(2).any(|w| w == ["--model", "sonnet"]), "{:?}", agy.command);
+        assert!(agy.command.windows(2).any(|w| w == ["--effort", "high"]), "{:?}", agy.command);
+
+        // codex: -m + (-c model_reasoning_effort="high" OR --effort high)
+        let (codex, _) =
+            resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, opts.clone())
+                .unwrap();
+        assert!(codex.command.windows(2).any(|w| w == ["-m", "sonnet"]), "{:?}", codex.command);
+        let has_codex_effort = codex
+            .command
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"high\""] || w == ["--effort", "high"]);
+        assert!(has_codex_effort, "{:?}", codex.command);
+        assert_eq!(codex.command.last().unwrap(), "hi");
+
+        // opencode: --model (effort ignored unless interactive opencode --help advertises one)
+        let (oc, _) = resolve_launch_plan_with_options(
+            &reg,
+            Some("opencode"),
+            &[],
+            Some("hi"),
+            &ctx,
+            LaunchOptions {
+                auto_approve: false,
+                model: Some("anthropic/claude-sonnet"),
+                effort: Some("high"),
+            },
+        )
+        .unwrap();
+        assert!(
+            oc.command
+                .windows(2)
+                .any(|w| w == ["--model", "anthropic/claude-sonnet"]),
+            "{:?}",
+            oc.command
+        );
+
+        // custom adapter: configured model_flag & effort_flag
+        let (custom, _) =
+            resolve_launch_plan_with_options(&reg, Some("myagent"), &[], Some("hi"), &ctx, opts.clone())
+                .unwrap();
+        assert!(custom.command.windows(2).any(|w| w == ["--model", "sonnet"]), "{:?}", custom.command);
+        assert!(custom.command.windows(2).any(|w| w == ["--thinking", "high"]), "{:?}", custom.command);
+
+        // Refused for plain shell or explicit `-- <cmd>`
+        assert!(resolve_launch_plan_with_options(&reg, Some("shell"), &[], None, &ctx, opts.clone()).is_err());
+        assert!(resolve_launch_plan_with_options(&reg, None, &["echo".into()], None, &ctx, opts).is_err());
+
+        // Blank values count as omitted (allowed for plain shell).
+        let blank = LaunchOptions {
+            auto_approve: false,
+            model: Some("  "),
+            effort: Some(""),
+        };
+        assert!(resolve_launch_plan_with_options(&reg, Some("shell"), &[], None, &ctx, blank).is_ok());
     }
 }

@@ -239,6 +239,7 @@ pub struct SettingsChange {
     pub notifications_enabled: Option<bool>,
     pub save_screen_history: Option<bool>,
     pub delegation_reminder: Option<bool>,
+    pub steward_picks_model: Option<bool>,
     pub auto_approve: Option<bool>,
 }
 
@@ -590,6 +591,9 @@ impl StewardEngine {
         if let Some(on) = change.delegation_reminder {
             guard.settings.delegation_reminder = on;
         }
+        if let Some(on) = change.steward_picks_model {
+            guard.settings.steward_picks_model = on;
+        }
         if let Some(on) = change.auto_approve {
             guard.settings.auto_approve = on;
         }
@@ -630,6 +634,9 @@ impl StewardEngine {
             }
             if let Some(on) = value.get("delegation_reminder").and_then(|v| v.as_bool()) {
                 guard.settings.delegation_reminder = on;
+            }
+            if let Some(on) = value.get("steward_picks_model").and_then(|v| v.as_bool()) {
+                guard.settings.steward_picks_model = on;
             }
             if let Some(on) = value.get("auto_approve").and_then(|v| v.as_bool()) {
                 guard.settings.auto_approve = on;
@@ -1178,7 +1185,11 @@ impl StewardEngine {
             params.steward_command.as_deref().unwrap_or(&[]),
             None,
             &session_ctx,
-            auto_approve,
+            crate::presets::LaunchOptions {
+                auto_approve,
+                model: None,
+                effort: None,
+            },
         )?;
         let launch_session = launch_plan.session_id.clone();
         let cmd = launch_plan.command;
@@ -1236,6 +1247,8 @@ impl StewardEngine {
             created_at_ms: created_at,
             agent_session: steward_session,
             restored: None,
+            model: None,
+            effort: None,
         };
 
         let mut session_columns = Vec::new();
@@ -1381,6 +1394,21 @@ impl StewardEngine {
                     .as_ref()
                     .map(|a| (parent_for_agent, a.as_deref())),
             )?;
+            let has_model = crate::presets::effective_opt(params.model.as_deref()).is_some();
+            let has_effort = crate::presets::effective_opt(params.effort.as_deref()).is_some();
+            if (has_model || has_effort) && agent.is_none() {
+                if !params.command.is_empty() {
+                    bail!(
+                        "--model/--effort cannot be combined with an explicit command (`-- {}`): \
+                         pass `--agent <id>` instead",
+                        params.command.join(" ")
+                    );
+                }
+                bail!(
+                    "--model/--effort need an agent adapter; pass `--agent <id>` (registered: {}) or `--prompt`",
+                    registry.agent_choices().join(", ")
+                );
+            }
             let g = guard
                 .groups
                 .get_mut(&resolved_gid)
@@ -1411,13 +1439,19 @@ impl StewardEngine {
             cwd: Some(PathBuf::from(&effective_cwd)),
         };
         let auto_approve = self.get_settings().auto_approve;
+        let effective_model = crate::presets::effective_opt(params.model.as_deref()).map(str::to_string);
+        let effective_effort = crate::presets::effective_opt(params.effort.as_deref()).map(str::to_string);
         let (launch_plan, guide) = resolve_launch_plan_with_options(
             &registry,
             agent.as_deref(),
             &params.command,
             params.prompt.as_deref(),
             &session_ctx,
-            auto_approve,
+            crate::presets::LaunchOptions {
+                auto_approve,
+                model: effective_model.as_deref(),
+                effort: effective_effort.as_deref(),
+            },
         )?;
         let launch_session = launch_plan.session_id.clone();
         let cmd = launch_plan.command;
@@ -1480,6 +1514,8 @@ impl StewardEngine {
             created_at_ms: created_at,
             agent_session: worker_session,
             restored: None,
+            model: effective_model,
+            effort: effective_effort,
         };
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2895,10 +2931,12 @@ mod notification_tests {
         e.use_settings_file(file.clone(), false);
         assert!(e.notifications_enabled());
         assert!(e.get_settings().delegation_reminder, "the delegation reminder is on by default");
+        assert!(e.get_settings().steward_picks_model, "steward_picks_model is on by default");
         assert!(!e.get_settings().auto_approve, "auto_approve is off by default");
         e.update_settings(SettingsChange {
             notifications_enabled: Some(false),
             delegation_reminder: Some(false),
+            steward_picks_model: Some(false),
             auto_approve: Some(true),
             theme: Some("ocean".into()),
             ..Default::default()
@@ -2908,6 +2946,7 @@ mod notification_tests {
         assert!(
             !saved.notifications_enabled
                 && !saved.delegation_reminder
+                && !saved.steward_picks_model
                 && saved.auto_approve
                 && saved.theme == "ocean"
         );
@@ -2922,8 +2961,14 @@ mod notification_tests {
         reloaded.use_settings_file(file.clone(), true);
         let st = reloaded.get_settings();
         assert_eq!(
-            (st.theme.as_str(), st.notifications_enabled, st.delegation_reminder, st.auto_approve),
-            ("violet", false, false, true)
+            (
+                st.theme.as_str(),
+                st.notifications_enabled,
+                st.delegation_reminder,
+                st.steward_picks_model,
+                st.auto_approve
+            ),
+            ("violet", false, false, false, true)
         );
         // Off: nothing raised, `raise` refused; questions asked before never escalate.
         assert!(fresh

@@ -29,6 +29,13 @@ pub struct DeclarativeAgentSpec {
     /// Optional CLI arguments injected on newly spawned tasks when `auto_approve` is enabled.
     #[serde(default)]
     pub auto_approve_args: Vec<String>,
+    /// Optional CLI flag for model selection (e.g. `"--model"` or `"-m"`).
+    #[serde(default)]
+    pub model_flag: Option<String>,
+    /// Optional CLI flag for reasoning effort (e.g. `"--effort"`). When omitted, agstew still
+    /// dynamically probes `<binary> --help` for an effort flag.
+    #[serde(default)]
+    pub effort_flag: Option<String>,
     #[serde(default)]
     pub passthrough_subcommands: Vec<String>,
     /// Environment variable the agent sets for the commands it runs, holding its session id.
@@ -164,6 +171,47 @@ impl AgentAdapter for DeclarativeAgentAdapter {
             if !plan.command.iter().any(|a| a == arg) {
                 plan.command.insert(insert_at, arg.clone());
                 insert_at += 1;
+            }
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let (Some(flag), Some(m)) = (
+            self.spec.model_flag.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            model.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let eq_prefix = format!("{flag}=");
+            if !plan.command.iter().any(|a| a == flag || a.starts_with(&eq_prefix)) {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, flag.to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let flag = self
+                .spec
+                .effort_flag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| match super::effort::probe_agent_effort(self.binary_name()) {
+                    super::effort::ProbeOutcome::Probed(caps) => caps.effort_flag,
+                    super::effort::ProbeOutcome::Unavailable => None,
+                });
+            if let Some(flag) = flag {
+                let eq_prefix = format!("{flag}=");
+                if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                    plan.command.insert(1, e.to_string());
+                    plan.command.insert(1, flag);
+                }
             }
         }
     }

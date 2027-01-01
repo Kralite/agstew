@@ -1,7 +1,7 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
-    is_passthrough_invocation, submit::inspect_claude_submit_key, AgentAdapter, LaunchPlan,
-    ShimExecPlan, TaskSessionEnv,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER,
+    WORKER_DONE_RULE, is_passthrough_invocation, steward_ask_human_rule,
+    submit::inspect_claude_submit_key, AgentAdapter, LaunchPlan, ShimExecPlan, TaskSessionEnv,
 };
 use agstew_proto::TaskRole;
 use anyhow::Result;
@@ -84,15 +84,20 @@ impl AgentAdapter for ClaudeAdapter {
         match ctx.role {
             TaskRole::Steward => format!(
                 "[agstew steward · claude] group={} task={}\n\
-                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  2. When you have active subtasks, arm Claude Code's `Monitor` tool on `agstew watch`. Monitor is a deferred tool: first call ToolSearch with query \"select:Monitor\", then call Monitor with command=\"agstew watch\", description=\"agstew subtask reports\", timeout_ms=1800000 (max 30 min; re-arm when it expires if subtasks are still active). Each subtask report or exit emits one plain-text stdout line that wakes you non-blockingly, and `agstew watch` automatically exits 0 (closing `Monitor` immediately) once all subtasks close or exit.\n\
                  3. Inspect progress via `agstew status` (checks `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
                  4. Communicating with an existing subtask (check `agstew status`):\n\
                     - If `waiting_mailbox=true` (subtask is blocked inside `agstew wait`): use `agstew reply <id> \"...\"`.\n\
                     - If `alive=true` and `waiting_mailbox=false` (interactive subtask already finished a turn, sits idle, or is running and you want to assign a follow-up / steer / queue): use `agstew send <id> \"...\"`.\n\
                     - If `alive=false` (process exited): use `agstew spawn`.\n\
-                 5. {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
+                 5. {}\n\
+                 6. {ask_human}",
+                ctx.group_id,
+                ctx.task_id,
+                STEWARD_COMPLETION_RULE,
+                delegation = STEWARD_DELEGATION_RULE,
+                ask_human = steward_ask_human_rule(Some("AskUserQuestion"))
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
@@ -129,6 +134,36 @@ impl AgentAdapter for ClaudeAdapter {
         {
             plan.command
                 .insert(1, "--dangerously-skip-permissions".to_string());
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan.command.iter().any(|a| a == "--model" || a.starts_with("--model=")) {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "--model".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let flag = match super::effort::probe_agent_effort(self.binary_name()) {
+                super::effort::ProbeOutcome::Probed(caps) => {
+                    caps.effort_flag.unwrap_or_else(|| "--effort".to_string())
+                }
+                super::effort::ProbeOutcome::Unavailable => "--effort".to_string(),
+            };
+            let eq_prefix = format!("{flag}=");
+            if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                plan.command.insert(1, e.to_string());
+                plan.command.insert(1, flag);
+            }
         }
     }
 

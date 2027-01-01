@@ -1,7 +1,7 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
-    is_passthrough_invocation, submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan,
-    ShimExecPlan, TaskSessionEnv,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER,
+    WORKER_DONE_RULE, is_passthrough_invocation, steward_ask_human_rule,
+    submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan, ShimExecPlan, TaskSessionEnv,
 };
 use agstew_proto::TaskRole;
 use anyhow::{Context, Result};
@@ -175,15 +175,20 @@ impl AgentAdapter for OpenCodeAdapter {
                 "# agstew Steward Coordination Protocol (OpenCode)\n\
                  - Context: `group={}` `task={}` `role=steward`\n\
                  - {delegation}\n\
-                 - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+                 - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  - Receive events: run `agstew wait --any --timeout 300` when waiting on subtasks, or `agstew inbox` between user turns.\n\
                  - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`.\n\
                  - Communicating with an existing subtask:\n\
                    * `waiting_mailbox=true`: `agstew reply <id> \"...\"`.\n\
                    * `alive=true` & `waiting_mailbox=false` (follow-up task / steer / queue to live interactive agent): `agstew send <id> \"...\"`.\n\
                    * `alive=false`: `agstew spawn`.\n\
-                 - {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
+                 - {}\n\
+                 - {ask_human}",
+                ctx.group_id,
+                ctx.task_id,
+                STEWARD_COMPLETION_RULE,
+                delegation = STEWARD_DELEGATION_RULE,
+                ask_human = steward_ask_human_rule(Some("question"))
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
@@ -232,6 +237,42 @@ impl AgentAdapter for OpenCodeAdapter {
                 "OPENCODE_CONFIG_CONTENT".to_string(),
                 r#"{"permission":"allow"}"#.to_string(),
             ));
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan
+                .command
+                .iter()
+                .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="))
+            {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "--model".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            // Interactive `opencode` currently has no effort/variant flag; only pass one if
+            // dynamically discovered in `opencode --help`.
+            if let super::effort::ProbeOutcome::Probed(caps) =
+                super::effort::probe_agent_effort(self.binary_name())
+            {
+                if let Some(flag) = caps.effort_flag {
+                    let eq_prefix = format!("{flag}=");
+                    if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                        plan.command.insert(1, e.to_string());
+                        plan.command.insert(1, flag);
+                    }
+                }
+            }
         }
     }
 
