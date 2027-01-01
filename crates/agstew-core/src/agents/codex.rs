@@ -107,8 +107,14 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn apply_auto_approve(&self, plan: &mut LaunchPlan) {
-        if !plan.command.is_empty() && !plan.command.iter().any(|a| a == "--full-auto") {
-            plan.command.insert(1, "--full-auto".to_string());
+        if !plan.command.is_empty()
+            && !plan
+                .command
+                .iter()
+                .any(|a| a == "--dangerously-bypass-approvals-and-sandbox" || a == "--yolo")
+        {
+            plan.command
+                .insert(1, "--dangerously-bypass-approvals-and-sandbox".to_string());
         }
     }
 
@@ -201,5 +207,28 @@ mod tests {
             .prepare_shim_exec(&ctx(TaskRole::Steward), &["queue".into(), "--thread".into(), "T".into()])
             .unwrap();
         assert_eq!(plan.args, ["queue", "--thread", "T"]);
+    }
+
+    #[test]
+    fn apply_auto_approve_inserts_flag_and_avoids_duplicates() {
+        let mut plan = CodexAdapter
+            .build_direct_launch(&ctx(TaskRole::Worker), Some("hi"))
+            .unwrap();
+        CodexAdapter.apply_auto_approve(&mut plan);
+        assert_eq!(plan.command[0], "codex");
+        assert_eq!(plan.command[1], "--dangerously-bypass-approvals-and-sandbox");
+
+        // Idempotent when called again.
+        let count_before = plan.command.len();
+        CodexAdapter.apply_auto_approve(&mut plan);
+        assert_eq!(plan.command.len(), count_before);
+
+        // Skips insertion when `--yolo` alias is already present.
+        let mut yolo_plan = LaunchPlan {
+            command: vec!["codex".into(), "--yolo".into(), "hi".into()],
+            ..Default::default()
+        };
+        CodexAdapter.apply_auto_approve(&mut yolo_plan);
+        assert_eq!(yolo_plan.command, ["codex", "--yolo", "hi"]);
     }
 }
