@@ -101,7 +101,7 @@ pub fn codex_steward_is_woken_by_queue_and_wakes_coalesce() {
     for guide in [launch_guide(&e, &s), context_guide(&e, &g, &s)] {
         assert!(guide.contains(QUEUE_STEP) && guide.contains("`[agstew event]`"), "{guide}");
         assert!(!guide.contains(WAIT_STEP), "{guide}");
-        assert!(guide.contains(&format!("\n6. {PLAIN_RULE}")), "{guide}");
+        assert!(guide.contains(&format!("\n7. {PLAIN_RULE}")), "{guide}");
     }
 
     let go = e.root.join("go");
@@ -163,7 +163,7 @@ pub fn codex_without_queue_keeps_the_wait_guide_and_never_queues() {
     for guide in [launch_guide(&e, &s), context_guide(&e, &g, &s)] {
         assert!(guide.contains(WAIT_STEP), "{guide}");
         assert!(!guide.contains(QUEUE_STEP) && !guide.contains("[agstew event]"), "{guide}");
-        assert!(guide.contains(&format!("\n6. {PLAIN_RULE}")), "{guide}");
+        assert!(guide.contains(&format!("\n7. {PLAIN_RULE}")), "{guide}");
     }
     e.spawn(Some(as_task(&g, &s, None)), &["-t", "w", "--", "/bin/sh", "-c", "agstew report --status running one"]);
     e.wait_until("fallback logged", || daemon_log(&e).contains("has no `queue` subcommand"));

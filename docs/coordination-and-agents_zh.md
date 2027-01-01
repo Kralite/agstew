@@ -84,7 +84,7 @@ agstew notify status | on | off [--json]   # 见下面的开关
 
 开关是 Daemon 设置，和 TUI 的其他 Daemon 设置（主题、静默阈值、Pin 默认值）一起保存在 `~/.agstew/settings.json`，因此 `agstew reload`、重启 Daemon 和升级后都保持；热重载经过不认识该设置的旧版本时也会保留。
 
-id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以退出码 1 失败，整批都不做改动。主任务指南要求 Main 在需要用户做决定时发起一条 decision，事情解决后用 `ack` 附理由处理；done 汇报、未答复的问题和失败退出会自动产生通知，Main 不必重复。
+id 不存在、已处理（`ack`）或仍未处理（`reopen`）时，命令以退出码 1 失败，整批都不做改动。主任务指南要求 Main 在需要用户做决定时发起一条 decision，事情解决后用 `ack` 附理由处理；当子任务因需要用户决定而汇报 `status=blocked` 时，Main 还会调用自身原生的交互式多选工具（`agy` 用 `ask_question`、`claude` 用 `AskUserQuestion`、`codex` 用 `request_user_input`、`opencode` 用 `question`；自定义/Shell 主任务或原生工具不可用时在对话中给出编号选项），并在用户作答后通过 `agstew reply <id>` 转达。done 汇报、未答复的问题和失败退出会自动产生通知，Main 不必重复。
 
 ### 注入托管终端的环境变量
 每个由 `agstew` 托管的 PTY 自动注入以下上下文变量（CLI 子命令会自动读取作为默认值）：

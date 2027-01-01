@@ -121,7 +121,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 
 - **汇报**：`agstew report [-s working|blocked|done] "<消息>"` 写入父任务信箱；`agstew card --summary` 只更新卡片，不唤醒任何任务。
 - **唤醒**：`agstew watch` 为每个事件输出一行（供 Claude Code 的 `Monitor` 使用；被监视的子任务全部结束后自动退出）；`agstew wait --any` 阻塞到下一个事件（供 `agy` 的 Background Task 使用）；Codex 主任务由 Daemon 通过 `codex queue` 向其会话推送的 `[agstew event]` 消息唤醒（需 codex-cli 0.177 或更新版本，否则使用 `agstew wait --any`）。`done` 汇报会等子任务的输出停止后才送达，避免 Main 在子任务回答尚未写完时就开始总结。
-- **答复与追加指令**：`agstew reply <id> "<消息>"` 通过信箱答复阻塞中的子任务；`agstew send <id> "<文本>"` 向运行中的任务输入文本，并按该 Agent 配置的提交键提交（从其快捷键配置中读取，例如 `cmd+enter`）。
+- **答复与追加指令**：`agstew reply <id> "<消息>"` 通过信箱答复阻塞中的子任务；`agstew send <id> "<文本>"` 向运行中的任务输入文本，并按该 Agent 配置的提交键提交（从其快捷键配置中读取，例如 `cmd+enter`）。当阻塞子任务需要用户做决定时，Main 的指南会要求它发出 decision 通知并调用自身原生的交互式多选工具（`ask_question`、`AskUserQuestion`、`request_user_input` 或 `question`，不可用时退回对话中的编号选项），拿到用户选择后再通过 `agstew reply <id>` 转达。
 - **查看**：`agstew status`（每个任务的状态、`alive`、`waiting_mailbox`）、`agstew inbox`（未读消息）、`agstew logs <id> --tail N`（剥离 ANSI 的输出）。
 - **兜底机制**：子任务持续输出 10 秒以上、未汇报就安静下来时会产生 `event=status status=idle` 事件（单个字节、一小段输出或周期性刷新不会）；对 Agent 子任务执行 `agstew send` 时会附加一行“完成后汇报”的提醒。
 
