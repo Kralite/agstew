@@ -569,8 +569,8 @@ pub fn steward_guides_explain_how_spawn_picks_the_agent() {
 }
 
 /// Enabling `auto_approve` injects each agent's auto-approve flag / config on newly spawned
-/// tasks (agy/claude `--dangerously-skip-permissions`, codex `--full-auto`, opencode
-/// `permission: "allow"`) and persists in `settings.json`; off by default.
+/// tasks (agy/claude `--dangerously-skip-permissions`, codex `--dangerously-bypass-approvals-and-sandbox`,
+/// opencode `permission: "allow"`) and persists in `settings.json`; off by default.
 pub fn auto_approve_setting_applies_to_newly_spawned_agents() {
     let e = E2e::new("auto-approve");
     let (g, s) = e.group_new("aa", None, &["/bin/sh"]);
@@ -610,7 +610,7 @@ pub fn auto_approve_setting_applies_to_newly_spawned_agents() {
     for (agent, expected_flag) in [
         ("agy", "--dangerously-skip-permissions"),
         ("claude", "--dangerously-skip-permissions"),
-        ("codex", "--full-auto"),
+        ("codex", "--dangerously-bypass-approvals-and-sandbox"),
     ] {
         let marker = format!("AA_{}", agent.to_ascii_uppercase());
         let t = e.spawn(

@@ -640,8 +640,8 @@ pub struct DaemonSettings {
     #[serde(default = "default_true")]
     pub delegation_reminder: bool,
     /// Launch newly spawned agent tasks with each agent's auto-approve / skip-permissions flag
-    /// (agy/claude: `--dangerously-skip-permissions`, codex: `--full-auto`, opencode:
-    /// `permission: "allow"`). Off by default.
+    /// (agy/claude: `--dangerously-skip-permissions`, codex: `--dangerously-bypass-approvals-and-sandbox`,
+    /// opencode: `permission: "allow"`). Off by default.
     #[serde(default)]
     pub auto_approve: bool,
 }

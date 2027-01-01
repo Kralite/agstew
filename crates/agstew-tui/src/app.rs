@@ -1837,7 +1837,7 @@ impl TuiApp {
                 {
                     self.prefs.auto_approve = settings.auto_approve;
                     self.status_notice = Some(if settings.auto_approve {
-                        "Newly spawned agent tasks start in auto-approve mode (agy/claude bypass, codex --full-auto, opencode allow)".into()
+                        "Newly spawned agent tasks start in auto-approve mode (agy/claude bypass, codex --dangerously-bypass-approvals-and-sandbox, opencode allow)".into()
                     } else {
                         "Newly spawned agent tasks use each agent's normal approval prompts".into()
                     });

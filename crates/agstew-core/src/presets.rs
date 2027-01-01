@@ -304,9 +304,9 @@ mod tests {
 
         let (codex_on, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, true).unwrap();
         assert_eq!(codex_on.command[0], "codex");
-        assert_eq!(codex_on.command[1], "--full-auto");
+        assert_eq!(codex_on.command[1], "--dangerously-bypass-approvals-and-sandbox");
         let (codex_off, _) = resolve_launch_plan_with_options(&reg, Some("codex"), &[], Some("hi"), &ctx, false).unwrap();
-        assert!(!codex_off.command.iter().any(|a| a == "--full-auto"));
+        assert!(!codex_off.command.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
 
         let (oc_on, _) = resolve_launch_plan_with_options(&reg, Some("opencode"), &[], Some("hi"), &ctx, true).unwrap();
         let cfg_raw = oc_on
