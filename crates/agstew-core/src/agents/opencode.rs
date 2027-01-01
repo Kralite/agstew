@@ -1,7 +1,7 @@
 use super::{
-    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER, WORKER_DONE_RULE,
-    is_passthrough_invocation, submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan,
-    ShimExecPlan, TaskSessionEnv,
+    STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, STEWARD_TURN_REMINDER,
+    WORKER_DONE_RULE, is_passthrough_invocation, steward_ask_human_rule,
+    submit::inspect_opencode_submit_key, AgentAdapter, LaunchPlan, ShimExecPlan, TaskSessionEnv,
 };
 use agstew_proto::TaskRole;
 use anyhow::{Context, Result};
@@ -182,8 +182,13 @@ impl AgentAdapter for OpenCodeAdapter {
                    * `waiting_mailbox=true`: `agstew reply <id> \"...\"`.\n\
                    * `alive=true` & `waiting_mailbox=false` (follow-up task / steer / queue to live interactive agent): `agstew send <id> \"...\"`.\n\
                    * `alive=false`: `agstew spawn`.\n\
-                 - {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE
+                 - {}\n\
+                 - {ask_human}",
+                ctx.group_id,
+                ctx.task_id,
+                STEWARD_COMPLETION_RULE,
+                delegation = STEWARD_DELEGATION_RULE,
+                ask_human = steward_ask_human_rule(Some("question"))
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");

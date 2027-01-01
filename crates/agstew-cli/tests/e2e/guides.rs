@@ -17,6 +17,7 @@ pub fn tests() -> Vec<Test> {
         opencode_main_gets_the_reminder_through_a_launch_only_plugin,
         worker_guides_keep_long_waits_in_the_background,
         steward_guides_explain_how_spawn_picks_the_agent,
+        steward_guides_use_native_ask_human_tool_on_subtask_block,
         auto_approve_setting_applies_to_newly_spawned_agents,
     ]
 }
@@ -565,6 +566,79 @@ pub fn steward_guides_explain_how_spawn_picks_the_agent() {
         ] {
             assert!(rule.contains(needle), "{agent}: missing {needle:?}");
         }
+    }
+}
+
+/// Every steward guide tells Main how to interactively ask the user when a subtask is blocked on
+/// a user decision: each built-in agent names its verified native multiple-choice tool (with a
+/// numbered-options chat fallback), while custom/shell stewards present numbered options in chat,
+/// all alongside `agstew notify raise --kind decision` and forwarding via `agstew reply <id>`.
+pub fn steward_guides_use_native_ask_human_tool_on_subtask_block() {
+    let e = E2e::new("ask-human-guide");
+    let (g, s) = e.group_new("ask-human", None, &["/bin/sh"]);
+
+    // Register a custom declarative agent in the hermetic HOME to verify custom fallback too.
+    let custom_dir = e.home.join(".agstew/agents");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(
+        custom_dir.join("myagent.json"),
+        r#"{"id":"myagent","binary":"myagent"}"#,
+    )
+    .unwrap();
+
+    let native_tools = [
+        ("agy", "ask_question"),
+        ("claude", "AskUserQuestion"),
+        ("codex", "request_user_input"),
+        ("opencode", "question"),
+    ];
+
+    for (agent, tool) in native_tools {
+        let steward = context(&e, agent, &g, &s, None);
+        for needle in [
+            "Blocked subtasks needing a user decision:",
+            "status=blocked",
+            "agstew notify raise --kind decision",
+            &format!("invoke your native `{tool}` tool with concrete multiple-choice options"),
+            &format!("fall back to clear numbered options in chat if `{tool}` is unavailable"),
+            "agstew reply <id>",
+        ] {
+            assert!(steward.contains(needle), "{agent} steward missing {needle:?}:\n{steward}");
+        }
+        for (_, other_tool) in native_tools.iter().filter(|(id, _)| *id != agent) {
+            assert!(
+                !steward.contains(&format!("`{other_tool}`")),
+                "{agent} steward must not mention {other_tool:?}:\n{steward}"
+            );
+        }
+        let worker = context(&e, agent, &g, "g1.t9", Some(&s));
+        assert!(
+            !worker.contains("Blocked subtasks needing a user decision"),
+            "{agent} worker must not carry the steward ask-human rule:\n{worker}"
+        );
+    }
+
+    for fallback in ["shell", "myagent"] {
+        let steward = context(&e, fallback, &g, &s, None);
+        for needle in [
+            "Blocked subtasks needing a user decision:",
+            "agstew notify raise --kind decision",
+            "present clear numbered options in chat",
+            "agstew reply <id>",
+        ] {
+            assert!(steward.contains(needle), "{fallback} steward missing {needle:?}:\n{steward}");
+        }
+        for (_, tool) in native_tools {
+            assert!(
+                !steward.contains(&format!("`{tool}`")),
+                "{fallback} steward must not mention vendor tool {tool:?}:\n{steward}"
+            );
+        }
+        let worker = context(&e, fallback, &g, "g1.t9", Some(&s));
+        assert!(
+            !worker.contains("Blocked subtasks needing a user decision"),
+            "{fallback} worker must not carry the steward ask-human rule:\n{worker}"
+        );
     }
 }
 

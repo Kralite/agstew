@@ -420,6 +420,19 @@ pub const STEWARD_TURN_REMINDER: &str = "[agstew] Main: spawn if this takes more
 /// Steward-side completion rule shared by every adapter guide (prevents premature summaries).
 pub const STEWARD_COMPLETION_RULE: &str = "Completion rule: a subtask is finished ONLY after you receive `event=report status=done` or `event=exited` for it. `running`/`idle` status, progress lines and card summaries are NOT results. `event=status status=idle` means a subtask went quiet WITHOUT reporting (a fallback wake-up): read `agstew logs <id> --tail 80`; if it really finished, `agstew send <id>` asking it to run `agstew report --status done \"<result>\"` (or use its output), otherwise keep waiting. Before writing any final summary, run `agstew status` and confirm every subtask you dispatched is `done` or `alive=false`; if any is still running, keep waiting instead of summarizing. Then read full results via `agstew inbox` (and `agstew logs <id> --tail 80` if a report is too terse). When the user closes a subtask no event is sent; if `agstew watch` / `Monitor` ends for that reason, do not comment on it. Notifications are for the user (the 🔔 in the TUI): a subtask's `done` report to you and a failed exit already appear there as infos, and a `blocked` question you leave unanswered for 10 minutes becomes a decision, so do not raise those again. When the user (not you) has to decide something, raise it with `agstew notify raise --kind decision \"<one-line question>\" \"<details>\"` and tell them in chat too; once it is settled, `agstew notify ack <id> --reason \"<why>\"` (`agstew notify list` shows the ids). If the user has turned notifications off, `raise` fails with \"not raised: the user turned notifications off\": then ask only in the chat.";
 
+/// Steward-side rule for handling a `blocked` subtask whose decision requires the user (not Main
+/// alone): invoke the agent's native interactive ask-human / multiple-choice tool (`native_tool`)
+/// in addition to raising a decision notification, then forward the user's answer via `agstew reply`.
+/// Custom or plain-shell stewards (`None`) present clear numbered options in chat.
+pub fn steward_ask_human_rule(native_tool: Option<&str>) -> String {
+    match native_tool {
+        Some(tool) => format!(
+            "Blocked subtasks needing a user decision: when a subtask reports `status=blocked` and the choice requires the user (not something you can decide alone), raise `agstew notify raise --kind decision \"<one-line question>\" \"<details>\"` (unless notifications are off) AND invoke your native `{tool}` tool with concrete multiple-choice options so the user can pick interactively (fall back to clear numbered options in chat if `{tool}` is unavailable). Once the user answers, forward their decision with `agstew reply <id> \"...\"` and ack the notification."
+        ),
+        None => "Blocked subtasks needing a user decision: when a subtask reports `status=blocked` and the choice requires the user (not something you can decide alone), raise `agstew notify raise --kind decision \"<one-line question>\" \"<details>\"` (unless notifications are off) AND present clear numbered options in chat so the user can pick. Once the user answers, forward their decision with `agstew reply <id> \"...\"` and ack the notification.".to_string(),
+    }
+}
+
 /// Worker-side completion rule shared by every adapter guide.
 pub const WORKER_DONE_RULE: &str = "IMPORTANT, this is the only way the steward learns you finished: end EVERY task, including follow-up instructions sent to you later, by running `agstew report --status done \"<complete final result>\"` as your very LAST action, after all work and final output are complete. The message must contain your full final result (key findings, numbers, files changed, conclusions) because it is all the steward sees; do not print anything after it. Use `agstew card --summary \"...\"` for progress (it does not wake the steward); never use `agstew report` for intermediate progress.";
 
@@ -474,8 +487,11 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
                * `waiting_mailbox=true` (blocked inside `agstew wait`): use `agstew reply <id> \"...\"` (mailbox delivery).\n\
                * `alive=true` & `waiting_mailbox=false` (interactive agent finished prior turn, idle at prompt, or running and you want to steer/queue a follow-up): use `agstew send <id> \"...\"`.\n\
                * `alive=false` (one-shot process already exited): use `agstew spawn` to start a new subtask.\n\
-             - {STEWARD_COMPLETION_RULE}",
-            ctx.group_id, ctx.task_id
+             - {STEWARD_COMPLETION_RULE}\n\
+             - {ask_human}",
+            ctx.group_id,
+            ctx.task_id,
+            ask_human = steward_ask_human_rule(None)
         ),
         TaskRole::Worker => {
             let parent = ctx.parent_id.as_deref().unwrap_or("steward");
@@ -513,6 +529,73 @@ mod daemon_rule_tests {
             assert!(generic_coordination_guide(&ctx).contains(DAEMON_UNREACHABLE_RULE));
         }
         assert!(DAEMON_UNREACHABLE_RULE.contains("cannot reach the agstew daemon socket"));
+    }
+
+    #[test]
+    fn steward_guides_specify_native_ask_human_tool_and_reply_flow() {
+        let steward_ctx = TaskSessionEnv {
+            group_id: "g1".into(),
+            task_id: "g1.t1".into(),
+            parent_id: None,
+            role: TaskRole::Steward,
+            socket_path: Some(PathBuf::from("/tmp/agstew-test.sock")),
+            cwd: None,
+        };
+        let worker_ctx = TaskSessionEnv {
+            group_id: "g1".into(),
+            task_id: "g1.t2".into(),
+            parent_id: Some("g1.t1".into()),
+            role: TaskRole::Worker,
+            socket_path: Some(PathBuf::from("/tmp/agstew-test.sock")),
+            cwd: None,
+        };
+        let reg = AgentRegistry::builtin_only();
+        let expected = [
+            ("agy", "ask_question"),
+            ("claude", "AskUserQuestion"),
+            ("codex", "request_user_input"),
+            ("opencode", "question"),
+        ];
+        for (id, tool) in expected {
+            let adapter = reg.resolve(id).unwrap();
+            let guide = adapter.render_role_guide(&steward_ctx);
+            assert!(
+                guide.contains(&format!("invoke your native `{tool}` tool")),
+                "{id}: missing native tool `{tool}`:\n{guide}"
+            );
+            assert!(
+                guide.contains(&format!("fall back to clear numbered options in chat if `{tool}` is unavailable")),
+                "{id}: missing chat fallback:\n{guide}"
+            );
+            assert!(
+                guide.contains("agstew notify raise --kind decision")
+                    && guide.contains("agstew reply <id>"),
+                "{id}: missing notify/reply flow:\n{guide}"
+            );
+            for (_, other_tool) in expected.iter().filter(|(oid, _)| *oid != id) {
+                assert!(
+                    !guide.contains(&format!("`{other_tool}`")),
+                    "{id}: must not mention another agent's tool `{other_tool}`:\n{guide}"
+                );
+            }
+            let worker = adapter.render_role_guide(&worker_ctx);
+            assert!(
+                !worker.contains("Blocked subtasks needing a user decision"),
+                "{id}: worker guide must not contain steward ask-human rule:\n{worker}"
+            );
+        }
+
+        // Generic / custom steward guide uses numbered options in chat without vendor tool names.
+        let generic = generic_role_guide(&steward_ctx);
+        assert!(generic.contains("Blocked subtasks needing a user decision"), "{generic}");
+        assert!(generic.contains("present clear numbered options in chat"), "{generic}");
+        assert!(generic.contains("agstew reply <id>"), "{generic}");
+        for (_, tool) in expected {
+            assert!(!generic.contains(&format!("`{tool}`")), "generic must not mention `{tool}`");
+        }
+        assert!(
+            !generic_role_guide(&worker_ctx).contains("Blocked subtasks needing a user decision")
+        );
     }
 }
 

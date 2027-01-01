@@ -1,7 +1,7 @@
 use super::{
     STEWARD_COMPLETION_RULE, STEWARD_DELEGATION_RULE, SPAWN_AGENT_RULE, WORKER_DONE_RULE,
-    is_passthrough_invocation, submit::inspect_agy_submit_key, AgentAdapter, LaunchPlan,
-    ShimExecPlan, TaskSessionEnv,
+    is_passthrough_invocation, steward_ask_human_rule, submit::inspect_agy_submit_key,
+    AgentAdapter, LaunchPlan, ShimExecPlan, TaskSessionEnv,
 };
 use agstew_proto::TaskRole;
 use anyhow::{Context, Result};
@@ -206,8 +206,14 @@ impl AgentAdapter for AgyAdapter {
                     - If `waiting_mailbox=true` (blocked inside `agstew wait`): use `agstew reply <id> \"...\"`.\n\
                     - If `alive=true` and `waiting_mailbox=false` (interactive subtask already completed its prior turn, is idle at prompt, or is running and you want to assign a follow-up / steer / queue): use `agstew send <id> \"...\"`.\n\
                     - If `alive=false` (process exited): use `agstew spawn`.\n\
-                 5. {}",
-                ctx.group_id, ctx.task_id, STEWARD_COMPLETION_RULE, delegation = STEWARD_DELEGATION_RULE, sandbox = AGY_SANDBOX_RULE
+                 5. {}\n\
+                 6. {ask_human}",
+                ctx.group_id,
+                ctx.task_id,
+                STEWARD_COMPLETION_RULE,
+                delegation = STEWARD_DELEGATION_RULE,
+                sandbox = AGY_SANDBOX_RULE,
+                ask_human = steward_ask_human_rule(Some("ask_question"))
             ),
             TaskRole::Worker => {
                 let parent = ctx.parent_id.as_deref().unwrap_or("steward");
