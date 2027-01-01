@@ -363,6 +363,8 @@ pub struct UiPreferences {
     pub save_screen_history: bool,
     /// Mirror of `DaemonSettings::delegation_reminder`.
     pub delegation_reminder: bool,
+    /// Mirror of `DaemonSettings::steward_picks_model`.
+    pub steward_picks_model: bool,
     /// Mirror of `DaemonSettings::auto_approve`.
     pub auto_approve: bool,
 }
@@ -377,6 +379,7 @@ impl Default for UiPreferences {
             notifications_enabled: true,
             save_screen_history: true,
             delegation_reminder: true,
+            steward_picks_model: true,
             auto_approve: false,
         }
     }
@@ -3382,6 +3385,10 @@ fn render_modal(
                     if prefs.delegation_reminder { "On" } else { "Off" }
                 ),
                 format!(
+                    "Main: Pick Subtask Model & Effort  < {} >",
+                    if prefs.steward_picks_model { "On" } else { "Off" }
+                ),
+                format!(
                     "Auto-Approve New Agent Tasks       < {} >",
                     if prefs.auto_approve { "On" } else { "Off" }
                 ),
@@ -3935,6 +3942,8 @@ mod tests {
                     created_at_ms: 0,
                     agent_session: None,
                     restored: None,
+                    model: None,
+                    effort: None,
                 },
                 TaskInfo {
                     id: "t2".into(),
@@ -3958,6 +3967,8 @@ mod tests {
                     created_at_ms: 0,
                     agent_session: None,
                     restored: None,
+                    model: None,
+                    effort: None,
                 },
                 TaskInfo {
                     id: "t3".into(),
@@ -3981,6 +3992,8 @@ mod tests {
                     created_at_ms: 0,
                     agent_session: None,
                     restored: None,
+                    model: None,
+                    effort: None,
                 },
             ],
             card_grid: CardGridLayout {
@@ -4063,6 +4076,8 @@ mod tests {
             created_at_ms: 0,
             agent_session: None,
             restored: None,
+            model: None,
+            effort: None,
         });
         group_with_preview.card_grid.rows[1].push("t4".into());
         group_with_preview.preview_task_id = Some("t4".into());

@@ -191,6 +191,7 @@ impl TuiApp {
             prefs.notifications_enabled = settings.notifications_enabled;
             prefs.save_screen_history = settings.save_screen_history;
             prefs.delegation_reminder = settings.delegation_reminder;
+            prefs.steward_picks_model = settings.steward_picks_model;
             prefs.auto_approve = settings.auto_approve;
         }
 
@@ -1625,6 +1626,8 @@ impl TuiApp {
                                     summary: None,
                                     agent: agent_opt,
                                     prompt: prompt_opt,
+                                    model: None,
+                                    effort: None,
                                     command: cmd_vec,
                                     cwd: None,
                                     worktree: wt,
@@ -1713,6 +1716,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        steward_picks_model: None,
                         auto_approve: None,
                     })
                     .await;
@@ -1738,6 +1742,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        steward_picks_model: None,
                         auto_approve: None,
                     })
                     .await;
@@ -1763,6 +1768,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        steward_picks_model: None,
                         auto_approve: None,
                     })
                     .await;
@@ -1781,6 +1787,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: Some(on),
                         delegation_reminder: None,
+                        steward_picks_model: None,
                         auto_approve: None,
                     })
                     .await
@@ -1806,6 +1813,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: Some(on),
+                        steward_picks_model: None,
                         auto_approve: None,
                     })
                     .await
@@ -1819,6 +1827,32 @@ impl TuiApp {
                 }
             }
             8 => {
+                let on = !self.prefs.steward_picks_model;
+                if let Some(RpcResponse::Settings { settings }) = self
+                    .rpc(&RpcRequest::UpdateSettings {
+                        idle_threshold_ms: None,
+                        group_id: None,
+                        preferred_card_rows: None,
+                        theme: None,
+                        pin_new_tasks: None,
+                        blocked_escalation_ms: None,
+                        notifications_enabled: None,
+                        save_screen_history: None,
+                        delegation_reminder: None,
+                        steward_picks_model: Some(on),
+                        auto_approve: None,
+                    })
+                    .await
+                {
+                    self.prefs.steward_picks_model = settings.steward_picks_model;
+                    self.status_notice = Some(if settings.steward_picks_model {
+                        "Main is guided to choose --model and --effort by subtask complexity".into()
+                    } else {
+                        "Main uses each agent's default model and effort (explicit --model/--effort still work)".into()
+                    });
+                }
+            }
+            9 => {
                 let on = !self.prefs.auto_approve;
                 if let Some(RpcResponse::Settings { settings }) = self
                     .rpc(&RpcRequest::UpdateSettings {
@@ -1831,6 +1865,7 @@ impl TuiApp {
                         notifications_enabled: None,
                         save_screen_history: None,
                         delegation_reminder: None,
+                        steward_picks_model: None,
                         auto_approve: Some(on),
                     })
                     .await
@@ -1843,7 +1878,7 @@ impl TuiApp {
                     });
                 }
             }
-            9 => {
+            10 => {
                 self.selection = None;
                 self.status_notice = Some("Selection cleared".to_string());
             }
@@ -1865,6 +1900,7 @@ impl TuiApp {
                 notifications_enabled: Some(on),
                 save_screen_history: None,
                 delegation_reminder: None,
+                steward_picks_model: None,
                 auto_approve: None,
             })
             .await;
@@ -2358,6 +2394,8 @@ impl TuiApp {
                             summary: None,
                             agent,
                             prompt: None,
+                            model: None,
+                            effort: None,
                             command: Vec::new(),
                             cwd: None,
                             worktree: None,
@@ -3976,7 +4014,7 @@ const SESSION_MIN_RESIZE_HEIGHT: u16 = crate::render::SESSION_MIN_BOX_HEIGHT;
 
 /// Rows in the Settings modal (theme, idle timeout, wheel mode, auto-copy, pin new tasks,
 /// clear selection).
-const SETTINGS_ROWS: usize = 10;
+const SETTINGS_ROWS: usize = 11;
 
 /// Normal-mode keys that change layout or task/group lifecycle; they require the `Ctrl-b` prefix
 /// (`n` is also reachable as tmux-style `Ctrl-b c`). `Ctrl-b q` / `d` detach.

@@ -182,7 +182,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 - `agstew agents` 列出已注册的适配器及其二进制是否找到；`agstew context` 输出注入当前窗格的协同指南。
 - **偏好**（`agstew prefs show | path | edit | set | append | clear | list`）：自由格式的 Markdown，保存在 `~/.agstew/preferences.md`（全局）和 `~/.agstew/projects/<name>-<hash>/preferences.md`（按项目：Git 仓库根目录，Worktree 归属其主仓库，否则为目录本身）。agstew 启动的每个任务（Main 与子任务）都会在指南中收到它们，标明是用户在本机的偏好：优先于仓库的默认做法，但不授予任何权限。每个文件最多注入 8 KiB；已在运行的任务可用 `agstew prefs show` 查看。不要在其中存放密钥。详见 [docs/coordination-and-agents_zh.md](./docs/coordination-and-agents_zh.md#2-单二进制动态上下文注入无需外置-skill)。
 - 协同指南只注入到 agstew 的窗格中（PATH Shim / `SessionStart` 钩子），在其他终端中启动的同一 Agent 不受影响。
-- **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin、通知开关，以及是否为重启后恢复保存屏幕历史。除滚轮和复制策略外都保存在 Daemon 中，所有 TUI 共享。
+- **设置**（`S`）：配色主题（6 套）、空闲阈值、窗格内 TUI 程序的滚轮策略、选中即复制、新任务是否默认 Pin、通知开关、是否为重启后恢复保存屏幕历史、Main 的每轮派子任务提醒、**Main: Pick Subtask Model & Effort**（默认开启：引导 Main 按子任务复杂度选择 `--model` 与 `--effort`；关闭后显式传入这两个参数依然有效），以及新派生 Agent 任务的自动批准开关。除滚轮和复制策略外都保存在 Daemon（`~/.agstew/settings.json`）中，所有 TUI 共享。
 - **文件与环境变量**：`~/.agstew/preferences.md` 与 `~/.agstew/projects/*/preferences.md`（你的偏好）、`~/.agstew/agents/<id>.json`（自定义 Agent）、`~/.agstew/submit_keys.json` 或 `AGSTEW_SUBMIT_KEY_<AGENT>`（提交键）、`.worktreeinclude`（复制到 Worktree 的文件）、`AGSTEW_NO_AUTO_SETUP=1`（不自动注册 `agy` 钩子；agy 的 `command(agstew)` 权限规则只由 `agstew install` 添加）、`AGSTEW_NO_REPORT_REMINDER=1`（`send` 不附加提醒）、`GH_TOKEN` / `GITHUB_TOKEN`（`agstew update` 使用的 GitHub 额度）。
 
 ### CLI 速查
@@ -197,7 +197,7 @@ agstew update --check      # 只显示“当前版本 → 最新版本”（或�
 | `agstew resume [--list] [--json] [--yes] [-g <组>] [--task <id>]` / `--discard` | 重启后：列出、恢复（全部或部分）或归档旧 Daemon 留下的会话 |
 | `agstew update [--check]` | 自升级到最新发布版并热重载 Daemon |
 | `agstew group list` / `new --name <n> [--agent <id>]` / `rename` / `close` | 管理工作组标签页；新工作组跟随 Main 终端所在目录 |
-| `agstew spawn -t "..." [--agent <id>] [--prompt "..."] [--worktree <名称>] [--pin\|--no-pin] [-- <cmd>]` | 派生子任务（在任务内部派生时默认不 Pin）；只给 `--prompt` 不给 `--agent` 时运行父任务的 Agent，普通 Shell 会丢弃的 prompt 直接报错；输出写明实际运行的 `agent=` |
+| `agstew spawn -t "..." [--agent <id>] [--model <m>] [--effort <lvl>] [--prompt "..."] [--worktree <名称>] [--pin\|--no-pin] [-- <cmd>]` | 派生子任务（在任务内部派生时默认不 Pin）；只给 `--prompt` 不给 `--agent` 时运行父任务的 Agent，普通 Shell 或 `-- <cmd>` 会丢弃的 `--prompt`/`--model`/`--effort` 直接报错；`--model`/`--effort` 按各 Agent 映射（思考力度参数与档位从 `<agent> --help` 动态探测）；输出写明实际运行的 `agent=` |
 | `agstew report [-s working\|blocked\|done] "<消息>"` | 向父任务信箱汇报 |
 | `agstew card [--title …] [--status …] [--summary …]` | 修改任务卡片（原 `agstew update`，旧写法带卡片参数时仍会自动转发） |
 | `agstew watch` / `agstew wait --any` | 流式事件（Claude `Monitor`）/ 阻塞到下一个事件（`agy` Background Task） |

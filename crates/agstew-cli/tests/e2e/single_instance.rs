@@ -345,6 +345,7 @@ fn settings_change(on: bool) -> RpcRequest {
         notifications_enabled: Some(on),
         save_screen_history: None,
         delegation_reminder: None,
+        steward_picks_model: None,
         auto_approve: None,
     }
 }

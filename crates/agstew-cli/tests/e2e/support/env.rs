@@ -413,6 +413,7 @@ impl E2e {
             notifications_enabled: None,
             save_screen_history: None,
             delegation_reminder: None,
+            steward_picks_model: None,
             auto_approve: None,
         });
         assert!(matches!(resp, agstew_proto::RpcResponse::Settings { .. }), "{resp:?}");

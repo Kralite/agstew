@@ -518,6 +518,13 @@ impl StewardEngine {
                 if settings.auto_approve {
                     adapter.apply_auto_approve(&mut lp);
                 }
+                if t.info.model.is_some() || t.info.effort.is_some() {
+                    adapter.apply_model_effort(
+                        &mut lp,
+                        t.info.model.as_deref(),
+                        t.info.effort.as_deref(),
+                    );
+                }
                 extra_env.extend(lp.extra_envs);
                 (lp.command, adapter.render_guide(&ctx), Some(adapter.id().to_string()), None)
             }
@@ -527,6 +534,13 @@ impl StewardEngine {
                 let mut lp = adapter.build_direct_launch(&ctx, Some(&prompt))?;
                 if settings.auto_approve {
                     adapter.apply_auto_approve(&mut lp);
+                }
+                if t.info.model.is_some() || t.info.effort.is_some() {
+                    adapter.apply_model_effort(
+                        &mut lp,
+                        t.info.model.as_deref(),
+                        t.info.effort.as_deref(),
+                    );
                 }
                 extra_env.extend(lp.extra_envs);
                 lost.push(format!("{tid}: {} could not resume its session ({reason}); it started afresh with the task's context", adapter.card_label()));

@@ -3,6 +3,7 @@ pub mod claude;
 pub mod codex;
 pub mod codex_wake;
 pub mod custom;
+pub mod effort;
 pub mod opencode;
 pub mod submit;
 
@@ -67,6 +68,31 @@ impl TaskSessionEnv {
                     .map(|h| PathBuf::from(h).join(".agstew"))
             })
             .unwrap_or_else(|| PathBuf::from("/tmp/.agstew"))
+    }
+
+    /// Path to the daemon's `settings.json` for this task's socket (mirrors
+    /// `agstew_server::settings_path_for`).
+    pub fn settings_path(&self) -> PathBuf {
+        let home_dir = submit::default_home_dir().join(".agstew");
+        let home_settings = home_dir.join("settings.json");
+        let Some(sock) = self.socket_path.as_deref() else {
+            return home_settings;
+        };
+        let home_sock = home_dir.join("agstew.sock");
+        if sock == home_sock {
+            return home_settings;
+        }
+        let dir = sock.parent().unwrap_or_else(|| Path::new("/tmp"));
+        let beside = dir.join("settings.json");
+        if beside == home_settings {
+            let name = sock
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            dir.join(format!("settings-{name}.json"))
+        } else {
+            beside
+        }
     }
 }
 
@@ -184,6 +210,16 @@ pub trait AgentAdapter: Send + Sync {
     /// Apply this agent's auto-approve / skip-permissions flag or config to a newly spawned
     /// [`LaunchPlan`] when `DaemonSettings::auto_approve` is enabled.
     fn apply_auto_approve(&self, _plan: &mut LaunchPlan) {}
+
+    /// Apply explicit `--model` and/or `--effort` overrides to a [`LaunchPlan`] (both on fresh
+    /// spawn and on reboot/resume). No-op for flags this agent does not support.
+    fn apply_model_effort(
+        &self,
+        _plan: &mut LaunchPlan,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) {
+    }
 
     /// Transform `(args, extra_envs)` when the user invokes `<binary>` inside an `agstew` shell pane.
     fn prepare_shim_exec(&self, ctx: &TaskSessionEnv, orig_args: &[String]) -> Result<ShimExecPlan>;
@@ -444,13 +480,29 @@ pub fn worker_long_wait_rule(how: &str) -> String {
 /// second daemon from a pane.
 pub const DAEMON_UNREACHABLE_RULE: &str = "If an agstew command fails with `cannot reach the agstew daemon socket`, do not try to repair it: never run `agstew start`, `agstew restart`, `agstew stop` or `agstew daemon run` for it, and never delete the socket or `daemon.lock`. Your pane's daemon is still running; something around you (usually your sandbox) blocks the socket. Tell the user, quoting the error, so they can let `agstew` run outside the sandbox.";
 
-/// Append the shared [`DAEMON_UNREACHABLE_RULE`], the user's preferences section
-/// (`crate::prefs`) and the enabled plugins' guide fragments for `agent` (`crate::plugins`)
-/// to a role guide.
+/// Whether `steward_picks_model` is enabled for `ctx` (read from the daemon's `settings.json`,
+/// defaulting to `true` when the file or field is absent).
+pub fn steward_picks_model_enabled(ctx: &TaskSessionEnv) -> bool {
+    let path = ctx.settings_path();
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("steward_picks_model").and_then(|x| x.as_bool()))
+        .unwrap_or(true)
+}
+
+/// Append the Steward model/effort guidance (when `steward_picks_model` is on), the shared
+/// [`DAEMON_UNREACHABLE_RULE`], the user's preferences section (`crate::prefs`) and the enabled
+/// plugins' guide fragments for `agent` (`crate::plugins`) to a role guide.
 pub fn with_prefs(guide: String, ctx: &TaskSessionEnv, agent: Option<&str>) -> String {
     let home = submit::default_home_dir();
+    let model_effort_line = if ctx.role == TaskRole::Steward && steward_picks_model_enabled(ctx) {
+        format!("\n- {}", effort::render_steward_model_effort_rule())
+    } else {
+        String::new()
+    };
     format!(
-        "{guide}\n- {DAEMON_UNREACHABLE_RULE}\n{}{}",
+        "{guide}{model_effort_line}\n- {DAEMON_UNREACHABLE_RULE}\n{}{}",
         crate::prefs::guide_section(&home, ctx.cwd.as_deref(), ctx.role),
         crate::plugins::guide_section(&home, ctx.role, agent)
     )
@@ -467,7 +519,7 @@ pub fn generic_role_guide(ctx: &TaskSessionEnv) -> String {
         TaskRole::Steward => format!(
             "[agstew steward] group={} task={}\n\
              - {STEWARD_DELEGATION_RULE}\n\
-             - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+             - Spawn subtasks: `agstew spawn --title \"...\" [--agent claude|agy|codex|opencode|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
              - Event wakeup: Claude Code `Monitor` -> `agstew watch`; Antigravity `agy` Background Task (`WaitMsBeforeAsync: 500`, `BypassSandbox: true`) -> `agstew wait --any`; others -> `agstew wait --any` / `agstew inbox`\n\
              - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`\n\
              - Dispatching to an existing subtask (check `agstew status` first):\n\

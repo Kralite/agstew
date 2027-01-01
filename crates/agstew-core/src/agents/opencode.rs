@@ -175,7 +175,7 @@ impl AgentAdapter for OpenCodeAdapter {
                 "# agstew Steward Coordination Protocol (OpenCode)\n\
                  - Context: `group={}` `task={}` `role=steward`\n\
                  - {delegation}\n\
-                 - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+                 - Spawn subtasks: `agstew spawn --title \"...\" [--agent opencode|claude|agy|codex|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  - Receive events: run `agstew wait --any --timeout 300` when waiting on subtasks, or `agstew inbox` between user turns.\n\
                  - Plain-text inspection: `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, `agstew logs <id> --tail 30`.\n\
                  - Communicating with an existing subtask:\n\
@@ -232,6 +232,42 @@ impl AgentAdapter for OpenCodeAdapter {
                 "OPENCODE_CONFIG_CONTENT".to_string(),
                 r#"{"permission":"allow"}"#.to_string(),
             ));
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan
+                .command
+                .iter()
+                .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="))
+            {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "--model".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            // Interactive `opencode` currently has no effort/variant flag; only pass one if
+            // dynamically discovered in `opencode --help`.
+            if let super::effort::ProbeOutcome::Probed(caps) =
+                super::effort::probe_agent_effort(self.binary_name())
+            {
+                if let Some(flag) = caps.effort_flag {
+                    let eq_prefix = format!("{flag}=");
+                    if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                        plan.command.insert(1, e.to_string());
+                        plan.command.insert(1, flag);
+                    }
+                }
+            }
         }
     }
 

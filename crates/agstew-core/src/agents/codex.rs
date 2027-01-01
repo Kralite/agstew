@@ -23,7 +23,7 @@ pub fn steward_guide(ctx: &TaskSessionEnv, queue_wake: bool) -> String {
     let wait = if queue_wake { STEWARD_QUEUE_WAKE_STEP } else { STEWARD_WAIT_STEP };
     format!(
         "[agstew steward · codex] group={} task={}\n\
-         1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+         1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent codex|claude|agy|opencode|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
          2. {wait}\n\
          3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
          4. Communicating with an existing subtask:\n\
@@ -115,6 +115,49 @@ impl AgentAdapter for CodexAdapter {
         {
             plan.command
                 .insert(1, "--dangerously-bypass-approvals-and-sandbox".to_string());
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan
+                .command
+                .iter()
+                .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="))
+            {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "-m".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let discovered_flag = match super::effort::probe_agent_effort(self.binary_name()) {
+                super::effort::ProbeOutcome::Probed(caps) => caps.effort_flag,
+                super::effort::ProbeOutcome::Unavailable => None,
+            };
+            if let Some(flag) = discovered_flag {
+                let eq_prefix = format!("{flag}=");
+                if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                    plan.command.insert(1, e.to_string());
+                    plan.command.insert(1, flag);
+                }
+            } else if !plan
+                .command
+                .iter()
+                .any(|a| a.starts_with("model_reasoning_effort="))
+            {
+                let escaped = serde_json::to_string(e).unwrap_or_else(|_| format!("\"{e}\""));
+                plan.command
+                    .insert(1, format!("model_reasoning_effort={escaped}"));
+                plan.command.insert(1, "-c".to_string());
+            }
         }
     }
 

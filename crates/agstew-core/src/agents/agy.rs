@@ -198,7 +198,7 @@ impl AgentAdapter for AgyAdapter {
             TaskRole::Steward => format!(
                 "[agstew steward · agy] group={} task={}\n\
                  0. {sandbox}\n\
-                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent agy|claude|codex|opencode|shell] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
+                 1. {delegation} Spawn subtasks via `agstew spawn --title \"...\" [--agent agy|claude|codex|opencode|shell] [--model <model>] [--effort <level>] [--prompt \"...\"] [--worktree <name>] [-- <cmd>]`. {SPAWN_AGENT_RULE}\n\
                  2. Arm non-blocking wakeup using Antigravity Background Task (`run_command` with `WaitMsBeforeAsync: 500` and `BypassSandbox: true`) running `agstew wait --any`. \
                     Do NOT poll; end your turn normally. When any subtask reports or exits, `agstew wait --any` exits 0 and Reactive Wakeup wakes you. Re-arm if active subtasks remain.\n\
                  3. Inspect progress via `agstew status` (shows `alive` & `waiting_mailbox`), `agstew inbox`, or `agstew logs <id> --tail 30`.\n\
@@ -252,6 +252,36 @@ impl AgentAdapter for AgyAdapter {
         {
             plan.command
                 .insert(1, "--dangerously-skip-permissions".to_string());
+        }
+    }
+
+    fn apply_model_effort(
+        &self,
+        plan: &mut LaunchPlan,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) {
+        if plan.command.is_empty() {
+            return;
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if !plan.command.iter().any(|a| a == "--model" || a.starts_with("--model=")) {
+                plan.command.insert(1, m.to_string());
+                plan.command.insert(1, "--model".to_string());
+            }
+        }
+        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+            let flag = match super::effort::probe_agent_effort(self.binary_name()) {
+                super::effort::ProbeOutcome::Probed(caps) => {
+                    caps.effort_flag.unwrap_or_else(|| "--effort".to_string())
+                }
+                super::effort::ProbeOutcome::Unavailable => "--effort".to_string(),
+            };
+            let eq_prefix = format!("{flag}=");
+            if !plan.command.iter().any(|a| a == &flag || a.starts_with(&eq_prefix)) {
+                plan.command.insert(1, e.to_string());
+                plan.command.insert(1, flag);
+            }
         }
     }
 
